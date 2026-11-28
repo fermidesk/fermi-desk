@@ -77,9 +77,70 @@ def _table(title: str, cols: tuple[str, ...], first_no_wrap: bool = True) -> Tab
 
 
 # ------------------------------------------------------------------- validate
+def _validate_artifact_only(path: Path, json_out: bool) -> None:
+    """Strict Data-Lane envelope validation (v0.3 P0-A). Offline; writes nothing."""
+    # Imported here so the default `validate` path loads exactly what it did in v0.2.3.
+    from fermi_desk.intake.artifact_validator import validate_artifact_dir
+
+    verdict = validate_artifact_dir(path)
+    doc = verdict.to_dict()
+    if json_out:
+        typer.echo(json.dumps(doc, indent=2, sort_keys=True))
+    else:
+        stages = _table("fermi-desk validate --artifact-only", ("stage", "status", "detail"))
+        colours = {
+            "pass": "[green]PASS[/]",
+            "fail": "[red]FAIL[/]",
+            "skipped": "[yellow]SKIPPED[/]",
+        }
+        for s in verdict.stages:
+            stages.add_row(s.stage, colours[s.status], escape(s.detail))
+        console.print(stages)
+        files = _table("envelope files", ("path", "bytes", "sha256", "role", "consumed by"))
+        for f in verdict.files:
+            files.add_row(
+                escape(f.path),
+                str(f.bytes),
+                (f.sha256 or "-")[:16],
+                f.role or "-",
+                f.consumed_by or "[red]UNCONSUMED[/]",
+            )
+        console.print(files)
+        for e in verdict.errors:
+            where = f" {escape(e.path)}" if e.path else ""
+            stage = escape(f"[{e.stage}]")  # literal brackets, not rich markup
+            console.print(f"[red]ERROR[/] {stage} {e.code}{where}: {escape(e.detail)}")
+        console.print(
+            f"artifact-only verdict: {'PASS' if verdict.ok else 'FAIL'} "
+            f"({doc['n_consumed']}/{doc['n_files']} files consumed, {len(verdict.errors)} error(s), "
+            f"json_guard_policy_sha256={doc['json_guard_policy_sha256']})"
+        )
+    if not verdict.ok:
+        raise typer.Exit(code=1)
+
+
 @app.command()
-def validate(root: Root = None) -> None:
+def validate(
+    root: Root = None,
+    artifact_only: Annotated[
+        Path | None,
+        typer.Option(
+            "--artifact-only",
+            help="Validate only the Data-Lane envelope directory PATH (holding artifacts/ and "
+            "ledger/): offline, read-only, strict. Skips the repository checks.",
+        ),
+    ] = None,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="With --artifact-only: print the verdict as JSON."),
+    ] = False,
+) -> None:
     """Validate all YAML schemas, astropy units, catalog checksums, and provenance."""
+    if artifact_only is not None:
+        _validate_artifact_only(artifact_only, json_out)
+        return
+    if json_out:
+        raise typer.BadParameter("--json is only available together with --artifact-only")
     results = run_validation(root)
     table = Table(title="fermi-desk validate", show_lines=False)
     table.add_column("check")

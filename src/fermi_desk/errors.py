@@ -62,3 +62,55 @@ class ReplayMismatchError(FermiDeskError):
 
 class LeakageError(FermiDeskError):
     """Withheld (out-of-sample) data reached a step that must see calibration data only."""
+
+
+# ------------------------------------------------------------- v0.3 intake (P0-A)
+class IntakeError(FermiDeskError):
+    """Base class for v0.3 BYOA intake failures. Every one of them fails closed."""
+
+
+class WitnessVerificationError(IntakeError):
+    """A drand pulse, time-witness round, seed, or cone draw failed verification.
+
+    Raised on any parse error or cryptographic failure. There is no fallback backend:
+    a rejected signature is never retried with another library.
+    """
+
+
+class JsonGuardError(IntakeError):
+    """Raw JSON bytes violated the bounded streaming pre-parser policy.
+
+    ``code`` is a stable machine-readable reason; ``offset`` is the absolute byte offset
+    at which the violation was detected.
+    """
+
+    def __init__(self, code: str, offset: int, detail: str = "") -> None:
+        self.code = code
+        self.offset = offset
+        self.detail = detail
+        text = f"{code} at byte {offset}"
+        super().__init__(f"{text}: {detail}" if detail else text)
+
+
+class ArtifactStructureError(IntakeError):
+    """A Data-Lane envelope broke a structural rule (path, file type, size, inventory).
+
+    ``code`` is a stable machine-readable reason.
+    """
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+class IntakeSchemaError(IntakeError):
+    """An intake document parsed but broke a typed Phase-0 / ledger contract."""
+
+
+class ClosingRuleError(IntakeSchemaError):
+    """A ledger record tried to close a job without a controls-passed ``qualified_null``."""
+
+
+class ReconciliationError(IntakeError):
+    """A Tier-1 archival submission failed complete pre-cut multiset reconciliation."""
