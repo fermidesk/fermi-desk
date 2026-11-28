@@ -5,6 +5,18 @@
 #
 # Put a TLS-terminating reverse proxy (Caddy, nginx, a cloud load balancer) in front of
 # port 8000 and add rate limiting there: the app itself has no authentication.
+#
+# Rate limiting (required for a public host). The seed allowlist bounds the seed, not the
+# other request options: an uncached seed=42 POST /api/compare with
+# "marginalize_lookback": true is still computed on demand (1 - 2.5 CPU-minutes per distinct
+# option set; identical concurrent cold requests are not de-duplicated). Throttle
+# POST /api/compare per client at the proxy, e.g. a Caddy rate_limit zone or a Cloudflare
+# rate-limiting rule of a few requests per minute on that path; GET routes are cache hits
+# after --prewarm and need only a generous global limit.
+#
+# Release provenance: the image has no .git, so pass the commit it is built from, or
+# /api/health reports git_sha "unknown":
+#   docker compose build --build-arg GIT_SHA="$(git rev-parse HEAD)" && docker compose up -d
 services:
   desk:
     build: .

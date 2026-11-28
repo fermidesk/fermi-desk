@@ -64,8 +64,23 @@ export interface Health {
   pointing_corrections_sha256: string | null;
   n_corrected_pointings: number | null;
   n_uncorrected_flipped_cones: number | null;
+  /** v0.2.3: promoted large-N W3 centroid false-alarm campaign (null until a survey pins it). */
+  large_n_control_sha256: string | null;
+  large_n_control_data_tier: string | null;
+  large_n_n_controls: number | null;
+  large_n_false_alarm_3sigma: {
+    n_flagged: number;
+    n_stars: number;
+    rate: number;
+    clopper_pearson_95: [number, number];
+    nominal_false_alarm: number;
+  } | null;
   receipt_schema_version: number;
   read_only: boolean;
+  /** v0.2.3 public-host contract: seeds this server answers (null = any valid seed). */
+  allowed_seeds: number[] | null;
+  /** True once the seed-42 caches were filled at startup (`serve --prewarm`). */
+  prewarmed: boolean;
   version: string;
 }
 
@@ -286,6 +301,41 @@ export interface LookbackMarginalization {
   quadrature: { rule: string; n_points: number; lookback_gyr: number[]; weights: number[] };
 }
 
+/** One Gauss-Legendre node of a lookback-marginalised run (per hypothesis, diagnostic). */
+export interface LookbackNode {
+  lookback_gyr: number;
+  prior_weight: number;
+  posterior_weight: number;
+  /** log10 P(component data | H, T = this node), in chain order. */
+  log10_p_by_component: Record<string, number | null>;
+  p_earth_reached: number | null;
+  /** "ok" | "VIOLATED" | "valid_finite_galaxy". */
+  local_approx?: string | null;
+  expected_reached?: number | null;
+}
+
+/** One point of the illustrative mid-IR completeness x false-positive calibration bracket. */
+export interface IrCalibrationPoint {
+  calibration_id: string;
+  completeness: number;
+  false_positive_rate: number;
+  expected_false_positives: number;
+  log10_lr: number | null;
+  lr: number | null;
+}
+
+export interface IrCalibrationSweep {
+  numerator: string;
+  denominator: string;
+  survey_id: string;
+  calibration_data_tier: string | null;
+  n_calibrations: number;
+  min_lr: number | null;
+  max_lr: number | null;
+  preference_reverses: boolean;
+  per_calibration: IrCalibrationPoint[];
+}
+
 export interface Component {
   log10_p_data_given_h: number | null;
   log10_lr_vs_null: number | null;
@@ -339,8 +389,20 @@ export interface ScoredHypothesis {
     t_valid_kyr?: number | null;
     /** v0.2.0: "valid_finite_galaxy" under finite_disk_3d; "ok" | "VIOLATED" when marginalised. */
     local_approx?: string | null;
-    finite_disk?: { disk_profile: string; galactic_disk_radius_kpc: number; density_normalisation: string } | null;
+    finite_disk?: {
+      disk_profile: string;
+      galactic_disk_radius_kpc: number;
+      density_normalisation: string;
+      solar_galactocentric_distance_kpc?: number;
+      solar_height_kpc?: number;
+      scale_height_kpc?: number;
+      radial_scale_length_kpc?: number | null;
+    } | null;
   } | null;
+  /** Resolved model parameters of this hypothesis (value is null for a marginalised T). */
+  parameters?: Record<string, { value: number | null; unit: string }>;
+  /** v0.2.0: per-node diagnostics of a lookback-marginalised run (absent at fixed T). */
+  lookback_marginalization?: { marginalized: boolean; per_node?: LookbackNode[] } | null;
   radio?: {
     expected_reached: number | null;
     expected_reached_unconditional: number | null;
@@ -399,6 +461,8 @@ export interface CompareResponse {
         empirical_score: null;
       }[];
       headline: HeadlineBlock;
+      /** 15-point illustrative IR calibration bracket (present when the IR channel is active). */
+      ir_calibration_sweep?: IrCalibrationSweep | null;
     };
   };
 }
@@ -635,6 +699,140 @@ export interface SmallSampleBounds {
   withheld_with_no_floor: FalseAlarm;
   calibration_in_sample_tail: FalseAlarm;
   statement: string;
+  /** v0.2.3a: realized outcome of the job, added by GET /api/queue once the artifact is pinned. */
+  large_n_control_campaign?: LargeNQueueEvidence;
+}
+
+// ------------------------------------------- v0.2.3: large-N W3 centroid false-alarm campaign
+export type SigmaKey = "3" | "4" | "5";
+
+/** Flag count of one k-sigma centroid screen with its exact 95% Clopper-Pearson interval. */
+export interface SigmaLevelFa {
+  n_flagged: number;
+  n_stars: number;
+  rate: number;
+  clopper_pearson_95: [number, number];
+  nominal_false_alarm: number;
+  threshold_normalized_offset?: number;
+  expected_count_under_rayleigh?: number;
+  excess_ratio?: number | null;
+  binomial_p_at_least_k_given_nominal?: number | null;
+}
+
+export type OffsetQuantiles = Record<"p50" | "p95" | "p99" | "p99p5" | "max", number>;
+
+/** One sample evaluated at one registration floor. */
+export interface LargeNSampleEval {
+  sigma_sys_arcsec: number;
+  n_stars: number;
+  false_alarm: Record<SigmaKey, SigmaLevelFa>;
+  ks_rayleigh_p_value: number | null;
+  normalized_offset_quantiles: OffsetQuantiles;
+  rayleigh_expected_quantiles: OffsetQuantiles;
+  max_normalized_offset: number;
+}
+
+export interface LargeNFloorRow {
+  /** "locked_gate1" | "legacy_baseline" | "zero_floor". */
+  floor: string;
+  label: string;
+  sigma_sys_arcsec: number;
+  gate1_withheld: LargeNSampleEval;
+  large_n: LargeNSampleEval;
+}
+
+export interface LargeNSampleInfo {
+  label: string;
+  data_tier: string;
+  path: string;
+  file_sha256: string;
+  code_git_sha: string;
+  n_stars: number;
+  n_patches: number;
+  min_abs_b_cut_deg: number;
+}
+
+/** Audit row of one star above 3 sigma at the locked floor. */
+export interface LargeNOutlier {
+  /** Decimal string (ruling v0.2.1-R4). */
+  gaia_dr3_source_id: string;
+  patch_id: string;
+  offset_arcsec: number;
+  normalized_offset_locked_floor: number;
+  allwise_catalog_offset_arcsec: number;
+  exceeds_sigma_levels: number[];
+  w3snr: number;
+}
+
+/** `results.large_n_control_campaign` of the IR drill-down (reproduced_archive). */
+export interface LargeNCampaign {
+  id: string;
+  path: string;
+  file_sha256: string;
+  content_sha256: string;
+  data_tier: string;
+  rule_version: string;
+  code_git_sha: string;
+  rng_seed: number;
+  query_window_utc: string[];
+  locked_sigma_sys_arcsec: number;
+  locked_sigma_sys_sha256: string;
+  n_gate1_stars: number;
+  n_unwise_stars: number;
+  n_shared_with_gate1: number;
+  n_shared_with_unwise: number;
+  n_patches: number;
+  n_withheld: number;
+  min_abs_b_deg: number;
+  min_cone_abs_b_deg: number;
+  n_centroid_diverged: number;
+  fresh_sigma_sys: {
+    by_estimator_arcsec: Record<string, number>;
+    bootstrap: { p16_p84_arcsec: [number, number] };
+    median_offset_arcsec: number;
+    median_sigma_stat_arcsec: number;
+    diagnostic_only: boolean;
+    note: string;
+  };
+  outliers_above_3sigma_locked_floor: LargeNOutlier[];
+  gate1_comparison: {
+    samples: { gate1_withheld: LargeNSampleInfo; large_n: LargeNSampleInfo };
+    floors: LargeNFloorRow[];
+    fresh_sigma_sys: {
+      large_n_in_sample_floor: LargeNSampleEval;
+      large_n_robust_median_68_arcsec: [number, number];
+      note: string;
+    };
+    note: string;
+  };
+  caveats: string[];
+  statement: string;
+  tier_note: string;
+}
+
+/** `linked_evidence.large_n_control_campaign` of the completed Tier-1 job in GET /api/queue. */
+export interface LargeNQueueEvidence {
+  kind: "large_n_false_alarm";
+  artifact_path: string;
+  artifact_sha256: string;
+  artifact_data_tier: string;
+  artifact_code_git_sha: string;
+  n_withheld: number;
+  n_patches: number;
+  locked_sigma_sys_arcsec: number;
+  false_alarm_locked_floor: Record<SigmaKey, SigmaLevelFa>;
+  ks_rayleigh_p_value: number | null;
+  max_normalized_offset: number;
+  predicted_eig_bits: number;
+  predicted_n_control_stars: number;
+  realized: {
+    same_definition_at_realized_n: { eig_bits: number; fraction_of_prediction: number; n_control_stars: number; note: string };
+    commensurability: { commensurable: boolean; note: string };
+    screen_false_alarm_update: { realized_information_bits: number; quantity: string; definition: string };
+  };
+  statement: string;
+  tier_note: string;
+  commands: { report: string; validate: string };
 }
 
 export interface FloorBlock {
@@ -949,6 +1147,8 @@ export interface IrDrill {
     blend_survival_side_by_side: SurvivalSideBySide | null;
     /** v0.2.2b: null until the IR survey pins the promoted unWISE W3 gate. */
     unwise_w3_gate: UnwiseGate | null;
+    /** v0.2.3a: null until the IR survey pins the promoted large-N campaign. */
+    large_n_control_campaign: LargeNCampaign | null;
     registration_floors: RegistrationFloor[];
     small_sample_false_alarm_bounds: SmallSampleBounds | null;
     control_experiment: {
@@ -1058,6 +1258,7 @@ export interface JobCore {
   rng_seed: number | null;
   code_git_sha: string | null;
   output_sha256: string | null;
+  completed_at?: string | null;
   parameters: Record<string, unknown>;
 }
 

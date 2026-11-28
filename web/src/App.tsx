@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { get, type Health } from "./api";
+import { ObservatoryGlyph } from "./components/eggs";
+import { ReferenceDrawer } from "./components/ReferenceDrawer";
 import { Hash, useApi } from "./components/ui";
 import { isCleanGitSha } from "./lib/format";
 import { AdversaryShelf } from "./views/AdversaryShelf";
@@ -23,13 +25,15 @@ export function App() {
   const [seed, setSeed] = useState(42);
   const health = useApi(() => get<Health>("/api/health"), []);
   const h = health.data;
+  const served = h?.allowed_seeds ?? null;
   return (
     <div className="app">
       <header className="prov" aria-label="provenance">
         <div className="brand">
-          <span className="brand-mark" aria-hidden>◎</span> Fermi Constraint Desk
+          <ObservatoryGlyph /> Fermi Constraint Desk
         </div>
         <div className="prov-items">
+          <ReferenceDrawer />
           <span>
             git{" "}
             <span className={isCleanGitSha(h?.git_sha) ? "" : "warn"} title={h?.git_head}>
@@ -48,7 +52,11 @@ export function App() {
           <span>
             rng_seed <span className="num">{seed}</span>
           </span>
-          {h?.read_only ? <span className="ro-pill">read-only</span> : null}
+          {h?.read_only ? (
+            <span className="ro-pill" title="Queue run / replay are refused (HTTP 403) and only the listed seeds are answered; run anything else from a local clone.">
+              read-only{served ? ` · seed${served.length > 1 ? "s" : ""} ${served.join(", ")}` : ""}
+            </span>
+          ) : null}
           <span className="muted">receipt v{h?.receipt_schema_version ?? "—"} · offline</span>
         </div>
       </header>
@@ -62,7 +70,7 @@ export function App() {
       </nav>
       <main>
         {view === "overview" ? <Overview health={h} go={setView} /> : null}
-        {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={setView} /> : null}
+        {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={setView} allowedSeeds={served} /> : null}
         {view === "radio" ? <RadioDrilldown /> : null}
         {view === "infrared" ? <InfraredDrilldown seed={seed} /> : null}
         {view === "adversary" ? <AdversaryShelf seed={seed} /> : null}

@@ -1,6 +1,9 @@
 import { useMemo, useState } from "react";
 import { get, type BackgroundFieldBlock, type BeamPair, type PointingCentreAudit, type RadioDrill, type Target } from "../api";
-import { Command, ErrorBox, Hash, HelpPopover, Loading, Panel, TierBadge, useApi } from "../components/ui";
+import { BeamRolloff } from "../components/charts/BeamRolloff";
+import { HipWink } from "../components/eggs";
+import { Command, Control, ErrorBox, Hash, HelpPopover, Loading, Panel, TierBadge, useApi } from "../components/ui";
+import { PAIR_FILTER_CONTROL, pairFilterCaption } from "../lib/controls";
 import {
   attenuationHeadline,
   auditCaveat,
@@ -18,7 +21,7 @@ import {
   scopeRows,
   utcWindow,
 } from "../lib/background";
-import { decadeTicks, fmtNum, isCleanGitSha } from "../lib/format";
+import { decadeTicks, fmtMultiplier, fmtNum, isCleanGitSha } from "../lib/format";
 
 const SOURCE_TIER: Record<string, string> = {
   gaia_dr3_parallax: "reproduced_archive",
@@ -329,6 +332,17 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
       </Panel>
 
       <Panel
+        title={`Why ${fmtCount(p.n_background_stars)} background stars barely move the physical bound`}
+        aside={
+          <span className="legend">
+            <TierBadge tier={p.data_tier} label="beam & distances" /> <TierBadge tier="illustrative_calibration" label="EIG bars: ILLUSTRATIVE" />
+          </span>
+        }
+      >
+        <BeamRolloff att={att} rows={block.eig.comparison} nStars={p.n_background_stars} />
+      </Panel>
+
+      <Panel
         className="panel-illustrative"
         title="Realized vs predicted EIG of the background-field null"
         aside={<TierBadge tier="illustrative_calibration" label="ILLUSTRATIVE inputs in both modes" />}
@@ -483,7 +497,12 @@ function HipCard({ d }: { d: RadioDrill }) {
                 <p className="stat-big num">{v.distance_pc.toFixed(2)} pc</p>
                 <p className="num">EIRP_min = {v.eirp_min_w.toExponential(3)} W</p>
                 <p className="num">
-                  ×{v.eirp_factor_vs_legacy.toLocaleString("en-US", { maximumFractionDigits: 0 })} vs legacy
+                  {k === a.canonical_label ? (
+                    <HipWink factor={v.eirp_factor_vs_legacy} legacyPc={a.distances["isaacson_2017_legacy"]?.distance_pc} canonicalPc={v.distance_pc} />
+                  ) : (
+                    fmtMultiplier(v.eirp_factor_vs_legacy)
+                  )}{" "}
+                  vs legacy
                   {k !== "isaacson_2017_legacy" ? (v.exceeds_threshold ? ` (> ${a.threshold}×)` : " (BELOW threshold)") : ""}
                 </p>
                 <TierBadge tier={v.data_tier} />
@@ -597,10 +616,15 @@ function Pairs({ pairs, fwhm, note }: { pairs: BeamPair[]; fwhm: number; note: s
     </th>
   );
   return (
-    <Panel
-      title={`${pairs.length} GBT beam-sharing pairs (< ${fwhm}′ FWHM)`}
-      aside={<input className="search" placeholder="search pairs…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="search pairs" />}
-    >
+    <Panel title={`${pairs.length} GBT beam-sharing pairs (< ${fwhm}′ FWHM)`}>
+      <div className="controls controls-inline controls-grid">
+        <Control label={PAIR_FILTER_CONTROL.label} help={PAIR_FILTER_CONTROL.help} caption={pairFilterCaption(rows.length, pairs.length, q, key, asc)} full>
+          <div className="ctl-row">
+            <input className="search" placeholder="type a target name…" value={q} onChange={(e) => setQ(e.target.value)} aria-label={PAIR_FILTER_CONTROL.label} />
+            <span className="seg-enum">click a column header to sort</span>
+          </div>
+        </Control>
+      </div>
       <table className="tbl">
         <thead>
           <tr>

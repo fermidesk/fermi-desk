@@ -1,23 +1,38 @@
 import { useState } from "react";
-import { ApiError, get, post, type Queue, type ReplayResult, type RunResult, type RunSummary, type Tier0Job } from "../api";
-import { Command, ErrorBox, Hash, Loading, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
+import { ApiError, get, post, type LargeNQueueEvidence, type Queue, type ReplayResult, type RunResult, type RunSummary, type Tier0Job } from "../api";
+import { BoedScatter } from "../components/charts/BoedScatter";
+import { LookbackSweep } from "../components/charts/LookbackSweep";
+import { Command, Control, ErrorBox, Hash, Loading, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
+import { QUEUE_TAB_CONTROL, queueTabCaption, type QueueTab } from "../lib/controls";
+import { fmtFalseAlarm, fmtInterval, fmtPValue } from "../lib/largeN";
+import { shortestTValidKyr, sweepSeries, type SweepRow } from "../lib/lookback";
 import { fmtLog10, fmtNum, isCleanGitSha, longRunLabel, tier0Gate } from "../lib/format";
+
+const QUEUE_TABS: readonly QueueTab[] = ["t1", "t0"];
 
 /** `readOnly` is /api/health's flag; null while health is still loading. */
 export function QueueView({ readOnly }: { readOnly: boolean | null }) {
-  const [tab, setTab] = useState<"t1" | "t0">("t1");
+  const [tab, setTab] = useState<QueueTab>("t1");
   const q = useApi(() => get<Queue>("/api/queue"), []);
   const runs = useApi(() => get<{ runs: RunSummary[]; limit: number }>("/api/runs"), []);
+  const listed = q.data ? (tab === "t1" ? q.data.tier1_archival : q.data.tier0_compute) : null;
+  const counts = listed
+    ? { total: listed.length, completed: listed.filter((j) => j.status === "completed").length, open: listed.filter((j) => j.status === "open").length }
+    : null;
   return (
     <div className="view">
       <p className="eyebrow">Split BOED action queue {q.data ? <>· {q.data.queue_path}</> : null}</p>
-      <div className="tabs tabs-lg">
-        <button className={tab === "t1" ? "tab on" : "tab"} onClick={() => setTab("t1")}>
-          Tier-1 Archival Queue · EIG bits/hr
-        </button>
-        <button className={tab === "t0" ? "tab on" : "tab"} onClick={() => setTab("t0")}>
-          Tier-0 Compute Queue · diagnostic priority
-        </button>
+      <div className="controls controls-grid">
+        <Control label={QUEUE_TAB_CONTROL.label} help={QUEUE_TAB_CONTROL.help} caption={queueTabCaption(tab, counts, readOnly)} full>
+          <div className="tabs tabs-lg tabs-tall" role="radiogroup" aria-label={QUEUE_TAB_CONTROL.label}>
+            {QUEUE_TABS.map((t) => (
+              <button key={t} type="button" role="radio" aria-checked={tab === t} className={tab === t ? "tab on" : "tab"} onClick={() => setTab(t)}>
+                <span className="seg-plain">{QUEUE_TAB_CONTROL.options[t]}</span>
+                <span className="seg-enum">{t === "t1" ? "tier1_archival · ranked by EIG bits/hr" : "tier0_compute · ranked by diagnostic priority"}</span>
+              </button>
+            ))}
+          </div>
+        </Control>
       </div>
       {q.error ? <ErrorBox error={q.error} /> : null}
       {/* Keep stale data on screen during reloads: unmounting the rows would discard
@@ -72,7 +87,11 @@ export function QueueView({ readOnly }: { readOnly: boolean | null }) {
 
 function Tier1({ q }: { q: Queue }) {
   return (
-    <Panel title="Tier-1 archival jobs (live data; run from a terminal, never from the desk)">
+    <Panel
+      title="Tier-1 archival jobs (live data; run from a terminal, never from the desk)"
+      aside={<TierBadge tier="illustrative_calibration" label="EIG values: ILLUSTRATIVE inputs" />}
+    >
+      <BoedScatter jobs={q.tier1_archival} />
       {q.tier1_archival.map((j, i) => {
         const modes = (j.eig_details["by_radio_mode"] ?? null) as Record<string, { eig_bits: number }> | null;
         return (
@@ -109,6 +128,9 @@ function Tier1({ q }: { q: Queue }) {
                   </>
                 ) : (
                   <>
+                    {j.linked_evidence.large_n_control_campaign ? (
+                      <LargeNEvidence ev={j.linked_evidence.large_n_control_campaign} />
+                    ) : null}
                     <p className="eyebrow">linked small-sample evidence (Launch Gate #1)</p>
                     <p className="small">{j.linked_evidence.statement}</p>
                   </>
@@ -122,6 +144,31 @@ function Tier1({ q }: { q: Queue }) {
         );
       })}
     </Panel>
+  );
+}
+
+/** v0.2.3b: realized outcome of `wise_independent_control_fields` (reproduced_archive). */
+function LargeNEvidence({ ev }: { ev: LargeNQueueEvidence }) {
+  const fa = ev.false_alarm_locked_floor["3"];
+  const same = ev.realized.same_definition_at_realized_n;
+  return (
+    <div data-evidence="large-n">
+      <p className="eyebrow">
+        linked evidence — completed by the promoted large-N campaign <TierBadge tier={ev.artifact_data_tier} /> <Hash sha={ev.artifact_sha256} n={16} />
+      </p>
+      <p className="small num">
+        <b>{fmtFalseAlarm(fa)}</b> {fmtInterval(fa.clopper_pearson_95)} withheld 3σ centroid false alarms at the locked {ev.locked_sigma_sys_arcsec.toFixed(4)}″ floor ·
+        4σ {ev.false_alarm_locked_floor["4"].n_flagged} · 5σ {ev.false_alarm_locked_floor["5"].n_flagged} · Rayleigh KS p = {fmtPValue(ev.ks_rayleigh_p_value)} ·{" "}
+        {ev.n_withheld.toLocaleString("en-US")} stars / {ev.n_patches} patches
+      </p>
+      <p className="small">{ev.statement}</p>
+      <p className="small num">
+        Registered prediction <b>{fmtNum(ev.predicted_eig_bits, 4)} bits</b> at n = {ev.predicted_n_control_stars.toLocaleString("en-US")} (kept, not overwritten) · same
+        definition at the realized n = {same.n_control_stars.toLocaleString("en-US")}: <b>{fmtNum(same.eig_bits, 3)} bits</b> ({(100 * same.fraction_of_prediction).toFixed(1)}% of
+        the prediction)
+      </p>
+      <p className="small muted">{ev.tier_note}</p>
+    </div>
   );
 }
 
@@ -199,11 +246,8 @@ function Tier0Row({ j, readOnly, onChange }: { j: Tier0Job; readOnly: boolean | 
   );
 }
 
-interface LookbackRow {
-  geometry: string;
-  lookback_gyr: number;
+interface LookbackRow extends SweepRow {
   hypotheses: Record<string, { p_earth_reached: number; local_approx: string }>;
-  log10_bf_headline_verified: number | null;
 }
 
 function RunViewer({ r }: { r: RunResult }) {
@@ -224,6 +268,12 @@ function RunViewer({ r }: { r: RunResult }) {
               </li>
             ))}
           </ul>
+          <LookbackSweep
+            series={sweepSeries(rows)}
+            tValidKyr={shortestTValidKyr(Object.values(thresholds).map((t) => t.t_valid_gyr * 1e6))}
+            tier="archive"
+            caption="Each line is one geometry: the verified headline log10 BF recomputed with T fixed at each grid value. Red-ringed points are beyond that hypothesis pair's infinite-disk validity limit."
+          />
           <table className="tbl tbl-compact">
             <thead>
               <tr>

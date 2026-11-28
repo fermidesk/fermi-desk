@@ -1,6 +1,8 @@
 import { get, type Adversary, type Finding, type Registry } from "../api";
+import { HipWink, ZooPeek, useZooAlien } from "../components/eggs";
 import { Command, ErrorBox, Hash, Loading, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
-import { decSignAudit, decSignHeadline, secondaryNote } from "../lib/adversary";
+import { decSignAudit, decSignHeadline, hipRevision, secondaryNote } from "../lib/adversary";
+import { findZooId } from "../lib/eggs";
 import { fmtCount, fmtDec, gaiaIdOrNone } from "../lib/background";
 
 /**
@@ -65,9 +67,24 @@ function DecSignDetail({ finding }: { finding: Finding }) {
   );
 }
 
+/** The headline number of the HIP 1692 finding (its multiplier), read from the payload. */
+function HipDetail({ finding }: { finding: Finding }) {
+  const r = hipRevision(finding);
+  if (!r) return null;
+  return (
+    <p className="small num">
+      EIRP floor <HipWink factor={r.factor} legacyPc={r.legacyPc} canonicalPc={r.canonicalPc} /> the legacy value: {r.legacyPc.toFixed(1)} pc →{" "}
+      {r.canonicalPc.toFixed(1)} pc.
+    </p>
+  );
+}
+
 export function AdversaryShelf({ seed }: { seed: number }) {
   const adv = useApi(() => get<Adversary>(`/api/adversary?seed=${seed}`), [seed]);
   const reg = useApi(() => get<Registry>("/api/registry"), []);
+  // E1 (DESIGN.md Sec. 4): opt-in only. The alien exists only if a Zoo hypothesis is registered.
+  const zooId = reg.data ? findZooId(reg.data.hypotheses.tier_3) : null;
+  const zoo = useZooAlien(zooId !== null);
   return (
     <div className="view">
       <p className="eyebrow">Adversary feed · seed <span className="num">{seed}</span></p>
@@ -90,6 +107,7 @@ export function AdversaryShelf({ seed }: { seed: number }) {
                   <StatusPill status={f.status} /> <span className={`sev sev-${f.severity}`}>{f.severity}</span> <b>{f.check}</b>
                 </header>
                 <p>{f.summary}</p>
+                <HipDetail finding={f} />
                 <DecSignDetail finding={f} />
                 {f.citations.length ? <p className="muted small">{f.citations.join(" · ")}</p> : null}
                 <Command text={f.repro_command} />
@@ -112,9 +130,12 @@ export function AdversaryShelf({ seed }: { seed: number }) {
           <Loading what="registry" />
         ) : (
           <div className="cards2">
-            {reg.data.hypotheses.tier_3.map((h) => (
-              <article key={h.id} className="q-card">
-                <span className="badge-quarantine">QUARANTINED — ZERO EMPIRICAL SCORE</span>
+            {reg.data.hypotheses.tier_3.map((h) => {
+              const card = (
+              <article key={h.id} className="q-card" data-hypothesis={h.id}>
+                <span className="badge-quarantine" onClick={(e) => zoo.onBadgeClick(e.timeStamp)}>
+                  QUARANTINED — ZERO EMPIRICAL SCORE
+                </span>
                 <h3>{h.name}</h3>
                 <p className="muted small">{h.id}</p>
                 <p>{h.quarantine_reason}</p>
@@ -132,7 +153,15 @@ export function AdversaryShelf({ seed }: { seed: number }) {
                   </div>
                 ) : null}
               </article>
-            ))}
+              );
+              return h.id === zooId ? (
+                <ZooPeek key={h.id} state={zoo.state} onDismiss={zoo.dismiss}>
+                  {card}
+                </ZooPeek>
+              ) : (
+                card
+              );
+            })}
           </div>
         )}
       </section>

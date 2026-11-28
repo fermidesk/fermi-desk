@@ -9,7 +9,35 @@ import {
   type PointingMergePolicy,
   type RadioMode,
 } from "../api";
-import { ErrorBox, Hash, HelpPopover, Loading, Panel, TierBadge, TierSetBadge, useApi } from "../components/ui";
+import { GalaxySchematic } from "../components/charts/GalaxySchematic";
+import { JeffreysBar } from "../components/charts/JeffreysBar";
+import { LookbackSweep } from "../components/charts/LookbackSweep";
+import { Control, ErrorBox, Hash, HelpPopover, Loading, Panel, SegOptions, TierBadge, TierSetBadge, useApi } from "../components/ui";
+import {
+  CHANNELS_CONTROL,
+  CHANNEL_LABEL,
+  DISK_PROFILE_CONTROL,
+  EARTH_CONTROL,
+  GEOMETRY_CONTROL,
+  ILLUSTRATIVE_CONTROL,
+  LOOKBACK_CONTROL,
+  RADIO_MODE_CONTROL,
+  SEED_CONTROL,
+  TABLE_TAB_CONTROL,
+  channelsCaption,
+  diskProfileCaption,
+  earthCaption,
+  geometryCaption,
+  illustrativeCaption,
+  lookbackCaption,
+  radioModeCaption,
+  seedCaption,
+  tableTabCaption,
+  type TableTab,
+} from "../lib/controls";
+import { schematicModel } from "../lib/galaxy";
+import { termInputs } from "../lib/jeffreys";
+import { fmtTKyr, nodeSeries, shortestTValidKyr, sweepSummary, verifiedTerms } from "../lib/lookback";
 import { fmtCount } from "../lib/background";
 import {
   CORRELATION_CAVEAT,
@@ -34,9 +62,9 @@ import {
   isIllustrative,
   parseSeed,
   showIllustrativeBanner,
+  worstTier,
 } from "../lib/format";
 import {
-  DISK_PROFILE_LABELS,
   DISK_PROFILE_OPTIONS,
   GEOMETRY_OPTIONS,
   MARGINALIZE_LABEL,
@@ -49,20 +77,21 @@ import {
 export type View = "overview" | "macro" | "radio" | "infrared" | "adversary" | "queue";
 
 const COMPONENT_ORDER = ["earth_unreached", "radio", "solar_system", "radio+solar_system", "infrared"];
-const CHANNELS: { id: Channel; label: string }[] = [
-  { id: "radio", label: "Radio" },
-  { id: "infrared", label: "Infrared" },
-  { id: "solar_system", label: "Solar System" },
-];
+const CHANNELS: readonly Channel[] = ["radio", "infrared", "solar_system"];
+const RADIO_MODES: readonly RadioMode[] = ["flat_probability", "distance_scaled_eirp"];
+const TABLE_TABS: readonly TableTab[] = ["lr", "raw"];
 
 export function MacroDesk({
   seed,
   setSeed,
   go,
+  allowedSeeds = null,
 }: {
   seed: number;
   setSeed: (s: number) => void;
   go: (v: View) => void;
+  /** Seeds a read-only host answers (/api/health); null on a local read-write server. */
+  allowedSeeds?: readonly number[] | null;
 }) {
   const [geometry, setGeometry] = useState<Geometry>("thin_disk_2d");
   const [diskProfile, setDiskProfile] = useState<DiskProfile>("uniform");
@@ -73,7 +102,7 @@ export function MacroDesk({
   const [channels, setChannels] = useState<Channel[]>(["radio", "infrared", "solar_system"]);
   const [illustrative, setIllustrative] = useState(false);
   const [seedText, setSeedText] = useState(String(seed));
-  const [tab, setTab] = useState<"lr" | "raw">("lr");
+  const [tab, setTab] = useState<TableTab>("lr");
 
   const geo = geometryRequest({ geometry, diskProfile, marginalizeLookback: marginalize });
   const req: CompareRequest = {
@@ -125,6 +154,16 @@ export function MacroDesk({
   const guardActive = flatBackgroundGuardActive(mergePolicy, radioMode, radioOn);
   const earthNote = earthUnreachedNote({ geometry, diskProfile, marginalized: marg !== null });
   const bgHyps = hyps.filter((h) => h.radio?.background);
+  // Chart inputs: all read from the receipt, so a chart can never disagree with the tables.
+  const numHyp = hl ? res?.hypotheses[hl.numerator] : undefined;
+  const denHyp = hl ? res?.hypotheses[hl.denominator] : undefined;
+  const pair = [numHyp, denHyp].filter((h): h is NonNullable<typeof h> => !!h);
+  const tValidKyr = shortestTValidKyr(pair.map((h) => h.expansion?.t_valid_kyr));
+  const schematic = pair.length === 2 ? schematicModel({ geometry, profile: diskProfile, hypotheses: pair, lookbackNodesGyr: marg?.quadrature.lookback_gyr ?? null }) : null;
+  const vTerms = verifiedTerms(hl);
+  const sweep = marg ? nodeSeries(numHyp, denHyp, vTerms) : [];
+  const sweepStats = sweepSummary(sweep);
+  const sweepTier = worstTier(vTerms.flatMap((t) => hl?.term_data_tiers[t] ?? []));
 
   return (
     <div className="view">
@@ -145,92 +184,71 @@ export function MacroDesk({
         </aside>
       </div>
 
-      <div className="controls" role="group" aria-label="comparison controls">
-        <Seg
-          label="Geometry"
-          value={geometry}
-          options={[...GEOMETRY_OPTIONS]}
-          onChange={(v) => setGeometry(v as Geometry)}
-        />
+      <div className="controls controls-grid" role="group" aria-label="comparison controls">
+        <Control label={GEOMETRY_CONTROL.label} help={GEOMETRY_CONTROL.help} caption={geometryCaption(geometry, tValidKyr)}>
+          <SegOptions label={GEOMETRY_CONTROL.label} value={geometry} options={GEOMETRY_OPTIONS} labels={GEOMETRY_CONTROL.options} onChange={setGeometry} />
+        </Control>
         {showDiskProfile(geometry) ? (
-          <Seg
-            label="Disk profile"
-            value={diskProfile}
-            options={[...DISK_PROFILE_OPTIONS]}
-            labels={DISK_PROFILE_LABELS}
-            onChange={(v) => setDiskProfile(v as DiskProfile)}
-          />
+          <Control label={DISK_PROFILE_CONTROL.label} help={DISK_PROFILE_CONTROL.help} caption={diskProfileCaption(diskProfile)}>
+            <SegOptions label={DISK_PROFILE_CONTROL.label} value={diskProfile} options={DISK_PROFILE_OPTIONS} labels={DISK_PROFILE_CONTROL.options} onChange={setDiskProfile} />
+          </Control>
         ) : null}
-        <Seg
-          label="Radio mode"
-          value={radioMode}
-          options={["flat_probability", "distance_scaled_eirp"]}
-          onChange={(v) => setRadioMode(v as RadioMode)}
-          warn={radioMode === "distance_scaled_eirp" ? "luminosity function is illustrative" : undefined}
-        />
-        <div className="ctl ctl-wide">
-          <span className="ctl-label">
-            {MERGE_POLICY_CONTROL_LABEL}{" "}
-            <HelpPopover label={MERGE_POLICY_CONTROL_LABEL} {...MERGE_POLICY_HELP} />
-          </span>
-          <div className="seg seg-tall" role="radiogroup" aria-label={MERGE_POLICY_CONTROL_LABEL}>
-            {MERGE_POLICY_OPTIONS.map((o) => (
-              <button
-                key={o}
-                role="radio"
-                aria-checked={o === mergePolicy}
-                className={o === mergePolicy ? "on" : ""}
-                onClick={() => setMergePolicy(o)}
-              >
-                <span className="seg-plain">{MERGE_POLICY_LABELS[o]}</span>
-                <span className="seg-enum">{o}</span>
-              </button>
-            ))}
-          </div>
-          <span className={guardActive ? "ctl-caption ctl-caption-warn" : "ctl-caption"} aria-live="polite">
-            {mergeCaption}
-          </span>
-        </div>
-        <div className="ctl">
-          <span className="ctl-label">Conditioning &amp; channels</span>
+        <Control
+          label={RADIO_MODE_CONTROL.label}
+          help={RADIO_MODE_CONTROL.help}
+          caption={radioModeCaption(radioMode, radioOn)}
+          warn={radioOn && radioMode === "distance_scaled_eirp"}
+        >
+          <SegOptions label={RADIO_MODE_CONTROL.label} value={radioMode} options={RADIO_MODES} labels={RADIO_MODE_CONTROL.options} onChange={setRadioMode} />
+        </Control>
+        <Control label={MERGE_POLICY_CONTROL_LABEL} help={MERGE_POLICY_HELP} caption={mergeCaption} warn={guardActive}>
+          <SegOptions label={MERGE_POLICY_CONTROL_LABEL} value={mergePolicy} options={MERGE_POLICY_OPTIONS} labels={MERGE_POLICY_LABELS} onChange={setMergePolicy} />
+        </Control>
+        <Control label={EARTH_CONTROL.label} help={EARTH_CONTROL.help} caption={earthCaption(earth)}>
+          <label className={`marg-toggle ${earth ? "on" : ""}`}>
+            <input type="checkbox" checked={earth} onChange={(e) => setEarth(e.target.checked)} />
+            <span>{EARTH_CONTROL.optionOn}</span>
+            <span className="seg-enum">condition_on_earth_unreached</span>
+          </label>
+        </Control>
+        <Control label={LOOKBACK_CONTROL.label} help={LOOKBACK_CONTROL.help} caption={lookbackCaption(marginalize, marg?.quadrature.n_points)}>
+          <label className={`marg-toggle ${marginalize ? "on" : ""}`}>
+            <input type="checkbox" checked={marginalize} onChange={(e) => setMarginalize(e.target.checked)} />
+            <span>{MARGINALIZE_LABEL}</span>
+            <span className="seg-enum">marginalize_lookback</span>
+          </label>
+        </Control>
+        <Control label={CHANNELS_CONTROL.label} help={CHANNELS_CONTROL.help} caption={channelsCaption(channels, radioMode)}>
           <div className="checks">
-            <label>
-              <input type="checkbox" checked={earth} onChange={(e) => setEarth(e.target.checked)} /> Earth
-              unreached
-            </label>
             {CHANNELS.map((c) => (
-              <label key={c.id}>
-                <input
-                  type="checkbox"
-                  checked={channels.includes(c.id)}
-                  disabled={channels.length === 1 && channels.includes(c.id)}
-                  onChange={() => toggleChannel(c.id)}
-                />{" "}
-                {c.label}
+              <label key={c}>
+                <input type="checkbox" checked={channels.includes(c)} disabled={channels.length === 1 && channels.includes(c)} onChange={() => toggleChannel(c)} />{" "}
+                {CHANNEL_LABEL[c]} <span className="seg-enum">{c}</span>
               </label>
             ))}
           </div>
-        </div>
-        <div className="ctl">
-          <span className="ctl-label">Seed</span>
-          <input
-            className="seed-input num"
-            value={seedText}
-            inputMode="numeric"
-            aria-label="rng seed"
-            onChange={(e) => setSeedText(e.target.value)}
-            onBlur={commitSeed}
-            onKeyDown={(e) => e.key === "Enter" && commitSeed()}
-          />
-        </div>
-        <label className={`illus-toggle ${illustrative ? "on" : ""}`}>
-          <input type="checkbox" checked={illustrative} onChange={(e) => setIllustrative(e.target.checked)} />
-          <span>Include Illustrative Channels in Headline BF</span>
-        </label>
-        <label className={`marg-toggle ${marginalize ? "on" : ""}`}>
-          <input type="checkbox" checked={marginalize} onChange={(e) => setMarginalize(e.target.checked)} />
-          <span>{MARGINALIZE_LABEL}</span>
-        </label>
+        </Control>
+        <Control label={SEED_CONTROL.label} help={SEED_CONTROL.help} caption={seedCaption(seed, allowedSeeds)} warn={!!allowedSeeds && !allowedSeeds.includes(seed)}>
+          <div className="ctl-row">
+            <input
+              className="seed-input num"
+              value={seedText}
+              inputMode="numeric"
+              aria-label="rng seed"
+              onChange={(e) => setSeedText(e.target.value)}
+              onBlur={commitSeed}
+              onKeyDown={(e) => e.key === "Enter" && commitSeed()}
+            />
+            <span className="seg-enum">seed · press Enter to apply</span>
+          </div>
+        </Control>
+        <Control label={ILLUSTRATIVE_CONTROL.label} help={ILLUSTRATIVE_CONTROL.help} caption={illustrativeCaption(illustrative)} warn={illustrative} full>
+          <label className={`illus-toggle ${illustrative ? "on" : ""}`}>
+            <input type="checkbox" checked={illustrative} onChange={(e) => setIllustrative(e.target.checked)} />
+            <span>{ILLUSTRATIVE_CONTROL.optionOn}</span>
+            <span className="seg-enum">include_illustrative</span>
+          </label>
+        </Control>
       </div>
 
       {error ? <ErrorBox error={error} /> : null}
@@ -303,6 +321,87 @@ export function MacroDesk({
           </ul>
         ) : null}
       </div>
+
+      {hl ? (
+        <Panel
+          title="Where each term lands on the Jeffreys scale"
+          aside={
+            <span className="chart-key">
+              <span>
+                <i className="key-published" />
+                published
+              </span>
+              <span>
+                <i className="key-archive" />
+                archive
+              </span>
+              <span>
+                <i className="key-model" />
+                model term
+              </span>
+              <span>
+                <i className="key-illustrative" />
+                illustrative (hatched)
+              </span>
+            </span>
+          }
+        >
+          <JeffreysBar
+            terms={termInputs(hl.log10_bf_by_term, hl.term_data_tiers, head?.terms ?? [], COMPONENT_ORDER)}
+            headline={head?.log10_bf ?? null}
+            policy={head?.policy ?? null}
+            numerator={hl.numerator}
+            denominator={hl.denominator}
+            headlineIllustrative={banner}
+          />
+        </Panel>
+      ) : null}
+
+      {schematic ? (
+        <Panel
+          title="What the two regimes look like in the Galaxy"
+          aside={
+            <span className="chart-key">
+              <span>
+                <i className="key-neutral" />
+                settlement front (model)
+              </span>
+              <span>
+                <i className="key-archive" />
+                finite disk edge
+              </span>
+              <span>
+                <i className="key-warn" />
+                validity limit exceeded
+              </span>
+            </span>
+          }
+        >
+          <GalaxySchematic model={schematic} />
+        </Panel>
+      ) : null}
+
+      {marg && sweep.length > 0 ? (
+        <Panel title="Lookback sweep — what each T node says on its own" aside={<span className="muted small">per-node diagnostic · not the marginal headline</span>}>
+          <LookbackSweep
+            series={[{ key: "receipt", label: `${sweep.length} nodes`, points: sweep }]}
+            tValidKyr={tValidKyr}
+            tier={sweepTier}
+            caption={
+              <>
+                Each point is the Bayes factor the verified terms ({vTerms.join(" + ") || "none"}) would give if T were fixed at that quadrature node
+                {sweepStats ? (
+                  <>
+                    : from <span className="num">{fmtLog10(sweepStats.min, 3)}</span> to <span className="num">{fmtLog10(sweepStats.max, 3)}</span>, largest in
+                    magnitude at T = {fmtTKyr(sweepStats.peakTKyr)}; {sweepStats.nViolated} of {sweep.length} nodes break the infinite-disk approximation
+                  </>
+                ) : null}
+                . The headline above is the prior-weighted marginal in likelihood space, not an average of these points. Hover a point for its value.
+              </>
+            }
+          />
+        </Panel>
+      ) : null}
 
       {hl ? (
         <Panel title="Bayes-factor terms (shared channels)" aside={<span className="muted small">illustrative rows are hatched</span>}>
@@ -414,17 +513,19 @@ export function MacroDesk({
 
       <Panel
         title="Hypothesis comparison"
-        aside={
-          <div className="tabs">
-            <button className={tab === "lr" ? "tab on" : "tab"} onClick={() => setTab("lr")}>
-              log10 LR vs null
-            </button>
-            <button className={tab === "raw" ? "tab on" : "tab"} onClick={() => setTab("raw")}>
-              raw log10 P(data | H)
-            </button>
-          </div>
-        }
       >
+        <div className="controls controls-inline controls-grid">
+          <Control label={TABLE_TAB_CONTROL.label} help={TABLE_TAB_CONTROL.help} caption={tableTabCaption(tab)} full>
+            <div className="tabs tabs-tall" role="radiogroup" aria-label={TABLE_TAB_CONTROL.label}>
+              {TABLE_TABS.map((t) => (
+                <button key={t} type="button" role="radio" aria-checked={tab === t} className={tab === t ? "tab on" : "tab"} onClick={() => setTab(t)}>
+                  <span className="seg-plain">{TABLE_TAB_CONTROL.options[t]}</span>
+                  <span className="seg-enum">{t === "lr" ? "log10_lr_vs_null" : "log10_p_data_given_h"}</span>
+                </button>
+              ))}
+            </div>
+          </Control>
+        </div>
         <div className="scroll-x">
           <table className="tbl">
             <thead>
@@ -498,36 +599,6 @@ export function MacroDesk({
         <button className="btn" onClick={() => go("infrared")}>→ Infrared drill-down</button>
         <button className="btn" onClick={() => go("adversary")}>→ Tier-3 Quarantine &amp; Adversary</button>
       </div>
-    </div>
-  );
-}
-
-function Seg({
-  label,
-  value,
-  options,
-  onChange,
-  warn,
-  labels,
-}: {
-  label: string;
-  value: string;
-  options: string[];
-  onChange: (v: string) => void;
-  warn?: string | undefined;
-  labels?: Record<string, string> | undefined;
-}) {
-  return (
-    <div className="ctl">
-      <span className="ctl-label">{label}</span>
-      <div className="seg" role="radiogroup" aria-label={label}>
-        {options.map((o) => (
-          <button key={o} role="radio" aria-checked={o === value} className={o === value ? "on" : ""} onClick={() => onChange(o)}>
-            {labels?.[o] ?? o}
-          </button>
-        ))}
-      </div>
-      {warn ? <span className="ctl-warn">⚠ {warn}</span> : null}
     </div>
   );
 }

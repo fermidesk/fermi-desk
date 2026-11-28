@@ -126,16 +126,31 @@ def prewarm_app_caches(app: FastAPI) -> dict[str, float]:
 
     Offline, like every route. Targets: ``/api/health`` validation, the default
     ``thin_disk_2d`` comparison, the ``finite_disk_3d`` uniform comparison, the radio and
-    infrared drill-downs and the adversary feed. After it returns, ``/api/health`` reports
-    ``prewarmed: true`` and those requests are cache hits.
+    infrared drill-downs, the adversary feed and (v0.2.3b) the ``/api/queue`` load, whose
+    linked-evidence blocks are otherwise built on the first Action Queue visit. After it
+    returns, ``/api/health`` reports ``prewarmed: true`` and those requests are cache hits.
+
+    The queue target goes through the same ``store()`` as the route: on a read-only server
+    it opens the database with SQLite ``mode=ro`` and writes nothing. A target that answers
+    HTTP 503 (a read-only host whose queue was not pre-seeded) is recorded in
+    ``app.state.prewarm_unavailable`` and skipped, so the rest of the desk still starts;
+    any other error propagates.
     """
     timings: dict[str, float] = {}
+    unavailable: dict[str, str] = {}
     for name, fn in app.state.prewarm_targets:
         t0 = time.perf_counter()
-        fn()
+        try:
+            fn()
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            detail = exc.detail
+            unavailable[name] = str(detail.get("error") if isinstance(detail, dict) else detail)
         timings[name] = time.perf_counter() - t0
     app.state.prewarmed = True
     app.state.prewarm_seconds = timings
+    app.state.prewarm_unavailable = unavailable
     return timings
 
 
@@ -402,6 +417,29 @@ def create_app(
             status_code=422, content={"error": type(exc).__name__, "detail": str(exc)}
         )
 
+    # ------------------------------------------------------- runtime provenance
+    def runtime_git() -> tuple[str, str]:
+        """``(git_sha, git_head)`` this server reports (ruling v0.2.3-R6).
+
+        The only caller of ``git_state(..., allow_env_fallback=True)``: in a container
+        without ``.git`` the served provenance is the commit declared at build time through
+        ``$FERMI_DESK_GIT_SHA``. Nothing outside this module honours that variable.
+        """
+        return git_state(root, allow_env_fallback=True)
+
+    def served(rec: dict) -> dict:
+        """Stamp a payload computed for serving with the runtime provenance.
+
+        The engine's receipts are strictly git-backed and say ``unknown`` in a git-less
+        container. Only that placeholder is replaced, and only by a valid declared commit;
+        a ``dirty`` tree or a real commit id reported by git is never overwritten, and
+        ``results_sha256`` (which hashes the numerical results only) is unaffected.
+        """
+        if rec.get("git_sha") == "unknown":
+            git_sha, git_head = runtime_git()
+            return {**rec, "git_sha": git_sha, "git_head": git_head}
+        return rec
+
     # ------------------------------------------------------------- cached cores
     @lru_cache(maxsize=4)
     def validation(sha: str) -> dict:
@@ -558,13 +596,14 @@ def create_app(
                 h["expansion"]["local_validity_criterion"] = (
                     f"v_exp * T <= {LOCAL_VALIDITY_KPC:g} kpc (infinite-disk approximation)"
                 )
-        return json_safe(rec)
+        return json_safe(served(rec))
 
     @lru_cache(maxsize=8)
     def ir_cached(sha: str, seed: int) -> dict:
         from fermi_desk.inference.ir_drilldown import run_ir_drilldown
 
-        return json_safe(run_ir_drilldown(graph, seed=seed, pair=IR_PAIR, n_trials=ir_n_trials))
+        rec = run_ir_drilldown(graph, seed=seed, pair=IR_PAIR, n_trials=ir_n_trials)
+        return json_safe(served(rec))
 
     @lru_cache(maxsize=8)
     def adversary_cached(sha: str, seed: int) -> dict:
@@ -578,7 +617,7 @@ def create_app(
                 cites += yaml.safe_load((root / claim).read_text("utf-8")).get("citations", [])
             f["citations"] = cites
             f["repro_command"] = f"uv run fermi-desk adversary run --seed {seed}"
-        return json_safe(rec)
+        return json_safe(served(rec))
 
     @lru_cache(maxsize=2)
     def background_cached(sha: str) -> dict:
@@ -675,7 +714,7 @@ def create_app(
         )
 
     def sha() -> str:
-        return git_state(root)[0]
+        return runtime_git()[0]
 
     def writable() -> None:
         # Runs before the job lookup, so a read-only server reveals nothing about job state.
@@ -723,7 +762,7 @@ def create_app(
     # ------------------------------------------------------------------ routes
     @app.get("/api/health", response_model=HealthOut)
     def health() -> dict:
-        git_sha, git_head = git_state(root)
+        git_sha, git_head = runtime_git()
         v = validation(git_sha)
         cal_sha = (ir_survey.infrared.sigma_sys_calibration_sha256) if ir_survey.infrared else None
         return {
@@ -1003,11 +1042,15 @@ def create_app(
         ("radio_drilldown", radio_drilldown),
         ("infrared_drilldown", lambda: infrared_drilldown(warm_seed)),
         ("adversary", lambda: adversary(warm_seed)),
+        # v0.2.3b: the queue's linked evidence (Gate #1 bounds, large-N campaign, background
+        # EIG) is seed-independent; warming it makes the first Action Queue visit a cache hit.
+        ("queue", queue),
     ]
     app.state.prewarm_targets = targets
     app.state.prewarm_seed = warm_seed
     app.state.prewarmed = False
     app.state.prewarm_seconds = {}
+    app.state.prewarm_unavailable = {}
     app.state.allowed_seeds = allowed
 
     # ------------------------------------------------------------ static bundle

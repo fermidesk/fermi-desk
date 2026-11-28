@@ -15,6 +15,30 @@ export function decSignAudit(f: Finding): DecSignAuditDetails | null {
   return d as DecSignAuditDetails;
 }
 
+export interface HipRevision {
+  /** EIRP_min multiplier of the canonical distance relative to the legacy one. */
+  factor: number;
+  legacyPc: number;
+  canonicalPc: number;
+}
+
+/**
+ * The distance revision reported by the `hip1692_distance_revision` finding: the canonical
+ * catalog distance, the legacy one and the resulting EIRP_min multiplier. Null for any other
+ * finding or when a field is missing (nothing is filled in from memory).
+ */
+export function hipRevision(f: Finding): HipRevision | null {
+  if (f.check !== "hip1692_distance_revision") return null;
+  const label = f.details["canonical_label"];
+  const dists = f.details["distances"] as Record<string, { distance_pc?: unknown; eirp_factor_vs_legacy?: unknown } | undefined> | undefined;
+  if (typeof label !== "string" || !dists) return null;
+  const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const factor = num(dists[label]?.eirp_factor_vs_legacy);
+  const canonicalPc = num(dists[label]?.distance_pc);
+  const legacyPc = num(dists["isaacson_2017_legacy"]?.distance_pc);
+  return factor === null || canonicalPc === null || legacyPc === null ? null : { factor, legacyPc, canonicalPc };
+}
+
 const band = ([lo, hi]: readonly [number, number]) => {
   const sign = (x: number) => (x < 0 ? `−${Math.abs(x)}` : `+${x}`);
   return `${sign(lo)}° to ${sign(hi)}°`;

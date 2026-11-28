@@ -1,7 +1,9 @@
 import { get, post, type Adversary, type CompareRequest, type CompareResponse, type Health, type Queue, type Registry } from "../api";
-import { ErrorBox, TierBadge, TierSetBadge, useApi } from "../components/ui";
+import { ErrorBox, StatusPill, TierBadge, TierSetBadge, useApi } from "../components/ui";
+import { realizedEig } from "../lib/boed";
 import { bfReading, fmtLog10, fmtMultiplier, fmtNum } from "../lib/format";
-import { adversaryFacts, topArchivalJob } from "../lib/overview";
+import { fmtInt, healthLargeN } from "../lib/largeN";
+import { adversaryFacts, archivalSummary } from "../lib/overview";
 import type { View } from "./MacroDesk";
 
 // The Overview's fixed reference run: the Macro Desk defaults at seed 42 (the same request
@@ -32,7 +34,10 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
   // Live provenance straight from /api/health (read from the verified calibration file).
   const nControls = health?.n_controls ?? null;
   const facts = adversaryFacts(adv.data);
-  const top = topArchivalJob(queue.data);
+  const archival = archivalSummary(queue.data);
+  const top = archival?.topOpen ?? null;
+  const largeN = healthLargeN(health?.large_n_false_alarm_3sigma);
+  const servedSeeds = health?.allowed_seeds ?? null;
   const nOpen = queue.data ? [...queue.data.tier1_archival, ...queue.data.tier0_compute].filter((j) => j.status === "open").length : null;
   const head = cmp.data?.receipt.results.headline.headline;
   const reading = bfReading(head?.log10_bf);
@@ -59,6 +64,13 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
             View Open Experiments{nOpen !== null ? <span className="num muted"> · {nOpen} open</span> : null}
           </button>
         </div>
+        {health?.read_only ? (
+          <p className="ro-notice" data-note="read-only">
+            Read-only public host{servedSeeds ? `: it answers seed${servedSeeds.length > 1 ? "s" : ""} ${servedSeeds.join(", ")} only` : ""}
+            {health.prewarmed ? ", from caches filled at startup" : ""}. Queue runs, replays and other seeds need a local clone (
+            <code>uv run fermi-desk serve</code>).
+          </p>
+        ) : null}
       </section>
 
       {/* 2 - live status telemetry */}
@@ -71,6 +83,18 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
           <p>
             + <span className="num">{nControls ?? dash}</span> <span className="muted">AllWISE multi-patch controls</span>
           </p>
+          {health?.large_n_n_controls ? (
+            <p data-stat="large-n">
+              + <span className="num">{fmtInt(health.large_n_n_controls)}</span> <span className="muted">large-N withheld controls</span>{" "}
+              {health.large_n_control_data_tier ? <TierBadge tier={health.large_n_control_data_tier} /> : null}
+              {largeN ? (
+                <span className="small num muted">
+                  {" "}
+                  · 3σ false alarms {largeN}
+                </span>
+              ) : null}
+            </p>
+          ) : null}
           <p className="tele-foot">
             {radioSurvey ? <TierBadge tier={radioSurvey.data_tier} /> : null}{" "}
             {health?.calibration_data_tier ? <TierBadge tier={health.calibration_data_tier} /> : null}{" "}
@@ -120,17 +144,40 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
           {adv.error ? <ErrorBox error={adv.error} /> : null}
         </article>
 
-        <article className="tele-card">
-          <p className="eyebrow">Top ignorance-shrinking target</p>
-          <p className="tele-id">{top ? top.job_id : queue.loading ? "…" : dash}</p>
-          <p className="tele-big num">
-            {top ? fmtNum(top.expected_eig_bits, 4) : dash} <span className="tele-unit">expected bits</span>
-          </p>
-          <p className="small muted">
-            Tier-1 archival · <span className="num">{top ? `${fmtNum(top.utility_score, 3)} bits/hr` : dash}</span>
-          </p>
-          {queue.error ? <ErrorBox error={queue.error} /> : null}
-        </article>
+        {top || !archival ? (
+          <article className="tele-card" data-card="top-target">
+            <p className="eyebrow">Top ignorance-shrinking target</p>
+            <p className="tele-id">{top ? top.job_id : queue.loading ? "…" : dash}</p>
+            <p className="tele-big num">
+              {top ? fmtNum(top.expected_eig_bits, 4) : dash} <span className="tele-unit">expected bits</span>
+            </p>
+            <p className="small muted">
+              Tier-1 archival · <span className="num">{top ? `${fmtNum(top.utility_score, 3)} bits/hr` : dash}</span>
+              {archival ? ` · ${archival.completed} of ${archival.total} archival jobs completed` : ""}
+            </p>
+            {queue.error ? <ErrorBox error={queue.error} /> : null}
+          </article>
+        ) : (
+          <article className="tele-card" data-card="archival-completed">
+            <p className="eyebrow">Tier-1 archival experiments</p>
+            <p className="tele-big num">
+              {archival.completed}/{archival.total} <span className="tele-unit">completed</span>
+            </p>
+            {archival.done.map((j) => {
+              const realized = realizedEig(j);
+              return (
+                <p key={j.job_id} className="small">
+                  <span className="tele-id">{j.job_id}</span> <StatusPill status={j.status} />
+                  <br />
+                  <span className="num muted">
+                    predicted {fmtNum(j.expected_eig_bits, 3)} bits{realized ? ` · realized ${fmtNum(realized.bits, 3)} bits (${realized.basis})` : ""}
+                  </span>
+                </p>
+              );
+            })}
+            <p className="small muted">No archival job is open: every registered prediction above has its realized evidence in the Action Queue.</p>
+          </article>
+        )}
       </section>
 
       {/* 3 - how the desk works */}

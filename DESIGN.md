@@ -32,7 +32,7 @@ Every interactive control added to `Macro Desk`, `Radio`, `Infrared`, or `Action
 2. **1-Line Dynamic Caption:** A concise sentence directly under the control group that updates immediately when the active option changes, stating *what physically changes* and *whether it affects the verified headline*.
 3. **Inline `?` Popover:** A compact trigger explaining the physical trade-off, key citation/invariant, and CLI flag equivalent (`--geometry`, `--radio-mode`, `--pointing-merge-policy`, etc.).
 
-### Global "How to Read This Desk" Reference Drawer (Planned)
+### Global "How to Read This Desk" Reference Drawer (Shipped — `v0.2.3b`)
 A single slide-over drawer accessible from the persistent header covering four recurring concepts in plain English:
 - **Bayes Factors (`log10 BF`) & Jeffreys' Scale:** Why `|log10 BF| < 0.5` means verified data cannot separate the two regimes (and why null verdicts are first-class results).
 - **Data Tiers:** Exact meaning of emerald (`published_catalog`), cyan (`reproduced_archive`), and amber (`illustrative_calibration`) badges.
@@ -49,13 +49,13 @@ Visualizations replace dense numeric tables with immediate physical intuition us
 |---|---|---|---|---|
 | `V1` | Radio Drill-Down | 692-Target Distance vs. `EIRP_min` Log-Log Scatter (with HIP 1692 highlight) | **Shipped** (`v0.1.0`) | Done |
 | `V2` | Infrared Drill-Down | Angular Separation × Background Flux Blend-Recovery Heatmap Matrix | **Shipped** (`v0.1.0` / `v0.1.2`) | Done |
-| `V3` | Macro Desk | Inline `?` Popovers + 1-Line Dynamic Captions for all controls (`geometry`, `radio_mode`, `disk_profile`, `T` marginalization, `pointing_merge_policy`, `earth_unreached`) | **Planned (Incremental)** | Start `v0.2.1b`, maintain every sprint |
-| `V4` | Macro Desk | Diverging `log10 BF` Channel Bar on Jeffreys Scale (`±0.5`, `±1`, `±2`), visually separating verified vs. illustrative channels | **Planned** | Pre-launch UI polish (`v0.2.3`) |
-| `V5` | Macro Desk | Reactive Galactic Disk & Bubble Schematic (top-down + edge-on SVG showing Earth at `8 kpc`, Frequent/Slow vs. Rare/Fast fronts, and the `T_valid = 52.2 kyr` cliff) | **Planned** | Pre-launch UI polish (`v0.2.3`) |
-| `V6` | Macro Desk / Queue | Lookback-Time (`T`) Sweep Curve with `T_valid = 52.2 kyr` vertical cutoff | **Planned** | Pre-launch UI polish (`v0.2.3`) |
-| `V7` | Radio Drill-Down | GBT `8.4'` Off-Axis Beam Roll-Off $B(\theta)$ + $d^2$ Attenuation Visual (explaining why 288k background stars collapse from `0.827` to `0.0145` bits) | **Planned** | `v0.2.1b` or `v0.2.3` |
-| `V8` | Infrared Drill-Down | 1D PSF Cross-Section (`1"` galaxy inside `13.69"` Atlas PSF vs. `unWISE`) + 15-Point Contamination Flip Strip (Suazo vs. Zackrisson crossing `LR = 1.0`) | **Planned** | Post-`unWISE` (`v0.2.2` / `v0.2.3`) |
-| `V9` | Action Queue | BOED Priority Scatter (`Expected EIG Bits` vs. `Effort Hours` with diagonal `bits/hr` contours) | **Planned** | Pre-launch UI polish (`v0.2.3`) |
+| `V3` | Macro Desk | Inline `?` Popovers + 1-Line Dynamic Captions for all controls (`geometry`, `radio_mode`, `disk_profile`, `T` marginalization, `pointing_merge_policy`, `earth_unreached`) | **Shipped (`v0.2.3b`)** | Done; maintain every sprint |
+| `V4` | Macro Desk | Diverging `log10 BF` Channel Bar on Jeffreys Scale (`±0.5`, `±1`, `±2`), visually separating verified vs. illustrative channels | **Shipped (`v0.2.3b`)** | Done |
+| `V5` | Macro Desk | Reactive Galactic Disk & Bubble Schematic (top-down + edge-on SVG showing Earth at `8 kpc`, Frequent/Slow vs. Rare/Fast fronts, and the `T_valid = 52.2 kyr` cliff) | **Shipped (`v0.2.3b`)** | Done |
+| `V6` | Macro Desk / Queue | Lookback-Time (`T`) Sweep Curve with `T_valid = 52.2 kyr` vertical cutoff | **Shipped (`v0.2.3b`)** | Done |
+| `V7` | Radio Drill-Down | GBT `8.4'` Off-Axis Beam Roll-Off $B(\theta)$ + $d^2$ Attenuation Visual (explaining why the realized `119,947` Gaia DR3 background stars add only `0.00235` bits in the physical mode vs. `0.651` bits flat, beside the `0.0145` / `0.827` synthetic-proxy predictions; EIG bars amber, `illustrative_calibration` inputs in both modes) | **Shipped (`v0.2.3b`)** | Done |
+| `V8` | Infrared Drill-Down | 1D PSF Cross-Section (`1"` galaxy inside `13.69"` Atlas PSF vs. `unWISE`) + 15-Point Contamination Flip Strip (Suazo vs. Zackrisson crossing `LR = 1.0`) | **Shipped (`v0.2.3b`)** | Done |
+| `V9` | Action Queue | BOED Priority Scatter (`Expected EIG Bits` vs. `Effort Hours` with diagonal `bits/hr` contours) | **Shipped (`v0.2.3b`)** | Done |
 
 ---
 
@@ -68,11 +68,11 @@ Playful details are welcome so curious visitors and BYOA contributors enjoy expl
 3. **Accessible & Motion-Safe:** Honor `@media (prefers-reduced-motion: reduce)` and allow instant dismissal via click or `Escape`.
 4. **Offline Native Assets Only:** Tiny inline SVG + CSS + console text only; zero third-party images or network calls.
 
-### Planned Easter Eggs
-- **`E1` — "I'm Not Here" Zoo Alien:** Triple-clicking the Tier-3 `QUARANTINED — ZERO EMPIRICAL SCORE` badge (or typing `zoo` outside text inputs) peeks a tiny monochrome SVG alien over the Zoo Hypothesis card saying *"I'm not here. (Compliance: 100.0%. Please do not notify the Adversary.)"*; clicking it retreats with `log10 BF = 0.000000 (still quarantined)`.
-- **`E2` — DevTools 1.42 GHz Console Dish:** One-time boot greeting in the browser console with an ASCII radio dish pointing developers and agent builders to `AGENTS.md` and `GET /api/queue`.
-- **`E3` — Los Alamos 1950 Pulse:** Double-clicking the header observatory glyph runs a single subtle radar sweep and displays *"Where is everybody? — Los Alamos, 1950 (still 0 detections)."*
-- **`E4` — HIP 1692 Neighborhood Wink:** Clicking the `1,176×` badge reveals a subtle footnote: *"23 pc and 789 pc are slightly different neighborhoods."*
+### Easter Egg Registry
+- **`E1` — "I'm Not Here" Zoo Alien — Shipped (`v0.2.3b`):** Triple-clicking the Tier-3 `QUARANTINED — ZERO EMPIRICAL SCORE` badge (or typing `zoo` outside text inputs) peeks a tiny monochrome SVG alien over the Zoo Hypothesis card saying *"I'm not here. (Compliance: 100.0%. Please do not notify the Adversary.)"*; clicking it retreats with `log10 BF = 0.000000 (still quarantined)`.
+- **`E2` — DevTools 1.42 GHz Console Dish — Shipped (`v0.2.3b`):** One-time boot greeting in the browser console with an ASCII radio dish pointing developers and agent builders to `AGENTS.md` and `GET /api/queue`.
+- **`E3` — Los Alamos 1950 Pulse — Shipped (`v0.2.3b`):** Double-clicking the header observatory glyph runs a single subtle radar sweep and displays *"Where is everybody? — Los Alamos, 1950 (still 0 detections)."*
+- **`E4` — HIP 1692 Neighborhood Wink — Shipped (`v0.2.3b`):** Clicking the `1,176×` badge reveals a subtle footnote: *"23 pc and 789 pc are slightly different neighborhoods."*
 
 ---
 

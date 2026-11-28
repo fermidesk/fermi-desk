@@ -1314,8 +1314,10 @@ def test_prewarm_fills_the_seed_42_caches_offline(ro_env):
         "radio_drilldown",
         "infrared_drilldown",
         "adversary",
+        "queue",  # v0.2.3b: the read-only /api/queue load
     ]
     assert all(t >= 0 for t in timings.values())
+    assert app.state.prewarm_unavailable == {}  # the pre-seeded queue was readable
     assert _ok(client, "/api/health")["prewarmed"] is True
     # The landing requests are now cache hits.
     for body in ({}, {"geometry_mode": "finite_disk_3d"}):
@@ -1327,6 +1329,268 @@ def test_prewarm_fills_the_seed_42_caches_offline(ro_env):
     again = prewarm_app_caches(app)
     assert sum(again.values()) < 5.0
     assert _snapshot(tmp / "queue.sqlite") == before
+
+
+def test_prewarm_loads_the_queue_read_only_and_serves_it_from_cache(ro_env, monkeypatch):
+    """v0.2.3b: /api/queue is a prewarm target; on a public host it opens the DB mode=ro."""
+    import fermi_desk.api as api_mod
+    from fermi_desk.api import prewarm_app_caches
+    from fermi_desk.queue import runners
+
+    client, tmp = ro_env
+    app = client.app
+    before = _snapshot(tmp / "queue.sqlite")
+    targets = dict(app.state.prewarm_targets)
+    assert list(targets)[-1] == "queue"
+    opened = []
+    real_store = api_mod.JobStore
+
+    class SpyStore(real_store):
+        def __init__(self, path, *, read_only=False):
+            opened.append(read_only)
+            super().__init__(path, read_only=read_only)
+
+    monkeypatch.setattr(api_mod, "JobStore", SpyStore)
+    monkeypatch.setattr(app.state, "prewarm_targets", [("queue", targets["queue"])])
+    timings = prewarm_app_caches(app)
+    assert list(timings) == ["queue"] and app.state.prewarm_unavailable == {}
+    assert opened == [True]  # the only store ever opened was the read-only one
+    assert _snapshot(tmp / "queue.sqlite") == before  # zero writes
+    # The first visitor's request re-uses the warmed linked evidence: the campaign block is
+    # never recomputed (the evidence builder is not called again).
+    calls = []
+    real_evidence = runners.control_fields_evidence
+    monkeypatch.setattr(
+        runners,
+        "control_fields_evidence",
+        lambda *a, **k: calls.append(1) or real_evidence(*a, **k),
+    )
+    q = _ok(client, "/api/queue")
+    assert calls == []
+    job = next(j for j in q["tier1_archival"] if j["job_id"] == runners.CONTROL_FIELDS_JOB_ID)
+    assert job["status"] == "completed" and job["output_sha256"] == LARGE_N_SHA256
+    assert job["linked_evidence"]["large_n_control_campaign"]["artifact_sha256"] == LARGE_N_SHA256
+    assert _snapshot(tmp / "queue.sqlite") == before
+
+
+def test_prewarm_skips_an_unseeded_read_only_queue_and_creates_nothing(tmp_path):
+    from fastapi import HTTPException
+
+    from fermi_desk.api import prewarm_app_caches
+
+    missing = tmp_path / "nowhere" / "queue.sqlite"
+    app = create_app(ROOT, queue_path=missing, runs_dir=tmp_path / "runs", read_only=True)
+    targets = dict(app.state.prewarm_targets)
+    app.state.prewarm_targets = [("queue", targets["queue"])]
+    timings = prewarm_app_caches(app)
+    # HTTP 503 (queue_not_preseeded) is recorded and skipped: the desk still starts.
+    assert list(timings) == ["queue"] and app.state.prewarmed is True
+    assert app.state.prewarm_unavailable == {"queue": "queue_not_preseeded"}
+    assert not missing.exists() and not missing.parent.exists()
+
+    # Any other failure is not swallowed.
+    def boom():
+        raise HTTPException(status_code=400, detail="bad request")
+
+    app.state.prewarm_targets = [("boom", boom)]
+    with pytest.raises(HTTPException) as err:
+        prewarm_app_caches(app)
+    assert err.value.status_code == 400
+
+
+# ------------------------------------------------- v0.2.3b: container git provenance
+def _no_git(monkeypatch, exc):
+    import fermi_desk.inference.engine as engine
+
+    def refuse(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(engine.subprocess, "run", refuse)
+    return engine
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [FileNotFoundError("git"), __import__("subprocess").CalledProcessError(128, ["git"])],
+    ids=["no-git-binary", "not-a-repository"],
+)
+def test_git_state_env_fallback_is_opt_in_and_takes_full_commit_ids_only(
+    monkeypatch, tmp_path, exc
+):
+    """Ruling v0.2.3-R6: strictly git-backed by default; the declared SHA is opt-in."""
+    engine = _no_git(monkeypatch, exc)
+    sha1, sha256 = "0123456789abcdef0123456789abcdef01234567", "ab" * 32
+    monkeypatch.delenv(engine.GIT_SHA_ENV, raising=False)
+    assert engine.GIT_SHA_ENV == "FERMI_DESK_GIT_SHA"
+    assert engine.git_state(tmp_path) == ("unknown", "unknown")
+    assert engine.git_state(tmp_path, allow_env_fallback=True) == ("unknown", "unknown")
+    for declared, expected in (
+        (sha1, sha1),
+        (f"  {sha1.upper()}\n", sha1),  # trimmed and lower-cased
+        (sha256, sha256),  # SHA-256 object format
+    ):
+        monkeypatch.setenv(engine.GIT_SHA_ENV, declared)
+        assert engine.declared_git_sha() == expected
+        # Default call (CLI, queue, every promotion script): the declaration is ignored.
+        assert engine.git_state(tmp_path) == ("unknown", "unknown"), declared
+        assert engine.git_state(tmp_path, allow_env_fallback=False) == ("unknown", "unknown")
+        # Runtime serving opts in.
+        assert engine.git_state(tmp_path, allow_env_fallback=True) == (expected, expected)
+    # Anything that is not a full commit id is never reported as one, even when opted in.
+    for bad in (
+        "",
+        "unknown",
+        "main",
+        "v0.2.3",
+        sha1[:7],
+        sha1[:39],
+        sha1 + "0",
+        "g" * 40,
+        "dirty",
+    ):
+        monkeypatch.setenv(engine.GIT_SHA_ENV, bad)
+        assert engine.declared_git_sha() is None, bad
+        assert engine.git_state(tmp_path, allow_env_fallback=True) == ("unknown", "unknown"), bad
+
+
+def test_git_state_keeps_its_one_argument_signature():
+    """Promotion-script tests monkeypatch ``git_state`` with ``lambda root: ...``."""
+    import inspect
+
+    import fermi_desk.inference.engine as engine
+
+    params = inspect.signature(engine.git_state).parameters
+    assert list(params) == ["root", "allow_env_fallback"]
+    assert params["allow_env_fallback"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert params["allow_env_fallback"].default is False
+
+
+def test_a_working_checkout_always_wins_over_the_declared_sha(monkeypatch, client):
+    import subprocess
+
+    import fermi_desk.inference.engine as engine
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=ROOT, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    try:
+        head, dirty = git("rev-parse", "HEAD"), git("status", "--porcelain")
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("not running from a git checkout")
+    declared = "f" * 40
+    assert head != declared
+    monkeypatch.setenv(engine.GIT_SHA_ENV, declared)
+    live = ("dirty" if dirty else head, head)
+    assert engine.git_state(ROOT) == live
+    assert engine.git_state(ROOT, allow_env_fallback=True) == live
+    # The server reports the live tree too: a dirty tree is never dressed up as a commit.
+    h = _ok(client, "/api/health")
+    assert (h["git_sha"], h["git_head"]) == live
+
+
+def test_only_runtime_serving_honours_the_declared_sha(monkeypatch, client, graph):
+    """Ruling v0.2.3-R6, end to end in a git-less process with a valid declaration.
+
+    The server (health and the provenance of served compare / IR / adversary payloads)
+    reports the declared commit; the engine functions the CLI, the queue and the promotion
+    scripts call still say ``unknown``.
+    """
+    from fermi_desk.adversary.checks import run_adversary
+    from fermi_desk.inference.engine import RunConfig, run_comparison
+
+    engine = _no_git(monkeypatch, FileNotFoundError("git"))
+    declared = "0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setenv(engine.GIT_SHA_ENV, declared)
+
+    # Runtime serving.
+    h = _ok(client, "/api/health")
+    assert h["git_sha"] == declared and h["git_head"] == declared
+    assert h["validation_passed"] is True
+    cmp_ = client.post("/api/compare", json={}).json()
+    assert cmp_["receipt"]["git_sha"] == declared and cmp_["receipt"]["git_head"] == declared
+    ir = _ok(client, "/api/infrared/drilldown")
+    assert ir["git_sha"] == declared
+    adv = _ok(client, "/api/adversary")
+    assert adv["git_sha"] == declared and adv["git_head"] == declared
+
+    # Everything else: strictly git-backed, so "unknown" despite the declaration.
+    assert engine.git_state(ROOT) == ("unknown", "unknown")
+    cfg = RunConfig(
+        geometry="thin_disk_2d",
+        radio_mode="flat_probability",
+        seed=42,
+        n_mc=200,
+        headline_pair=("frequent_slow_expanders", "rare_fast_expanders"),
+    )
+    rec = run_comparison(graph, cfg, ["frequent_slow_expanders", "rare_fast_expanders"])
+    assert rec["git_sha"] == "unknown" and rec["git_head"] == "unknown"
+    adv_cli = run_adversary(
+        graph, seed=42, pair=("frequent_slow_expanders", "rare_fast_expanders"), n_mc=200
+    )
+    assert adv_cli["git_sha"] == "unknown"
+    # Same results as the served adversary payload (provenance never enters the hash).
+    assert adv_cli["results_sha256"] == adv["results_sha256"]
+
+    # Without a declaration the server says "unknown" as well.
+    monkeypatch.delenv(engine.GIT_SHA_ENV)
+    h = _ok(client, "/api/health")
+    assert h["git_sha"] == "unknown" and h["git_head"] == "unknown"
+
+
+PROMOTION_SCRIPTS = (
+    "fetch_wlodarczyk_sroka_288k.py",
+    "run_unwise_gate.py",
+    "run_wise_large_n_controls.py",
+    "run_wise_fits_gate2.py",
+    "run_wise_control_experiment.py",
+)
+
+
+@pytest.mark.parametrize("name", PROMOTION_SCRIPTS)
+def test_promotion_scripts_never_honour_the_declared_sha(monkeypatch, name):
+    """Ruling v0.2.3-R6: a clean-commit gate needs a clean live .git tree."""
+    import importlib.util
+    import re
+
+    source = (ROOT / "scripts" / name).read_text("utf-8")
+    # The scripts neither opt in nor read the variable themselves ...
+    assert "allow_env_fallback" not in source and "FERMI_DESK_GIT_SHA" not in source
+    assert "declared_git_sha" not in source and "os.environ" not in source
+    # ... and every call is the strict one-argument form.
+    calls = re.findall(r"git_state\(([^)]*)\)", source)
+    assert calls and all(c.strip() == "ROOT" for c in calls), calls
+
+    spec = importlib.util.spec_from_file_location(f"r6_{name[:-3]}", ROOT / "scripts" / name)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    engine = _no_git(monkeypatch, FileNotFoundError("git"))
+    assert mod.git_state is engine.git_state
+    monkeypatch.setenv(engine.GIT_SHA_ENV, "0123456789abcdef0123456789abcdef01234567")
+    # In a git-less tree the script sees "unknown", which every gate refuses.
+    assert mod.git_state(mod.ROOT) == ("unknown", "unknown")
+
+
+def test_container_image_declares_its_release_commit():
+    """Dockerfile: ARG GIT_SHA -> ENV FERMI_DESK_GIT_SHA (text checks; no build here)."""
+    import fermi_desk.inference.engine as engine
+
+    docker = (ROOT / "Dockerfile").read_text("utf-8")
+    lines = [ln.strip() for ln in docker.splitlines()]
+    assert "ARG GIT_SHA=unknown" in lines
+    assert f"ENV {engine.GIT_SHA_ENV}=${{GIT_SHA}}" in lines
+    # The default must be rejected by the helper, so an image built without the argument
+    # reports "unknown" rather than a made-up commit.
+    assert engine._DECLARED_GIT_SHA_RE.fullmatch("unknown") is None
+    # Declared in the runtime stage (an ARG does not cross stages), before the server starts.
+    runtime = docker.index("AS runtime")
+    assert runtime < docker.index("ARG GIT_SHA=unknown") < docker.index("ENV FERMI_DESK_GIT_SHA")
+    assert docker.index("ENV FERMI_DESK_GIT_SHA") < docker.rindex("CMD [")
+    assert "--build-arg GIT_SHA=" in docker
+    compose = (ROOT / "compose.yaml").read_text("utf-8")
+    assert "--build-arg GIT_SHA=" in compose
+    assert "rate" in compose.lower() and "marginalize_lookback" in compose
 
 
 def test_serve_cli_wires_allowed_seeds_and_prewarm(monkeypatch):

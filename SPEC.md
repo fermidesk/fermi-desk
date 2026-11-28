@@ -533,7 +533,7 @@ stays `illustrative_calibration`, and the IR channel stays out of the verified h
   otherwise. `GET /api/health` reports `unwise_gate_sha256`, `unwise_gate_data_tier`,
   `unwise_n_controls`, `unwise_n_calibration` and `unwise_n_withheld`.
 
-**Large-N W3 centroid false-alarm campaign (v0.2.3a; proposed for planning ratification).**
+**Large-N W3 centroid false-alarm campaign (v0.2.3a; ratified, rulings v0.2.3-R1 to v0.2.3-R4).**
 Tier-1 archival job `wise_independent_control_fields`. Gate #1 fitted `sigma_sys` on 77
 calibration stars and saw 0/77 withheld 3-sigma centroid false alarms (95% Clopper-Pearson
 upper bound 4.68%), with 2/77 in sample on the calibration half. v0.2.3a tests the same frozen
@@ -541,7 +541,7 @@ floor on a much larger, strictly withheld sample (`models/wise_large_n.py`,
 `scripts/run_wise_large_n_controls.py`). Nothing measured on the new sample is used as a
 threshold; there is no calibration half.
 
-- **Measurement (proposed ruling v0.2.3-P1).** Exactly the Gate #1 statistic: the
+- **Measurement (ruling v0.2.3-R1).** Exactly the Gate #1 statistic: the
   Gaussian-windowed W3 centroid on a 60 arcsec AllWISE Atlas W3 cutout against the Gaia DR3
   position propagated to epoch 2010.5, with `sigma_stat = FWHM / (2.355 SNR_W3)` and
   `r / sigma_tot = r / sqrt(sigma_stat^2 + sigma_sys^2)`. The v0.2.3a brief asked for a
@@ -558,7 +558,7 @@ threshold; there is no calibration half.
   native 1.375 arcsec pixels and the cutout must contain every pixel within 3 FWHM of the
   star, and a centroid estimate outside the cutout is counted (`centroid_diverged`) and
   entered as a flag in conservative rows instead of being dropped.
-- **Sample (proposed ruling v0.2.3-P2).** Seeded patches of radius 2 deg whose whole cone lies
+- **Sample (ruling v0.2.3-R2).** Seeded patches of radius 2 deg whose whole cone lies
   at `|b| > 30 deg`, clear of LMC/SMC/M31, at least 12 deg apart, and at least 6 deg (and never
   less than the sum of the cone radii) from every one of the 12 Gate #1 **and** the 16 unWISE
   patch centres, so no cone overlaps a locked one. Default 60 patches with at most 24 controls
@@ -570,7 +570,7 @@ threshold; there is no calibration half.
   (`SeedSequence([seed, 0x4C4F, patch index])`) until the cap; there is no cross-patch top-up.
   Any Gaia DR3 id shared with `wise_sigma_sys_control.json` (154) or
   `unwise_w3_gate_withheld.json` (252) raises `LeakageError`.
-- **Evaluation (proposed ruling v0.2.3-P3).** At the locked floor, and side by side at the
+- **Evaluation (ruling v0.2.3-R3).** At the locked floor, and side by side at the
   legacy 0.5 arcsec baseline and at zero floor: flag counts with exact 95% Clopper-Pearson
   intervals at 3, 4 and 5 sigma, where the k-sigma screen flags
   `r / sigma_tot > sqrt(-2 ln p_k)` with `p_3 = 0.0027` (the frozen Gate #1 constant) and
@@ -582,7 +582,7 @@ threshold; there is no calibration half.
   moment, seeded bootstrap) and the in-sample screen at the fresh robust floor are
   **diagnostics**: the schema raises `LeakageError` if the evaluation floor is not the locked
   Gate #1 number.
-- **Realized information (proposed ruling v0.2.3-P4).** The job's registered EIG is
+- **Realized information (ruling v0.2.3-R4).** The job's registered EIG is
   `I(C;K)` about which illustrative IR calibration holds, with
   `K ~ Binomial(200,000, alpha_C)` end-to-end false positives (`alpha_C` from 1.1e-6 to
   5.5e-5). The campaign measures one screen's 3-sigma rate (nominal 2.7e-3, larger than every
@@ -773,8 +773,8 @@ transition is non-destructive: only `open` / `claimed` rows move (a claim keeps 
 `claimed_by`), and `expected_eig_bits` stays the registered prediction; the realized value is
 linked evidence (`fermi-desk background-field`, `GET /api/queue`).
 
-**Tier-1 completion of `wise_independent_control_fields` (v0.2.3a; proposed for planning
-ratification, v0.2.3-P4).** The same non-destructive rule: once the IR survey pins the
+**Tier-1 completion of `wise_independent_control_fields` (v0.2.3a; ratified, ruling
+v0.2.3-R4).** The same non-destructive rule: once the IR survey pins the
 promoted large-N artifact, `fermi-desk queue seed` records the job `completed` with
 `output_sha256` = the artifact's file hash and `code_git_sha` = the commit that queried the
 archives. `expected_eig_bits` stays the registered 1.058 bits (the prediction for 200,000
@@ -783,7 +783,7 @@ control stars); the realized outcome is linked evidence in `GET /api/queue`
 bounds) and in `fermi-desk ir-drilldown`. The job's `archival_script` is now
 `scripts/run_wise_large_n_controls.py`.
 
-### 4.5 Public-Host `--read-only` Contract (v0.2.3a; proposed for planning ratification, v0.2.3-P5)
+### 4.5 Public-Host `--read-only` Contract (v0.2.3a; ratified, ruling v0.2.3-R5)
 `fermi-desk serve --read-only` (required for any non-loopback `--host`) is the only supported
 public deployment. In that mode:
 
@@ -802,9 +802,11 @@ public deployment. In that mode:
    `/api/queue/{job_id}/run` and `/replay` stay HTTP `403`, refused before any database access.
 4. **Prewarm.** `--prewarm` (default off; on in the image) fills the seed-42 caches before the
    port opens: `/api/health` validation, the default `thin_disk_2d` comparison, the
-   `finite_disk_3d` uniform comparison, `/api/radio/drilldown`, `/api/infrared/drilldown` and
-   `/api/adversary`. `GET /api/health` reports `allowed_seeds`, `prewarmed` and, once promoted,
-   `large_n_control_sha256`, `large_n_control_data_tier`, `large_n_n_controls` and
+   `finite_disk_3d` uniform comparison, `/api/radio/drilldown`, `/api/infrared/drilldown`,
+   `/api/adversary` and (v0.2.3b) the `/api/queue` load, through the same read-only
+   `mode=ro` store as the route (zero writes; a queue that was not pre-seeded is skipped
+   and reported, not fatal). `GET /api/health` reports `allowed_seeds`, `prewarmed` and,
+   once promoted, `large_n_control_sha256`, `large_n_control_data_tier`, `large_n_n_controls` and
    `large_n_false_alarm_3sigma`.
 5. **Packaging.** The multi-stage `Dockerfile` builds `web/dist` with Node, installs the locked
    Python environment with `uv`, runs `fermi-desk validate` (the image does not build if a
@@ -817,7 +819,25 @@ Stated limits: the allowlist bounds the seed, not the other request options, so 
 `marginalize_lookback` request (1 - 2.5 minutes) or a `finite_disk_3d` merged request (~66 s)
 on an allowed seed is still computed on demand, and concurrent identical cold requests are not
 de-duplicated; the app has no authentication or rate limiting, which belong to the reverse
-proxy in front of it. In a container without git, `git_sha` is reported as `unknown`.
+proxy in front of it (`compose.yaml` states what to throttle).
+
+**Ruling v0.2.3-R6 (runtime-only `FERMI_DESK_GIT_SHA`; ratified in v0.2.3b).** A container
+has no git, so the image takes the release commit as a build argument
+(`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)`, exported as
+`FERMI_DESK_GIT_SHA`). The variable is honoured in exactly one place: runtime serving in
+`fermi_desk.api`, through `git_state(root, allow_env_fallback=True)`. There it supplies
+`git_sha` / `git_head` of `GET /api/health`, the cache key, and the provenance stamped on
+served `POST /api/compare`, `GET /api/infrared/drilldown` and `GET /api/adversary` payloads
+whose engine receipt says `unknown`. Only a full 40- or 64-hex commit id is accepted; a
+working checkout always wins; a `dirty` tree is never overwritten; `results_sha256` is
+unaffected. The value is declared by the build, not re-derived.
+
+Everywhere else `git_state(root)` is strictly git-backed and returns `unknown` when git
+cannot answer, whatever the environment says: every receipt written by the CLI or the queue,
+and every live-fetch / promotion script (`scripts/fetch_wlodarczyk_sroka_288k.py`,
+`scripts/run_unwise_gate.py`, `scripts/run_wise_large_n_controls.py`,
+`scripts/run_wise_fits_gate2.py`, `scripts/run_wise_control_experiment.py`). A clean-commit
+gate can therefore be passed only by a clean live `.git` tree, never by a declaration.
 
 ---
 
@@ -898,8 +918,8 @@ proxy in front of it. In a container without git, `git_sha` is reported as `unkn
    `wise_independent_control_fields` with `N >= 1,000` strictly withheld controls at
    `|b| > 30 deg` under the frozen Gate #1 floor, and harden `serve --read-only` for public
    hosting. **Implemented in v0.2.3a** (Sec. 4.3 "Large-N W3 centroid false-alarm campaign",
-   Sec. 4.5; proposed rulings v0.2.3-P1 to v0.2.3-P5 await planning ratification). The UI
-   panel for the campaign belongs to v0.2.3b.
+   Sec. 4.5; rulings v0.2.3-R1 to v0.2.3-R5, ratified in v0.2.3b). The UI panel for the
+   campaign shipped in v0.2.3b (`DESIGN.md` Sec. 3).
 
 ### v0.1.2: Public-Launch Gate #2 (brief: `docs/V0_1_2_GATE_2.md`)
 - Frozen-method real AllWISE W3 FITS blend screens on the 154 locked controls: empirical

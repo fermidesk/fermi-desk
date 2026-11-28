@@ -1,6 +1,32 @@
 import { useState } from "react";
-import { get, type FalseAlarm, type Gate2, type IrDrill, type UnwiseGate, type UnwiseScreenName } from "../api";
-import { ErrorBox, Hash, HelpPopover, Loading, Panel, TierBadge, useApi } from "../components/ui";
+import {
+  get,
+  post,
+  type CompareRequest,
+  type CompareResponse,
+  type FalseAlarm,
+  type Gate2,
+  type IrDrill,
+  type LargeNCampaign,
+  type UnwiseGate,
+  type UnwiseScreenName,
+} from "../api";
+import { FlipStrip } from "../components/charts/FlipStrip";
+import { PsfCrossSection } from "../components/charts/PsfCrossSection";
+import { Command, Control, ErrorBox, Hash, HelpPopover, Loading, Panel, SegOptions, TierBadge, useApi } from "../components/ui";
+import { FLOOR_VIEW_CONTROL, floorViewCaption, type FloorView } from "../lib/controls";
+import {
+  SIGMA_KEYS,
+  campaignRows,
+  campaignTitle,
+  fmtFloor,
+  fmtInt,
+  fmtRatePct,
+  lockedFloor,
+  twoEffects,
+  unpairedNote,
+} from "../lib/largeN";
+import { bracketPoints, flipPairs, psfSources } from "../lib/psf";
 import { cellColor, fmtNum, fmtPct } from "../lib/format";
 import {
   SCREEN_LABEL,
@@ -61,11 +87,12 @@ export function InfraredDrilldown({ seed }: { seed: number }) {
         <Hash sha={data.results_sha256} />
       </p>
       <CalibrationCard d={data} />
+      <LargeNPanel c={data.results.large_n_control_campaign} />
       <HeatmapPanel d={data} />
       <UnwiseComparisonPanel d={data} />
       <MatchedControlCard d={data} />
       <AnchorCard d={data} />
-      <FlipPanel d={data} />
+      <FlipPanel d={data} seed={seed} />
     </div>
   );
 }
@@ -177,8 +204,141 @@ function CalibrationCard({ d }: { d: IrDrill }) {
   );
 }
 
+/**
+ * v0.2.3b: the promoted large-N W3 centroid false-alarm campaign (reproduced_archive, cyan).
+ * Every number is read from `results.large_n_control_campaign`; the locked Gate #1 floor is
+ * shown as the threshold it is and is never refitted here.
+ */
+function LargeNPanel({ c }: { c: LargeNCampaign | null }) {
+  if (!c) {
+    return (
+      <Panel title="Large-N Independent Control Campaign">
+        <p className="muted">No large-N false-alarm artifact is pinned in the IR survey.</p>
+      </Panel>
+    );
+  }
+  const rows = campaignRows(c);
+  const effects = twoEffects(c);
+  const fresh = c.gate1_comparison.fresh_sigma_sys.large_n_in_sample_floor;
+  const locked = lockedFloor(c);
+  const primary = rows.find((r) => r.primary);
+  const fa3 = locked?.large_n.false_alarm["3"];
+  const nGate1 = locked?.gate1_withheld.n_stars ?? null;
+  return (
+    <Panel title={campaignTitle(c)} aside={<TierBadge tier={c.data_tier} />} className="panel-archive">
+      <p className="statement">
+        Does the centroid screen's false-alarm rate, tested on {fmtInt(nGate1)} withheld stars in Gate #1, hold on a sample
+        {nGate1 ? ` ${Math.round(c.n_withheld / nGate1)} times` : ""} larger? At the locked floor <b className="num">{fmtFloor(c.locked_sigma_sys_arcsec)}</b>{" "}
+        (never refitted) the 3σ screen flags <b className="num">{primary?.levels["3"].text ?? "—"}</b>{" "}
+        <span className="num">{primary?.levels["3"].interval}</span> of clean, isolated stars
+        {fa3 && typeof fa3.excess_ratio === "number" ? (
+          <>
+            {" "}
+            — <span className="num">{fa3.excess_ratio.toFixed(1)}</span> times the nominal <span className="num">{fmtRatePct(fa3.nominal_false_alarm)}</span>
+          </>
+        ) : null}
+        . A negative result for the screen, reported as measured.
+      </p>
+      <div className="scroll-x">
+        <table className="tbl tbl-compact ln-table" data-table="large-n">
+          <thead>
+            <tr>
+              <th>registration floor σ_sys</th>
+              <th>sample</th>
+              <th className="r">3σ false alarms</th>
+              <th className="r">4σ</th>
+              <th className="r">5σ</th>
+              <th className="r">Rayleigh KS p</th>
+              <th className="r">largest r / σ</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={`${r.floor}-${r.sample}`} className={`${r.primary ? "ln-primary" : ""} ${r.sample === "gate1_withheld" ? "ln-group" : ""}`} data-floor={r.floor} data-sample={r.sample}>
+                <td className="num">
+                  {r.sample === "gate1_withheld" ? (
+                    <>
+                      <b>{fmtFloor(r.sigmaSysArcsec)}</b> <span className="muted small">{r.floorLabel}</span>
+                    </>
+                  ) : null}
+                </td>
+                <td className="num">{r.sampleLabel}</td>
+                <td className="r num">
+                  {r.levels["3"].text} <span className="ln-ci">{r.levels["3"].interval}</span>
+                </td>
+                <td className="r num" title={`95% CP ${r.levels["4"].interval}`}>
+                  {r.levels["4"].count}
+                </td>
+                <td className="r num" title={`95% CP ${r.levels["5"].interval}`}>
+                  {r.levels["5"].count}
+                </td>
+                <td className="r num">{r.ksP}</td>
+                <td className="r num">{r.maxOffset}</td>
+              </tr>
+            ))}
+            <tr className="ln-group" data-floor="fresh_diagnostic">
+              <td className="num">
+                <b>{fmtFloor(fresh.sigma_sys_arcsec)}</b> <span className="warn small">DIAGNOSTIC — fitted on these same stars, never a threshold</span>
+              </td>
+              <td className="num">Large-N · n = {fmtInt(fresh.n_stars)} · in sample</td>
+              {SIGMA_KEYS.map((k) => (
+                <td key={k} className="r num muted">
+                  {fmtInt(fresh.false_alarm[k].n_flagged)}/{fmtInt(fresh.false_alarm[k].n_stars)}
+                </td>
+              ))}
+              <td className="r num muted">{fresh.ks_rayleigh_p_value === null ? "—" : Number(fresh.ks_rayleigh_p_value.toPrecision(3))}</td>
+              <td className="r num muted">{fresh.max_normalized_offset.toFixed(2)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p className="muted small">
+        Brackets are exact 95% Clopper–Pearson intervals; hover the 4σ / 5σ counts for theirs. “r / σ” is the centroid offset divided by its total error;
+        a clean sample follows a Rayleigh distribution, whose largest value among {fmtInt(c.n_withheld)} draws has a median of{" "}
+        {locked ? locked.large_n.rayleigh_expected_quantiles.max.toFixed(2) : "—"}.
+      </p>
+      {effects ? (
+        <>
+          <p className="eyebrow">Two separate effects, in plain English</p>
+          <div className="effects">
+            <div className="effect" data-effect="bulk">
+              <p>
+                <b>1 · The core is wider.</b>
+              </p>
+              <p>{effects.bulk}</p>
+            </div>
+            <div className="effect" data-effect="tail">
+              <p>
+                <b>2 · A tail no floor removes.</b>
+              </p>
+              <p>{effects.tail}</p>
+            </div>
+          </div>
+        </>
+      ) : null}
+      <p className="small">{unpairedNote(c)}</p>
+      <p className="caveat small">{c.tier_note}</p>
+      <p className="small num">
+        <b>Provenance.</b> pinned SHA-256 <Hash sha={c.file_sha256} n={16} /> · code <Hash sha={c.code_git_sha} n={12} /> · rule{" "}
+        <span className="num">{c.rule_version}</span> · locked floor file <Hash sha={c.locked_sigma_sys_sha256} n={12} /> · {fmtInt(c.n_patches)} patches at |b| ≥{" "}
+        {c.min_abs_b_deg.toFixed(2)}° · shares {fmtInt(c.n_shared_with_gate1)} stars with Gate #1 and {fmtInt(c.n_shared_with_unwise)} with the unWISE sample ·
+        archive window {c.query_window_utc[0]?.slice(0, 19)}Z to {c.query_window_utc[1]?.slice(0, 19)}Z
+      </p>
+      <Command text="uv run fermi-desk ir-drilldown --seed 42" />
+      <details>
+        <summary>Caveats ({c.caveats.length})</summary>
+        <ul className="small">
+          {c.caveats.map((cv) => (
+            <li key={cv}>{cv}</li>
+          ))}
+        </ul>
+      </details>
+    </Panel>
+  );
+}
+
 type Screen = "centroid" | "image";
-type FloorView = "measured" | "legacy" | "delta";
+const FLOOR_VIEWS: readonly FloorView[] = ["measured", "legacy", "delta"];
 
 function HeatmapPanel({ d }: { d: IrDrill }) {
   const r = d.results;
@@ -209,8 +369,8 @@ function HeatmapPanel({ d }: { d: IrDrill }) {
       aside={<TierBadge tier={SOURCE_TIER[src]} label={SOURCE_LABEL[src]} />}
       className={src === "synthetic" ? "panel-illustrative" : "panel-archive"}
     >
-      <div className="controls controls-inline">
-        <div className="ctl ctl-wide">
+      <div className="controls controls-inline controls-grid">
+        <div className="ctl ctl-wide ctl-full">
           <span className="ctl-label">
             {SOURCE_CONTROL_LABEL} <HelpPopover label="the three image sources" {...sourceHelp(unwise, gate)} />
           </span>
@@ -233,7 +393,7 @@ function HeatmapPanel({ d }: { d: IrDrill }) {
             {sourceCaption(src, ctx)}
           </span>
         </div>
-        <div className="ctl ctl-wide">
+        <div className="ctl ctl-wide ctl-full">
           <span className="ctl-label">
             {SCREEN_CONTROL_LABEL} <HelpPopover label="the blend screens" {...screenHelp(unwise)} />
           </span>
@@ -269,17 +429,21 @@ function HeatmapPanel({ d }: { d: IrDrill }) {
           </span>
         </div>
         {src === "synthetic" ? (
-          <div className="seg">
-            <button disabled={!r.floor_shift} className={floor === "measured" ? "on" : ""} onClick={() => setFloor("measured")}>
-              {fmtNum(r.by_floor[MEASURED]?.registration_floor.sigma_sys_arcsec, 3)}″ (Measured)
-            </button>
-            <button className={floor === "legacy" ? "on" : ""} onClick={() => setFloor("legacy")}>
-              {r.by_floor[LEGACY]!.registration_floor.sigma_sys_arcsec.toFixed(3)}″ (Legacy Suazo)
-            </button>
-            <button disabled={!r.floor_shift} className={floor === "delta" ? "on" : ""} onClick={() => setFloor("delta")}>
-              Delta (+gain)
-            </button>
-          </div>
+          <Control
+            label={FLOOR_VIEW_CONTROL.label}
+            help={FLOOR_VIEW_CONTROL.help}
+            caption={floorViewCaption(floor, r.by_floor[MEASURED]?.registration_floor.sigma_sys_arcsec, r.by_floor[LEGACY]?.registration_floor.sigma_sys_arcsec)}
+            full
+          >
+            <SegOptions
+              label={FLOOR_VIEW_CONTROL.label}
+              value={floor}
+              options={FLOOR_VIEWS}
+              labels={FLOOR_VIEW_CONTROL.options}
+              onChange={setFloor}
+              isDisabled={(v) => v !== "legacy" && !r.floor_shift}
+            />
+          </Control>
         ) : null}
       </div>
       {src === "unwise" && unwise ? (
@@ -401,6 +565,7 @@ function UnwiseComparisonPanel({ d }: { d: IrDrill }) {
           ))}
         </tbody>
       </table>
+      <PsfCrossSection sources={psfSources(d.results)} blendLimitArcsec={c.max_separation_arcsec} />
       <p className="muted small num">
         Stars: unWISE {src.unwise_w3.n_calibration} calibration / {src.unwise_w3.n_withheld} withheld
         {src.allwise_atlas_gate2
@@ -779,9 +944,26 @@ function AnchorCard({ d }: { d: IrDrill }) {
   );
 }
 
-function FlipPanel({ d }: { d: IrDrill }) {
+/** The Macro Desk's default comparison: the same body, so the server cache is shared. */
+const bracketRequest = (seed: number): CompareRequest => ({
+  geometry_mode: "thin_disk_2d",
+  radio_mode: "flat_probability",
+  condition_on_earth_unreached: true,
+  channels: ["radio", "infrared", "solar_system"],
+  include_illustrative: false,
+  seed,
+  disk_profile: "uniform",
+  marginalize_lookback: false,
+  pointing_merge_policy: "reject_duplicate_pointing_group",
+});
+
+function FlipPanel({ d, seed }: { d: IrDrill; seed: number }) {
   const f = d.results.contamination_flip;
   const lr = d.results.likelihood_ratio;
+  // The 15-point calibration bracket lives in the comparison receipt (ir_calibration_sweep).
+  // If it cannot be loaded the strip simply shows the contamination pairs alone.
+  const cmp = useApi(() => post<CompareResponse>("/api/compare", bracketRequest(seed)), [seed]);
+  const sweep = cmp.data?.receipt.results.ir_calibration_sweep ?? null;
   const val = (row: Record<string, unknown>, k: string) => (row[k] as { lr: number } | undefined)?.lr;
   return (
     <Panel
@@ -793,6 +975,8 @@ function FlipPanel({ d }: { d: IrDrill }) {
         Both published conventions side by side, no preferred convention. {f.lr_reading}. k = {lr.observed_candidates} candidates among
         n = {lr.n_targets.toLocaleString("en-US")}.
       </p>
+      <FlipStrip pairs={flipPairs(f.rows, MEASURED)} bracket={bracketPoints(sweep?.per_calibration)} numerator={lr.numerator} denominator={lr.denominator} />
+      {cmp.loading ? <p className="muted small">loading the calibration bracket from the comparison receipt…</p> : null}
       <table className="tbl">
         <thead>
           <tr>

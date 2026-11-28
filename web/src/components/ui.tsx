@@ -158,6 +158,79 @@ export function HelpPopover({
   );
 }
 
+interface HelpProps {
+  title: string;
+  tradeoff: string;
+  invariant: string;
+  cli: readonly string[];
+}
+
+/**
+ * One legible control (DESIGN.md Sec. 2): plain-English label, inline `?` popover, the
+ * control itself, and a one-line caption (aria-live) that the caller recomputes whenever
+ * the active option changes. `warn` turns the caption amber for an active warning state.
+ */
+export function Control({
+  label,
+  help,
+  caption,
+  warn = false,
+  full = false,
+  children,
+}: {
+  label: string;
+  help: HelpProps;
+  caption: string;
+  warn?: boolean;
+  /** Span the whole controls grid (for wide option groups). */
+  full?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div className={full ? "ctl ctl-anchor ctl-full" : "ctl ctl-anchor"}>
+      <span className="ctl-label">
+        {label} <HelpPopover label={label} {...help} />
+      </span>
+      {children}
+      <span className={warn ? "ctl-caption ctl-caption-warn" : "ctl-caption"} aria-live="polite">
+        {caption}
+      </span>
+    </div>
+  );
+}
+
+/**
+ * Segmented single-choice control: each option shows its plain-English label with the exact
+ * API / CLI enum beneath it in monospace, so runs stay reproducible from the page.
+ */
+export function SegOptions<T extends string>({
+  label,
+  value,
+  options,
+  labels,
+  onChange,
+  isDisabled,
+}: {
+  /** Accessible name of the group. */
+  label: string;
+  value: T;
+  options: readonly T[];
+  labels: Record<T, string>;
+  onChange: (v: T) => void;
+  isDisabled?: (v: T) => boolean;
+}) {
+  return (
+    <div className="seg seg-tall" role="radiogroup" aria-label={label}>
+      {options.map((o) => (
+        <button key={o} type="button" role="radio" aria-checked={o === value} className={o === value ? "on" : ""} disabled={isDisabled?.(o) ?? false} onClick={() => onChange(o)}>
+          <span className="seg-plain">{labels[o]}</span>
+          <span className="seg-enum">{o}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function StatusPill({ status }: { status: string }) {
   return <span className={`pill pill-${status}`}>{status}</span>;
 }

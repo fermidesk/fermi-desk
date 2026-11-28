@@ -1,8 +1,14 @@
 # syntax=docker/dockerfile:1
 # Public read-only desk (v0.2.3): fermi-desk serve --read-only --prewarm behind any reverse proxy.
 #
-#   docker build -t fermi-desk:0.2.3 .
+#   docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.2.3 .
 #   docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.2.3
+#
+# GIT_SHA is the release commit the image was built from. The image has no .git (see
+# .dockerignore), so without it /api/health and every served payload report git_sha
+# "unknown". Pass the full 40-hex commit id of a clean checkout: anything else is ignored.
+# Ruling v0.2.3-R6: only the running server honours it; CLI receipts and the promotion
+# scripts stay strictly git-backed and still say "unknown" inside the image.
 #
 # The image is self-contained and offline at runtime: no route performs outbound network
 # I/O, the queue database is seeded at build time and opened read-only (SQLite mode=ro),
@@ -48,6 +54,12 @@ RUN uv run --no-sync fermi-desk validate \
     && chmod 444 runs/queue.sqlite \
     && useradd --uid 10001 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin fermi
 
+# Release provenance. Declared after the build-time gates so that changing only the commit
+# id reuses every layer above. Read by fermi_desk.api only (git_state with
+# allow_env_fallback=True, ruling v0.2.3-R6), which accepts a full commit id only.
+ARG GIT_SHA=unknown
+ENV FERMI_DESK_GIT_SHA=${GIT_SHA}
+
 # Runtime: no syncing, no uv cache, HOME on the tmpfs (astropy config / cache directories).
 ENV UV_NO_SYNC=1 \
     UV_NO_CACHE=1 \
@@ -56,7 +68,8 @@ ENV UV_NO_SYNC=1 \
 USER fermi
 EXPOSE 8000
 
-# --prewarm fills the seed-42 caches before the port opens (about 30 s on a desktop CPU).
+# --prewarm fills the seed-42 caches (and the read-only /api/queue load) before the port
+# opens (about 30 s on a desktop CPU).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
     CMD ["/app/.venv/bin/python", "-c", "import json,sys,urllib.request as u; h=json.load(u.urlopen('http://127.0.0.1:8000/api/health', timeout=8)); sys.exit(0 if h['status']=='ok' and h['read_only'] else 1)"]
 

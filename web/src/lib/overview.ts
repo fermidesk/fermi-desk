@@ -59,3 +59,27 @@ export function topArchivalJob(q: Queue | null | undefined): Tier1Job | null {
 
 // v0.1.2: the AllWISE control count is read from /api/health (n_controls), which the server
 // takes from the verified calibration file, instead of summing the queue's linked evidence.
+
+export interface ArchivalSummary {
+  total: number;
+  completed: number;
+  open: number;
+  /** Highest-utility Tier-1 job that is still open (the next thing worth doing), if any. */
+  topOpen: Tier1Job | null;
+  /** Completed Tier-1 jobs, highest registered utility first. */
+  done: Tier1Job[];
+}
+
+/**
+ * v0.2.3b: state of the Tier-1 archival queue for the Overview. Once every job is completed
+ * the Overview stops advertising a finished experiment as the "top target" and lists what
+ * was completed instead. Null until the queue has loaded.
+ */
+export function archivalSummary(q: Queue | null | undefined): ArchivalSummary | null {
+  if (!q) return null;
+  const jobs = q.tier1_archival;
+  const byUtility = (a: Tier1Job, b: Tier1Job) => b.utility_score - a.utility_score;
+  const open = jobs.filter((j) => j.status !== "completed" && j.status !== "rejected").sort(byUtility);
+  const done = jobs.filter((j) => j.status === "completed").sort(byUtility);
+  return { total: jobs.length, completed: done.length, open: open.length, topOpen: open[0] ?? null, done };
+}

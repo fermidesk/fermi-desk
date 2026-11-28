@@ -20,6 +20,8 @@ import hashlib
 import itertools
 import json
 import math
+import os
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -1337,7 +1339,36 @@ def ir_reversal_sweep(ctx: RunContext, quiet_id: str, loud_id: str) -> dict:
 
 
 # --------------------------------------------------------------------- receipts
-def git_state(root: Path) -> tuple[str, str]:
+GIT_SHA_ENV = "FERMI_DESK_GIT_SHA"
+_DECLARED_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def declared_git_sha() -> str | None:
+    """Release commit declared through ``$FERMI_DESK_GIT_SHA``, or None.
+
+    Only a full 40-hex (SHA-1) or 64-hex (SHA-256) commit id is accepted; anything else
+    (unset, empty, the Dockerfile default ``unknown``, a branch name, a short hash) is
+    ignored, so a malformed value can never be reported as a commit.
+    """
+    value = os.environ.get(GIT_SHA_ENV, "").strip().lower()
+    return value if _DECLARED_GIT_SHA_RE.fullmatch(value) else None
+
+
+def git_state(root: Path, *, allow_env_fallback: bool = False) -> tuple[str, str]:
+    """``(git_sha, git_head)`` of the tree at ``root``; ``git_sha`` is ``dirty`` if modified.
+
+    Strictly git-backed by default (ruling v0.2.3-R6): where git cannot answer, both values
+    are ``unknown``, whatever the environment says. Every receipt written by the CLI or the
+    queue, and every promotion / live-fetch script, calls it this way, so a clean-commit
+    gate can only be passed by a clean live ``.git`` tree.
+
+    ``allow_env_fallback=True`` is for runtime serving only (``fermi_desk.api``): the
+    container image ships no ``.git`` (see ``.dockerignore``), so where git cannot answer,
+    the commit declared at build time through ``$FERMI_DESK_GIT_SHA`` (Dockerfile
+    ``ARG GIT_SHA``) is reported for both values. The build asserts it; this process cannot
+    re-derive it or test for a dirty tree. A working checkout always wins over the
+    declaration, and without a valid declaration both values are still ``unknown``.
+    """
     try:
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
@@ -1346,7 +1377,8 @@ def git_state(root: Path) -> tuple[str, str]:
             ["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True, check=True
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        return "unknown", "unknown"
+        declared = declared_git_sha() if allow_env_fallback else None
+        return (declared, declared) if declared is not None else ("unknown", "unknown")
     return ("dirty" if dirty else head), head
 
 

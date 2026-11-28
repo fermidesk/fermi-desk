@@ -284,3 +284,132 @@ button.door:hover { border-color: var(--accent); }
 .cmp-bar-cell { width: 28%; min-width: 120px; vertical-align: middle; }
 .cmp-bar { height: 8px; border-radius: 4px; background: var(--muted); }
 .cmp-bar-archive { background: var(--cyan); }
+
+/* ============================ v0.2.3b (DESIGN.md Sec. 2 - 4) ============================ */
+/* Control legibility: each control owns its label, `?` popover and one-line caption. The
+   popover is anchored to the control box (not to the ? button), so it never overflows. */
+.controls-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 430px), 1fr)); gap: 14px 26px; align-items: start; }
+.controls-grid .ctl, .ctl-anchor { position: relative; min-width: 0; }
+.controls-grid .ctl .help, .ctl-anchor .help { position: static; }
+.controls-grid .ctl .help-pop, .ctl-anchor .help-pop { top: 24px; width: min(440px, 100%); }
+.ctl-full { grid-column: 1 / -1; }
+.seg-tall { flex-wrap: wrap; }
+.ctl-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.tabs-tall .tab { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; text-align: left; }
+.tabs-tall .tab .seg-plain { font-size: 13px; }
+.ref-btn { font: 600 12px/1.6 var(--sans); padding: 2px 10px; border-radius: 999px; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--text); cursor: pointer; }
+.ref-btn:hover, .ref-btn:focus-visible { background: color-mix(in srgb, var(--accent) 22%, transparent); outline: none; }
+
+/* Reference drawer: slide-over, dismissed by its button, the backdrop or Escape. */
+.drawer-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(4, 7, 11, 0.62); animation: drawer-fade 0.18s ease-out; }
+.drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 41; width: min(560px, 94vw); overflow-y: auto; background: var(--panel); border-left: 1px solid var(--accent); box-shadow: -18px 0 40px rgba(0, 0, 0, 0.5); padding: 0 20px 28px; animation: drawer-in 0.22s ease-out; }
+.drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; position: sticky; top: 0; z-index: 1; background: var(--panel); padding: 14px 0 10px; border-bottom: 1px solid var(--line); }
+.drawer-head h2 { margin: 0; font-size: 17px; }
+.drawer section { padding: 14px 0 6px; border-bottom: 1px solid var(--line); }
+.drawer section:last-of-type { border-bottom: none; }
+.drawer h3 { margin: 0 0 6px; font-size: 14px; color: var(--accent); }
+.drawer p { margin: 6px 0; font-size: 13px; }
+.drawer dl { display: grid; grid-template-columns: minmax(0, max-content) 1fr; gap: 6px 12px; margin: 8px 0; font-size: 13px; }
+.drawer dt { font-weight: 600; }
+.drawer dt.mono { font: 600 12px/1.6 var(--mono); }
+.drawer dd { margin: 0; color: var(--text); }
+.drawer-rule { border-left: 3px solid var(--accent); background: rgba(34, 211, 238, 0.06); padding: 6px 10px; border-radius: 0 6px 6px 0; }
+.drawer-foot { color: var(--muted); font-size: 12px; margin-top: 12px; }
+@keyframes drawer-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes drawer-fade { from { opacity: 0; } to { opacity: 1; } }
+
+/* Native-SVG charts (V4 - V9). Tier colours are fixed: emerald published, cyan archive,
+   amber + dashes + hatching illustrative, slate model terms, red active warnings. */
+.chart-fig { margin: 0; min-width: 0; }
+.chart-fig .chart { max-width: 1060px; }
+.eyebrow .hash, .eyebrow .tier, .eyebrow code { text-transform: none; letter-spacing: normal; }
+.chart-fig figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; max-width: 110ch; line-height: 1.45; }
+.chart text { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 11px; fill: var(--muted); }
+.chart .c-strong { fill: var(--text); font-weight: 600; }
+.chart .c-sans { font-family: var(--sans); }
+.chart .c-small { font-size: 10px; }
+.chart .c-title { fill: var(--text); font: 600 12px var(--sans); }
+.c-axis { stroke: var(--muted); stroke-width: 1; fill: none; }
+.c-grid { stroke: var(--line); stroke-width: 1; fill: none; }
+.c-guide { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 4; fill: none; opacity: 0.7; }
+.c-zero { stroke: var(--text); stroke-width: 1; opacity: 0.75; fill: none; }
+.c-frame { fill: none; stroke: var(--line); }
+.band-null { fill: rgba(135, 150, 168, 0.2); }
+.band-substantial { fill: rgba(135, 150, 168, 0.11); }
+.band-strong { fill: rgba(135, 150, 168, 0.05); }
+.band-decisive { fill: none; }
+.t-published { fill: var(--emerald); }
+.t-archive { fill: var(--cyan); }
+.t-model { fill: #64748b; }
+.t-unknown { fill: var(--red); }
+.t-illustrative { stroke: var(--amber); stroke-width: 1; stroke-dasharray: 4 3; }
+.s-published { stroke: var(--emerald); fill: none; }
+.s-archive { stroke: var(--cyan); fill: none; }
+.s-illustrative { stroke: var(--amber); stroke-dasharray: 5 4; fill: none; }
+.s-model { stroke: #94a3b8; fill: none; }
+.s-neutral { stroke: var(--text); fill: none; }
+.s-warn { stroke: var(--red); fill: none; }
+.f-published { fill: var(--emerald); }
+.f-archive { fill: var(--cyan); }
+.f-illustrative { fill: var(--amber); }
+.f-warn { fill: var(--red); }
+.f-text { fill: var(--text); }
+.f-bg { fill: var(--bg); }
+.f-none { fill: none; }
+.chart .tx-published { fill: var(--emerald); }
+.chart .tx-archive { fill: var(--cyan); }
+.chart .tx-illustrative { fill: var(--amber); }
+.chart .tx-warn { fill: var(--red); font-weight: 700; }
+.chart .tx-quarantine { fill: #c4b5fd; }
+.warn-zone { fill: rgba(248, 113, 113, 0.07); }
+.chart-key { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--muted); margin: 6px 0 0; align-items: center; }
+.chart-key i { display: inline-block; width: 18px; height: 9px; margin-right: 5px; vertical-align: middle; border-radius: 2px; }
+.key-published { background: var(--emerald); }
+.key-archive { background: var(--cyan); }
+.key-model { background: #64748b; }
+.key-illustrative { border: 1px dashed var(--amber); background: repeating-linear-gradient(135deg, rgba(245, 158, 11, 0.45) 0 3px, transparent 3px 6px); }
+.key-warn { background: var(--red); height: 2px !important; }
+.key-neutral { border: 1px solid var(--text); background: rgba(216, 224, 234, 0.16); }
+.galaxy-disk { fill: rgba(135, 150, 168, 0.1); }
+.galaxy-sheet { fill: rgba(135, 150, 168, 0.06); }
+.bubble { fill: rgba(216, 224, 234, 0.16); stroke: var(--text); stroke-width: 1; }
+.bubble-outer { fill: rgba(216, 224, 234, 0.05); stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 3; }
+.bubble-hypo { fill: rgba(216, 224, 234, 0.07); stroke: var(--text); stroke-width: 1; stroke-dasharray: 6 4; }
+.sun-dot { fill: var(--text); }
+.node-ok { fill: var(--cyan); stroke: var(--bg); stroke-width: 1; }
+.node-violated { fill: var(--bg); stroke: var(--red); stroke-width: 2; }
+
+/* Large-N campaign card. */
+.ln-table td, .ln-table th { white-space: nowrap; }
+.ln-table .ln-ci { color: var(--muted); font-size: 11.5px; }
+.ln-primary td { background: rgba(34, 211, 238, 0.08); font-weight: 600; }
+.ln-group td { border-top: 1px solid color-mix(in srgb, var(--cyan) 35%, var(--line)); }
+.effects { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); margin: 10px 0; }
+.effect { border-left: 3px solid var(--cyan); background: rgba(34, 211, 238, 0.05); padding: 8px 12px; border-radius: 0 6px 6px 0; font-size: 13px; }
+.effect p { margin: 2px 0; }
+
+/* Easter eggs E1 - E4 (DESIGN.md Sec. 4): opt-in, dismissible, motion-safe, offline. */
+.brand-glyph { display: inline-block; width: 18px; height: 18px; vertical-align: -3px; color: var(--accent); cursor: default; user-select: none; }
+.brand-glyph svg { width: 100%; height: 100%; display: block; overflow: visible; }
+.glyph-sweep { transform-origin: 9px 9px; animation: egg-sweep 1.5s linear 1 both; }
+@keyframes egg-sweep { from { transform: rotate(0deg); opacity: 0.95; } 85% { opacity: 0.9; } to { transform: rotate(360deg); opacity: 0; } }
+@keyframes egg-fade { from { opacity: 0.9; } to { opacity: 0; } }
+.egg-toast { font: italic 12px/1.5 var(--sans); color: var(--text); border: 1px solid var(--line); border-radius: 999px; padding: 1px 10px; margin-left: 10px; background: var(--panel-2); cursor: pointer; }
+.zoo-wrap { position: relative; transition: margin-top 0.3s ease; }
+.zoo-wrap.zoo-open { margin-top: 46px; }
+.zoo-wrap > .q-card { position: relative; z-index: 1; }
+.zoo-alien { position: absolute; z-index: 0; top: 0; right: 22px; width: 34px; height: 40px; padding: 0; border: none; background: transparent; color: #c4b5fd; cursor: pointer; transform: translateY(4px); opacity: 0; transition: transform 0.35s ease, opacity 0.2s ease; }
+.zoo-alien svg { width: 100%; height: 100%; display: block; }
+.zoo-alien.up { transform: translateY(-34px); opacity: 1; }
+.zoo-says { position: absolute; z-index: 0; top: -42px; right: 66px; left: 0; margin: 0; text-align: right; font: italic 12px/1.4 var(--sans); color: #c4b5fd; }
+.zoo-says span { display: inline-block; border: 1px dashed #6b4fa3; border-radius: 8px; padding: 3px 9px; background: var(--bg); }
+.badge-quarantine { user-select: none; }
+.egg-badge { font: inherit; color: inherit; background: transparent; border: none; padding: 0; cursor: pointer; }
+.egg-badge:focus-visible { outline: 1px dotted var(--muted); outline-offset: 2px; }
+.egg-footnote { display: block; font: italic 12px/1.4 var(--sans); color: var(--muted); margin-top: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer, .drawer-backdrop { animation: none; }
+  .glyph-sweep { transform: none; animation: egg-fade 1.5s ease-out 1 both; }
+  .zoo-wrap, .zoo-alien { transition: none; }
+}

@@ -835,6 +835,21 @@ def test_no_network_outside_fetch_and_no_fetch_from_a_dirty_tree(script, monkeyp
         script.main(["--dry-run", "--fetch"])  # and only one
 
 
+def test_declared_build_sha_cannot_pass_the_clean_commit_gate(script, monkeypatch, capsys):
+    """Ruling v0.2.3-R6: in a git-less tree, $FERMI_DESK_GIT_SHA does not unlock a live fetch."""
+    import fermi_desk.inference.engine as engine
+
+    def no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(engine.subprocess, "run", no_git)
+    monkeypatch.setenv(engine.GIT_SHA_ENV, "0123456789abcdef0123456789abcdef01234567")
+    assert engine.declared_git_sha() is not None  # a valid declaration is present ...
+    assert script.git_state(script.ROOT) == ("unknown", "unknown")  # ... and is ignored
+    assert script.main(["--fetch"]) == 2
+    assert "Refusing a live fetch from a unknown git tree" in capsys.readouterr().err
+
+
 def test_atlas_cutout_url_reproduces_every_locked_gate1_url(script):
     """The tile path derived from coadd_id equals all 154 URLs IRSA SIA gave Gate #1."""
     d = json.loads((ROOT / "data/calibrations/wise_sigma_sys_control.json").read_text("utf-8"))

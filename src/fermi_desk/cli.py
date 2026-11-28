@@ -1367,7 +1367,7 @@ def serve(
         typer.Option(
             "--prewarm/--no-prewarm",
             help="Fill the seed-42 caches (health, default and finite-disk compare, radio / "
-            "infrared drill-downs, adversary) before accepting requests.",
+            "infrared drill-downs, adversary, queue) before accepting requests.",
         ),
     ] = False,
     root: Root = None,
@@ -1430,6 +1430,14 @@ def serve(
                 + ", ".join(f"{k} {v:.1f} s" for k, v in timings.items())
             )
         )
+        skipped = getattr(app_.state, "prewarm_unavailable", {})
+        if skipped:
+            console.print(
+                escape(
+                    "prewarm skipped (HTTP 503): "
+                    + ", ".join(f"{k} ({v})" for k, v in skipped.items())
+                )
+            )
     uvicorn.run(app_, host=host, port=port)
 
 

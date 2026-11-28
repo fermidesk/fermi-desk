@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DecSignAuditDetails, Finding } from "../api";
-import { decSignAudit, decSignHeadline, secondaryNote } from "./adversary";
+import { decSignAudit, decSignHeadline, hipRevision, secondaryNote } from "./adversary";
 
 const DETAILS: DecSignAuditDetails = {
   claim_path: "data/adversary_claims/isaacson_2017_dec_sign_flip.yaml",
@@ -101,5 +101,41 @@ describe("catalog_dec_sign_audit finding", () => {
     for (const t of DETAILS.affected_targets) {
       expect(t.gaia_dr3_source_id === null || typeof t.gaia_dr3_source_id === "string").toBe(true);
     }
+  });
+});
+
+describe("hip1692_distance_revision finding (v0.2.3b: E4 footnote inputs)", () => {
+  const hip = (details: Record<string, unknown>): Finding => ({
+    check: "hip1692_distance_revision",
+    status: "pass",
+    severity: "info",
+    summary: "",
+    details,
+    citations: [],
+    repro_command: "",
+  });
+  const DISTANCES = {
+    isaacson_2017_legacy: { distance_pc: 23.0, eirp_factor_vs_legacy: 1.0 },
+    gaia_dr2_bailer_jones_2018_r_est: { distance_pc: 752.614616349562, eirp_factor_vs_legacy: 1070.753801026462 },
+    gaia_dr3_inverse_parallax: { distance_pc: 788.7067, eirp_factor_vs_legacy: 1175.9135323721925 },
+  };
+  it("reads the canonical multiplier and both distances from the payload", () => {
+    expect(hipRevision(hip({ canonical_label: "gaia_dr3_inverse_parallax", distances: DISTANCES }))).toEqual({
+      factor: 1175.9135323721925,
+      legacyPc: 23.0,
+      canonicalPc: 788.7067,
+    });
+  });
+  it("follows the canonical label instead of assuming a distance", () => {
+    const r = hipRevision(hip({ canonical_label: "gaia_dr2_bailer_jones_2018_r_est", distances: DISTANCES }))!;
+    expect(r.canonicalPc).toBeCloseTo(752.6146, 4);
+    expect(r.factor).toBeCloseTo(1070.75, 2);
+  });
+  it("returns null for other findings or an incomplete payload", () => {
+    const other: Finding = { ...hip({ canonical_label: "gaia_dr3_inverse_parallax", distances: DISTANCES }), check: "duplicate_pointings" };
+    expect(hipRevision(other)).toBeNull();
+    expect(hipRevision(hip({}))).toBeNull();
+    expect(hipRevision(hip({ canonical_label: "gaia_dr3_inverse_parallax", distances: { gaia_dr3_inverse_parallax: DISTANCES.gaia_dr3_inverse_parallax } }))).toBeNull();
+    expect(hipRevision(hip({ canonical_label: "missing", distances: DISTANCES }))).toBeNull();
   });
 });
