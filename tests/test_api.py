@@ -85,7 +85,11 @@ def test_health_reports_provenance(client):
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
     assert h["receipt_schema_version"] == 5 and h["git_sha"]
-    assert h["version"] == "0.2.2"  # v0.2.0-R6: one version string everywhere
+    assert h["version"] == "0.2.3"  # v0.2.0-R6: one version string everywhere
+    # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
+    assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
+    assert {"large_n_control_sha256", "large_n_control_data_tier", "large_n_n_controls"} <= set(h)
+    assert "large_n_false_alarm_3sigma" in h
     # v0.1.2: live control-sample provenance, read from the verified calibration files.
     assert (h["n_controls"], h["n_calibration"], h["n_withheld"]) == (154, 77, 77)
     assert h["calibration_data_tier"] == "reproduced_archive"
@@ -474,15 +478,34 @@ def test_health_reports_read_write_mode_by_default(client):
     assert _ok(client, "/api/health")["read_only"] is False
 
 
+def _preseed(path):
+    """Seed a queue database the way an image build does, then make the file read-only."""
+    from fermi_desk.queue.store import JobStore
+    from fermi_desk.registry import load_factor_graph
+
+    store = JobStore(path)
+    try:
+        store.seed(load_factor_graph(ROOT), _jobs())
+    finally:
+        store.close()
+    path.chmod(0o444)
+
+
 @pytest.fixture(scope="module")
 def ro_env(tmp_path_factory):
+    """A public-host app: read-only, default seed allowlist, pre-seeded 0444 queue."""
     tmp = tmp_path_factory.mktemp("desk_ro")
+    _preseed(tmp / "queue.sqlite")
     app = create_app(
         ROOT,
         queue_path=tmp / "queue.sqlite",
         queue_out_dir=tmp / "queue_out",
         runs_dir=tmp / "runs",
         compare_n_mc=1000,
+        compare_n_importance=1024,
+        lookback_grid_points=4,
+        ir_n_trials=4,
+        adversary_n_mc=200,
         seed_jobs=_jobs(),
         read_only=True,
     )
@@ -795,7 +818,7 @@ def test_version_is_synchronised_across_pyproject_package_and_api(client, env):
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     declared = pyproject["project"]["version"]
-    assert declared == "0.2.2"
+    assert declared == "0.2.3"
     assert fermi_desk.__version__ == declared
     assert installed_version("fermi-desk") == declared, "stale install: run `uv sync`"
     assert client.app.version == declared
@@ -1036,4 +1059,300 @@ def test_read_only_server_shows_the_promoted_evidence_without_writing(ro_env):
     q = _ok(client, "/api/queue")
     bg = next(j for j in q["tier1_archival"] if j["job_id"] == BG_JOB)
     assert bg["linked_evidence"]["kind"] == "background_field_eig"
-    assert bg["status"] == "completed"  # seeded by this server from the pinned artifact
+    # Recorded when the queue was pre-seeded (image build); the read-only server only reads it.
+    assert bg["status"] == "completed"
+
+
+# ------------------------------- v0.2.3: public-host --read-only contract (SPEC Sec. 4.5)
+def _snapshot(path):
+    import hashlib
+
+    st = path.stat()
+    return hashlib.sha256(path.read_bytes()).hexdigest(), st.st_mtime_ns, st.st_size
+
+
+def test_allowed_seeds_default_to_42_only_when_read_only():
+    from fermi_desk.api import READ_ONLY_DEFAULT_SEEDS, resolve_allowed_seeds
+
+    assert READ_ONLY_DEFAULT_SEEDS == (42,)
+    assert resolve_allowed_seeds(None, read_only=True) == (42,)
+    assert resolve_allowed_seeds(None, read_only=False) is None  # every valid seed
+    assert resolve_allowed_seeds([7, 42, 7], read_only=False) == (7, 42)
+    assert resolve_allowed_seeds((99,), read_only=True) == (99,)
+    for bad in ([], [-1], [2**32], [True], [1.5]):
+        with pytest.raises(ValueError):
+            resolve_allowed_seeds(bad, read_only=True)
+    with pytest.raises(ValueError):
+        create_app(ROOT, read_only=True, allowed_seeds=())
+
+
+def test_read_only_refuses_seeds_outside_the_allowlist_with_400(ro_env):
+    client, _ = ro_env
+    h = _ok(client, "/api/health")
+    assert h["read_only"] is True and h["allowed_seeds"] == [42]
+    requests = (
+        ("post", "/api/compare", {"json": {"seed": 99, "channels": ["radio"]}}, "compare"),
+        ("get", "/api/infrared/drilldown?seed=99", {}, "ir-drilldown"),
+        ("get", "/api/adversary?seed=99", {}, "adversary run"),
+    )
+    for method, path, kw, command in requests:
+        r = getattr(client, method)(path, **kw)
+        assert r.status_code == 400, (path, r.text)
+        d = r.json()["detail"]
+        assert d["error"] == "seed_not_allowed" and d["requested_seed"] == 99
+        assert d["allowed_seeds"] == [42]
+        # The message names the allowed seeds and points at the local CLI.
+        assert "[42]" in d["message"] and "locally" in d["message"]
+        assert d["local_cli"].startswith("uv run fermi-desk") and command in d["local_cli"]
+        assert "--seed 99" in d["local_cli"] and d["local_cli"] in d["message"]
+    # The allowed seed is served by all three, explicitly and by default.
+    assert client.post("/api/compare", json={"seed": 42, "channels": ["radio"]}).status_code == 200
+    assert _ok(client, "/api/infrared/drilldown?seed=42")["rng_seed"] == 42
+    assert _ok(client, "/api/adversary?seed=42")["rng_seed"] == 42
+    assert _ok(client, "/api/adversary")["rng_seed"] == 42
+    # Malformed seeds are still a validation error, not an allowlist answer.
+    assert client.get("/api/adversary?seed=-1").status_code == 422
+    assert client.post("/api/compare", json={"seed": "42"}).status_code == 422
+
+
+def test_read_write_server_answers_any_seed_unless_explicitly_restricted(client, tmp_path):
+    assert client.post("/api/compare", json={"seed": 99, "channels": ["radio"]}).status_code == 200
+    app = create_app(
+        ROOT,
+        queue_path=tmp_path / "queue.sqlite",
+        runs_dir=tmp_path / "runs",
+        compare_n_mc=200,
+        seed_jobs=_jobs(),
+        allowed_seeds=(7,),
+    )
+    restricted = TestClient(app)
+    assert app.state.allowed_seeds == (7,) and app.state.prewarm_seed == 7
+    r = restricted.post("/api/compare", json={"channels": ["radio"]})  # default seed 42
+    assert r.status_code == 400 and r.json()["detail"]["allowed_seeds"] == [7]
+    assert (
+        restricted.post("/api/compare", json={"seed": 7, "channels": ["radio"]}).status_code == 200
+    )
+    assert restricted.get("/api/adversary").status_code == 400
+
+
+def test_read_only_refuses_the_marginalised_merged_comparison_with_400(ro_env, client):
+    ro, _ = ro_env
+    heavy = {
+        "marginalize_lookback": True,
+        "pointing_merge_policy": "union_targets_by_pointing",
+        "channels": ["radio"],
+    }
+    r = ro.post("/api/compare", json=heavy)
+    assert r.status_code == 400, r.text
+    d = r.json()["detail"]
+    assert d["error"] == "heavy_request_refused"
+    assert "17 minutes" in d["message"] and "locally" in d["message"]
+    assert "--marginalize-lookback" in d["local_cli"]
+    assert "--pointing-merge-policy union_targets_by_pointing" in d["local_cli"]
+    assert d["local_cli"].startswith("uv run fermi-desk compare")
+    # A disallowed seed is reported first: nothing about the request is evaluated.
+    r = ro.post("/api/compare", json={**heavy, "seed": 5})
+    assert r.json()["detail"]["error"] == "seed_not_allowed"
+    # Each half on its own is still served by a read-only host.
+    for body in (
+        {"marginalize_lookback": True, "channels": ["radio"]},
+        {"pointing_merge_policy": "union_targets_by_pointing", "channels": ["radio"]},
+    ):
+        assert ro.post("/api/compare", json=body).status_code == 200, body
+    # The guard is a public-host rule: the request model itself accepts the combination.
+    from fermi_desk.api import CompareRequest
+
+    assert CompareRequest.model_validate(heavy).marginalize_lookback is True
+
+
+def test_read_only_queue_is_served_from_a_0444_database_with_zero_writes(ro_env, monkeypatch):
+    import sqlite3
+
+    from fermi_desk.queue import store as store_mod
+
+    client, tmp = ro_env
+    db = tmp / "queue.sqlite"
+    before = _snapshot(db)
+    listing = sorted(p.name for p in tmp.iterdir())
+    opened, statements = [], []
+    real_connect = sqlite3.connect
+
+    def spy_connect(database, *args, **kwargs):
+        opened.append((str(database), kwargs))
+        conn = real_connect(database, *args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(store_mod.sqlite3, "connect", spy_connect)
+    for _ in range(2):
+        q = _ok(client, "/api/queue")
+        assert len(q["tier1_archival"]) == 2 and len(q["tier0_compute"]) == 4
+    # Opened through the SQLite URI with mode=ro, and only ever read.
+    assert len(opened) == 2
+    for database, kwargs in opened:
+        assert database.startswith("file:") and database.endswith("?mode=ro")
+        assert kwargs == {"uri": True}
+    assert statements, "the spy saw no SQL"
+    verbs = {sql.strip().split()[0].upper() for sql in statements}
+    assert verbs <= {"SELECT", "PRAGMA"}, verbs
+    assert not any(v in verbs for v in ("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+    # Byte-identical file, same mtime, and no journal / WAL / output files beside it.
+    assert _snapshot(db) == before
+    assert sorted(p.name for p in tmp.iterdir()) == listing
+    assert not (tmp / "queue_out").exists()
+    # Mutations stay 403 and are refused before any job lookup or database access.
+    opened.clear()
+    for path in (
+        "/api/queue/lookback_window_t_sweep/run",
+        "/api/queue/lookback_window_t_sweep/replay",
+        "/api/queue/no_such_job/run",
+    ):
+        assert client.post(path, json={}).status_code == 403, path
+    assert opened == [] and _snapshot(db) == before
+
+
+def test_read_only_job_store_cannot_write(ro_env):
+    import sqlite3
+
+    from fermi_desk.errors import QueueStateError, QueueUnavailableError
+    from fermi_desk.queue.store import JobStore
+
+    _, tmp = ro_env
+    db = tmp / "queue.sqlite"
+    before = _snapshot(db)
+    s = JobStore(db, read_only=True)
+    try:
+        assert len(s.list()) == 6 and s.read_only is True
+        for call in (
+            lambda: s.claim("disk_scale_height_sweep", "x"),
+            lambda: s.reject("disk_scale_height_sweep", "x"),
+            lambda: s.seed(None),
+            lambda: s.sync_archival_completions(None),
+            lambda: s.run(None, "disk_scale_height_sweep", 42, tmp / "out"),
+            lambda: s.replay(None, "disk_scale_height_sweep", tmp / "out"),
+        ):
+            with pytest.raises(QueueStateError, match="read-only"):
+                call()
+        # Even raw SQL cannot write through a mode=ro connection.
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            s.conn.execute("UPDATE jobs SET status='claimed'")
+    finally:
+        s.close()
+    assert _snapshot(db) == before and not (tmp / "out").exists()
+    with pytest.raises(QueueUnavailableError, match="does not exist"):
+        JobStore(tmp / "absent.sqlite", read_only=True)
+    assert not (tmp / "absent.sqlite").exists()
+
+
+def test_read_only_without_a_preseeded_queue_is_503_and_creates_nothing(tmp_path):
+    import sqlite3
+
+    missing = tmp_path / "nowhere" / "queue.sqlite"
+    app = create_app(ROOT, queue_path=missing, runs_dir=tmp_path / "runs", read_only=True)
+    client = TestClient(app)
+    r = client.get("/api/queue")
+    assert r.status_code == 503, r.text
+    d = r.json()["detail"]
+    assert d["error"] == "queue_not_preseeded"
+    assert "fermi-desk queue seed" in d["message"] and "never creates" in d["message"]
+    assert not missing.exists() and not missing.parent.exists()  # not even the directory
+    # An existing but empty database (no tables) is not seeded either.
+    empty = tmp_path / "empty.sqlite"
+    sqlite3.connect(empty).close()
+    empty.touch()
+    size = empty.stat().st_size
+    app = create_app(ROOT, queue_path=empty, runs_dir=tmp_path / "runs", read_only=True)
+    r = TestClient(app).get("/api/queue")
+    assert r.status_code == 503 and "no jobs table" in r.json()["detail"]["message"]
+    assert empty.stat().st_size == size
+    # Everything that does not need the queue still answers.
+    assert client.get("/api/health").status_code == 200
+    assert client.post("/api/queue/disk_scale_height_sweep/run", json={}).status_code == 403
+
+
+def test_prewarm_fills_the_seed_42_caches_offline(ro_env):
+    from fermi_desk.api import prewarm_app_caches
+
+    client, tmp = ro_env
+    app = client.app
+    before = _snapshot(tmp / "queue.sqlite")
+    assert _ok(client, "/api/health")["prewarmed"] is False
+    assert app.state.prewarm_seed == 42
+    timings = prewarm_app_caches(app)  # conftest blocks every outbound socket
+    assert list(timings) == [
+        "health",
+        "compare:thin_disk_2d",
+        "compare:finite_disk_3d",
+        "radio_drilldown",
+        "infrared_drilldown",
+        "adversary",
+    ]
+    assert all(t >= 0 for t in timings.values())
+    assert _ok(client, "/api/health")["prewarmed"] is True
+    # The landing requests are now cache hits.
+    for body in ({}, {"geometry_mode": "finite_disk_3d"}):
+        r = client.post("/api/compare", json=body)
+        assert r.status_code == 200 and r.json()["cached"] is True, body
+    assert _ok(client, "/api/infrared/drilldown")["rng_seed"] == 42
+    assert _ok(client, "/api/radio/drilldown")["n_targets"] == 692
+    # A second prewarm is a no-op on the caches (and still writes nothing).
+    again = prewarm_app_caches(app)
+    assert sum(again.values()) < 5.0
+    assert _snapshot(tmp / "queue.sqlite") == before
+
+
+def test_serve_cli_wires_allowed_seeds_and_prewarm(monkeypatch):
+    import fermi_desk.api as api_mod
+
+    warmed = []
+    monkeypatch.setattr(api_mod, "prewarm_app_caches", lambda app: warmed.append(app) or {"x": 0.0})
+    result, launched = _serve(
+        monkeypatch, "--host", "0.0.0.0", "--read-only", "--prewarm", "--allowed-seeds", "42, 7"
+    )
+    assert result.exit_code == 0, result.output
+    ((app, _),) = launched
+    assert warmed == [app] and app.state.allowed_seeds == (7, 42)
+    assert "seeds served: [7, 42]" in result.output and "prewarmed seed 42" in result.output
+    # Default: read-only serves seed 42 only and does not prewarm; loopback serves any seed.
+    warmed.clear()
+    result, launched = _serve(monkeypatch, "--host", "0.0.0.0", "--read-only")
+    assert result.exit_code == 0 and warmed == []
+    assert launched[0][0].state.allowed_seeds == (42,)
+    result, launched = _serve(monkeypatch)
+    assert result.exit_code == 0 and launched[0][0].state.allowed_seeds is None
+    assert "seeds served: any" in result.output
+    for bad in ("forty-two", "", "-3"):
+        result, launched = _serve(monkeypatch, "--read-only", "--allowed-seeds", bad)
+        assert result.exit_code != 0 and launched == [], bad
+
+
+def test_container_packaging_runs_the_read_only_prewarmed_server():
+    """Dockerfile / compose.yaml state the public-host contract (text checks; no build here)."""
+    import yaml
+
+    docker = (ROOT / "Dockerfile").read_text("utf-8")
+    assert docker.count("FROM ") == 2 and "AS web" in docker and "npm run build" in docker
+    assert "COPY --from=web /build/web/dist ./web/dist" in docker
+    for step in ("fermi-desk validate", "fermi-desk queue seed", "chmod 444 runs/queue.sqlite"):
+        assert step in docker, step
+    assert docker.index("fermi-desk validate") < docker.index("USER fermi") < docker.index("CMD [")
+    cmd = docker[docker.rindex("CMD [") :]
+    for token in (
+        "uv",
+        "run",
+        "fermi-desk",
+        "serve",
+        "0.0.0.0",
+        "8000",
+        "--read-only",
+        "--prewarm",
+    ):
+        assert f'"{token}"' in cmd, token
+    assert '"--static-dir", "web/dist"' in cmd and "--allow" not in cmd
+    compose = yaml.safe_load((ROOT / "compose.yaml").read_text("utf-8"))
+    desk = compose["services"]["desk"]
+    assert desk["read_only"] is True and any(t.startswith("/tmp") for t in desk["tmpfs"])
+    assert desk["cap_drop"] == ["ALL"] and desk["build"] == "."
+    ignored = (ROOT / ".dockerignore").read_text("utf-8").split()
+    for entry in (".git", "runs", "data/cache", "web/node_modules", "web/dist", ".venv"):
+        assert entry in ignored, entry

@@ -239,7 +239,7 @@ def test_validate_reverifies_the_promotion_end_to_end():
     ):
         assert needle in row.detail, needle
     assert all(r.ok for r in res.values()), [r.name for r in res.values() if not r.ok]
-    assert len(res) == 42
+    assert len(res) == 43  # v0.2.3: + large_n_wise_promotion
 
 
 def test_summary_reports_the_promoted_measurement_verbatim(gate, raw):

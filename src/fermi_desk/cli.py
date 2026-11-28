@@ -1218,10 +1218,36 @@ def serve(
             help="Refuse queue run/replay (HTTP 403). Required for any non-loopback --host.",
         ),
     ] = False,
+    allowed_seeds: Annotated[
+        str | None,
+        typer.Option(
+            "--allowed-seeds",
+            help="Comma-separated seeds this server answers on /api/compare, "
+            "/api/infrared/drilldown and /api/adversary (others get HTTP 400). Default: 42 "
+            "with --read-only, every seed otherwise.",
+        ),
+    ] = None,
+    prewarm: Annotated[
+        bool,
+        typer.Option(
+            "--prewarm/--no-prewarm",
+            help="Fill the seed-42 caches (health, default and finite-disk compare, radio / "
+            "infrared drill-downs, adversary) before accepting requests.",
+        ),
+    ] = False,
     root: Root = None,
 ) -> None:
     """Serve the offline desk: /api/* plus the compiled web UI (Milestone 3)."""
-    from fermi_desk.api import create_app, is_loopback_host
+    from fermi_desk.api import create_app, is_loopback_host, prewarm_app_caches
+
+    seeds: tuple[int, ...] | None = None
+    if allowed_seeds is not None:
+        try:
+            seeds = tuple(int(tok) for tok in allowed_seeds.split(",") if tok.strip())
+        except ValueError as exc:
+            raise typer.BadParameter(
+                f"--allowed-seeds must be comma-separated integers, got {allowed_seeds!r}"
+            ) from exc
 
     if not is_loopback_host(host) and not read_only:
         # Run/Replay execute engine code synchronously in the request; exposed on a LAN or
@@ -1248,7 +1274,27 @@ def serve(
             f"ui={'served from ' + _rel(static, graph.root) if has_ui else 'not built (npm run build)'}"
         )
     )
-    app_ = create_app(graph.root, static_dir=static if has_ui else None, read_only=read_only)
+    try:
+        app_ = create_app(
+            graph.root,
+            static_dir=static if has_ui else None,
+            read_only=read_only,
+            allowed_seeds=seeds,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    served = app_.state.allowed_seeds
+    console.print(
+        escape(f"seeds served: {'any' if served is None else list(served)} | prewarm={prewarm}")
+    )
+    if prewarm:
+        timings = prewarm_app_caches(app_)
+        console.print(
+            escape(
+                f"prewarmed seed {app_.state.prewarm_seed} in {sum(timings.values()):.1f} s: "
+                + ", ".join(f"{k} {v:.1f} s" for k, v in timings.items())
+            )
+        )
     uvicorn.run(app_, host=host, port=port)
 
 

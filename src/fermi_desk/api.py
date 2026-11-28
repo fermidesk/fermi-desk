@@ -11,6 +11,11 @@ Design rules:
 * **Strict inputs.** Pydantic v2 models with literal enums, strict types and bounded
   seeds; job ids must be registered queue ids; no path parameters reach the
   filesystem; no shell execution.
+* **Public-host contract (v0.2.3).** ``read_only=True`` serves a fixed seed allowlist
+  (default ``(42,)``; any other seed is HTTP 400), refuses the ~17 minute marginalised
+  merged comparison (HTTP 400), opens the queue database read-only without ever creating,
+  migrating or seeding it (HTTP 503 if it was not pre-seeded) and keeps HTTP 403 on
+  run / replay. ``prewarm_app_caches`` fills the seed-42 caches before the first request.
 * **JSON-safe.** Non-finite floats (``inf`` / ``nan``) are emitted as ``null``; every
   ``gaia_dr3_source_id`` (and any integer beyond +-(2^53 - 1)) is emitted as a decimal
   string, because JavaScript rounds larger JSON numbers silently (ruling v0.2.1-R4).
@@ -22,7 +27,8 @@ import ipaddress
 import json
 import math
 import re
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -38,7 +44,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from fermi_desk import __version__
-from fermi_desk.errors import FermiDeskError, QueueStateError
+from fermi_desk.errors import FermiDeskError, QueueStateError, QueueUnavailableError
 from fermi_desk.inference import background_field
 from fermi_desk.inference.engine import (
     CHANNELS,
@@ -56,12 +62,14 @@ from fermi_desk.registry import (
     FactorGraph,
     load_factor_graph,
     load_fits_gate2,
+    load_large_n,
     load_sigma_sys_calibration,
     load_unwise_gate,
     run_validation,
 )
 from fermi_desk.schemas import (
     REJECT_DUPLICATE_POINTING_GROUP,
+    UNION_TARGETS_BY_POINTING,
     PointingMergePolicy,
     validate_pointing_merge_policy,
 )
@@ -74,6 +82,10 @@ DEV_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 JOB_ID_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 RUNS_FEED_LIMIT = 50
 READ_ONLY_DETAIL = "Server is running in read-only mode; run or replay jobs locally via CLI."
+# v0.2.3 public-host contract: a read-only server answers these seeds only, so every
+# seeded request stays inside the pre-warmable caches.
+READ_ONLY_DEFAULT_SEEDS: tuple[int, ...] = (42,)
+PREWARM_SEED = 42
 
 Seed = Annotated[StrictInt, Field(ge=0, le=MAX_SEED)]
 ChannelName = Literal["radio", "infrared", "solar_system"]
@@ -88,6 +100,43 @@ def is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False  # any other hostname may resolve to a routable interface
+
+
+def resolve_allowed_seeds(
+    allowed_seeds: Sequence[int] | None, read_only: bool
+) -> tuple[int, ...] | None:
+    """The seed allowlist a server enforces: ``None`` means every valid seed.
+
+    An explicit list always applies. Without one, a read-only server answers
+    ``READ_ONLY_DEFAULT_SEEDS`` only and a read-write (loopback) server answers any seed.
+    """
+    if allowed_seeds is None:
+        return READ_ONLY_DEFAULT_SEEDS if read_only else None
+    seeds = tuple(sorted(set(allowed_seeds)))
+    if not seeds:
+        raise ValueError("allowed_seeds must name at least one seed")
+    for seed in seeds:
+        if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= MAX_SEED:
+            raise ValueError(f"allowed seed {seed!r} is not an integer in [0, {MAX_SEED}]")
+    return seeds
+
+
+def prewarm_app_caches(app: FastAPI) -> dict[str, float]:
+    """Fill the core seed-42 caches of a desk app; returns seconds spent per target.
+
+    Offline, like every route. Targets: ``/api/health`` validation, the default
+    ``thin_disk_2d`` comparison, the ``finite_disk_3d`` uniform comparison, the radio and
+    infrared drill-downs and the adversary feed. After it returns, ``/api/health`` reports
+    ``prewarmed: true`` and those requests are cache hits.
+    """
+    timings: dict[str, float] = {}
+    for name, fn in app.state.prewarm_targets:
+        t0 = time.perf_counter()
+        fn()
+        timings[name] = time.perf_counter() - t0
+    app.state.prewarmed = True
+    app.state.prewarm_seconds = timings
+    return timings
 
 
 # ------------------------------------------------------------------- JSON safety
@@ -209,8 +258,19 @@ class HealthOut(_Out):
     pointing_corrections_sha256: str | None
     n_corrected_pointings: int | None
     n_uncorrected_flipped_cones: int | None
+    # v0.2.3: the promoted large-N W3 centroid false-alarm campaign at the frozen Gate #1
+    # floor (None until a survey pins it); large_n_false_alarm_3sigma is the withheld
+    # 3-sigma count with its exact 95% interval.
+    large_n_control_sha256: str | None
+    large_n_control_data_tier: str | None
+    large_n_n_controls: int | None
+    large_n_false_alarm_3sigma: dict | None
     receipt_schema_version: int
     read_only: bool
+    # v0.2.3 public-host contract: the seeds this server answers (None = any valid seed)
+    # and whether the seed-42 caches were filled at startup.
+    allowed_seeds: list[int] | None
+    prewarmed: bool
     version: str  # fermi_desk.__version__ (single source: pyproject.toml)
 
 
@@ -299,13 +359,20 @@ def create_app(
     adversary_n_mc: int = 4000,
     seed_jobs: Sequence[JobDefinition] | None = None,
     read_only: bool = False,
+    allowed_seeds: Sequence[int] | None = None,
 ) -> FastAPI:
     """Build the desk app. Every path defaults inside the project root.
 
     ``read_only=True`` (for any non-loopback deployment) refuses the two endpoints that
-    execute engine code synchronously, /api/queue/{job_id}/run and /replay, with HTTP 403;
-    all read endpoints are unchanged.
+    execute engine code synchronously, /api/queue/{job_id}/run and /replay, with HTTP 403.
+    Since v0.2.3 it also (a) answers only ``allowed_seeds`` (default ``(42,)``) on
+    /api/compare, /api/infrared/drilldown and /api/adversary, HTTP 400 otherwise; (b)
+    refuses ``marginalize_lookback`` together with ``union_targets_by_pointing`` (~17 min
+    uncached) with HTTP 400; (c) opens the queue database read-only and never creates,
+    migrates or seeds it (HTTP 503 when it was not pre-seeded). With ``read_only=False``
+    every valid seed is answered unless ``allowed_seeds`` restricts them.
     """
+    allowed = resolve_allowed_seeds(allowed_seeds, read_only)
     graph: FactorGraph = load_factor_graph(root)
     root = graph.root
     queue_path = queue_path or root / "runs" / "queue.sqlite"
@@ -372,6 +439,10 @@ def create_app(
                 "pointing_corrections_sha256",
                 "n_corrected_pointings",
                 "n_uncorrected_flipped_cones",
+                "large_n_control_sha256",
+                "large_n_control_data_tier",
+                "large_n_n_controls",
+                "large_n_false_alarm_3sigma",
             )
         )
         try:  # the background field is verified on load (pin, schema, offline recomputation)
@@ -425,6 +496,27 @@ def create_app(
                 unwise_n_controls=len(unwise.record.sample.controls),
                 unwise_n_calibration=unwise.record.n_calibration,
                 unwise_n_withheld=unwise.record.n_withheld,
+            )
+        try:  # verified on load: pin, schema, disjointness, offline recomputation
+            large_n = load_large_n(ir_survey, root)
+        except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
+            large_n = None  # validation (health.validation_failures) reports the reason
+        if large_n is not None:
+            s3 = large_n.record.evaluation["floors"]["locked_gate1"]["screen"]["3"]
+            out.update(
+                large_n_control_sha256=large_n.file_sha256,
+                large_n_control_data_tier=large_n.record.data_tier,
+                large_n_n_controls=large_n.record.n_withheld,
+                large_n_false_alarm_3sigma={
+                    k: s3[k]
+                    for k in (
+                        "n_flagged",
+                        "n_stars",
+                        "rate",
+                        "clopper_pearson_95",
+                        "nominal_false_alarm",
+                    )
+                },
             )
         return out
 
@@ -579,14 +671,41 @@ def create_app(
         if read_only:
             raise HTTPException(status_code=403, detail=READ_ONLY_DETAIL)
 
+    def check_seed(seed: int, local_command: str) -> None:
+        """HTTP 400 for a seed outside the allowlist (cache-bound public hosting)."""
+        if allowed is not None and seed not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "seed_not_allowed",
+                    "message": (
+                        f"seed {seed} is not served by this host; allowed seeds: "
+                        f"{list(allowed)}. Other seeds would start an uncached Monte Carlo "
+                        f"run on the server: run them locally instead with `{local_command}`."
+                    ),
+                    "requested_seed": seed,
+                    "allowed_seeds": list(allowed),
+                    "local_cli": local_command,
+                },
+            )
+
     def store() -> JobStore:
+        if read_only:
+            # Zero writes: an existing database is opened with SQLite mode=ro; it is never
+            # created, migrated or seeded here, so it may sit on a read-only volume.
+            try:
+                return JobStore(queue_path, read_only=True)
+            except QueueUnavailableError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"error": "queue_not_preseeded", "message": str(exc)},
+                ) from exc
         s = JobStore(queue_path)
         if not s.list():
             s.seed(graph, jobs)
-        elif not read_only:
+        else:
             # Record a Tier-1 job completed by its promoted, pinned artifact (a no-op once
-            # recorded). A read-only server never writes: the linked evidence below still
-            # shows the promoted artifact.
+            # recorded).
             s.sync_archival_completions(graph, jobs)
         return s
 
@@ -609,6 +728,8 @@ def create_app(
             **provenance(git_sha),
             "receipt_schema_version": RECEIPT_SCHEMA_VERSION,
             "read_only": read_only,
+            "allowed_seeds": None if allowed is None else list(allowed),
+            "prewarmed": bool(app.state.prewarmed),
             "version": __version__,
         }
 
@@ -636,6 +757,30 @@ def create_app(
 
     @app.post("/api/compare", response_model=CompareOut)
     def compare(req: CompareRequest) -> dict:
+        local = (
+            f"uv run fermi-desk compare --geometry {req.geometry_mode} --radio-mode "
+            f"{req.radio_mode} --seed {req.seed}"
+        )
+        check_seed(req.seed, local)
+        if (
+            read_only
+            and req.marginalize_lookback
+            and req.pointing_merge_policy == UNION_TARGETS_BY_POINTING
+        ):
+            # ~17 minutes uncached: one such request would occupy a public worker.
+            local += " --marginalize-lookback --pointing-merge-policy union_targets_by_pointing"
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "heavy_request_refused",
+                    "message": (
+                        "marginalize_lookback together with pointing_merge_policy="
+                        "union_targets_by_pointing takes about 17 minutes uncached and is not "
+                        f"served by a read-only host. Run it locally with `{local}`."
+                    ),
+                    "local_cli": local,
+                },
+            )
         key = req.model_dump_json()
         before = compare_cached.cache_info().hits
         rec = compare_cached(sha(), key)
@@ -654,10 +799,12 @@ def create_app(
 
     @app.get("/api/infrared/drilldown")
     def infrared_drilldown(seed: Annotated[int, Query(ge=0, le=MAX_SEED)] = 42) -> dict:
+        check_seed(seed, f"uv run fermi-desk ir-drilldown --seed {seed}")
         return ir_cached(sha(), seed)
 
     @app.get("/api/adversary")
     def adversary(seed: Annotated[int, Query(ge=0, le=MAX_SEED)] = 42) -> dict:
+        check_seed(seed, f"uv run fermi-desk adversary run --seed {seed}")
         return adversary_cached(sha(), seed)
 
     @app.get("/api/queue", response_model=QueueOut)
@@ -821,6 +968,26 @@ def create_app(
     @app.get("/api/runs", response_model=RunsOut)
     def runs() -> dict:
         return json_safe({"runs": list_runs(runs_dir, root), "limit": RUNS_FEED_LIMIT})
+
+    # ----------------------------------------------------------------- prewarm
+    # The seed every warm-up uses: 42 when the server answers it, else its first allowed seed.
+    warm_seed = PREWARM_SEED if allowed is None or PREWARM_SEED in allowed else allowed[0]
+    targets: list[tuple[str, Callable[[], object]]] = [
+        ("health", health),
+        ("compare:thin_disk_2d", lambda: compare(CompareRequest(seed=warm_seed))),
+        (
+            "compare:finite_disk_3d",
+            lambda: compare(CompareRequest(geometry_mode="finite_disk_3d", seed=warm_seed)),
+        ),
+        ("radio_drilldown", radio_drilldown),
+        ("infrared_drilldown", lambda: infrared_drilldown(warm_seed)),
+        ("adversary", lambda: adversary(warm_seed)),
+    ]
+    app.state.prewarm_targets = targets
+    app.state.prewarm_seed = warm_seed
+    app.state.prewarmed = False
+    app.state.prewarm_seconds = {}
+    app.state.allowed_seeds = allowed
 
     # ------------------------------------------------------------ static bundle
     if static_dir is not None and (static_dir / "index.html").is_file():

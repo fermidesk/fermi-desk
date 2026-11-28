@@ -52,6 +52,10 @@ class QueueStateError(FermiDeskError):
     """An illegal job-queue transition (e.g. running an unclaimed or archival job)."""
 
 
+class QueueUnavailableError(QueueStateError):
+    """A read-only server found no usable pre-seeded queue database (it never creates one)."""
+
+
 class ReplayMismatchError(FermiDeskError):
     """A deterministic replay did not reproduce the recorded output_sha256."""
 

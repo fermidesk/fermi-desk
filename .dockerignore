@@ -1,0 +1,38 @@
+# Build context for the read-only desk image (Dockerfile). Everything here is either
+# rebuilt inside the image, local-only state, or a gitignored archive cache.
+.git
+.gitignore
+.venv
+.pytest_cache
+.ruff_cache
+**/__pycache__
+*.py[cod]
+*.egg-info
+dist
+build
+
+# Local run receipts and SQLite queues: the image seeds its own runs/queue.sqlite.
+runs
+*.sqlite
+*.sqlite3
+*.db
+
+# Raw archive downloads (FITS cutouts, cone replies): never needed at runtime.
+data/cache
+data/fits
+*.fits
+*.fits.gz
+
+# The web bundle is built in stage 1 from web/ sources.
+web/node_modules
+web/dist
+
+.DS_Store
+Thumbs.db
+.vscode
+.idea
+.env
+.env.local
+Dockerfile
+compose.yaml
+.dockerignore

@@ -1,0 +1,44 @@
+# Example public deployment of the read-only desk (v0.2.3).
+#
+#   docker compose up --build -d
+#   curl -s http://127.0.0.1:8000/api/health
+#
+# Put a TLS-terminating reverse proxy (Caddy, nginx, a cloud load balancer) in front of
+# port 8000 and add rate limiting there: the app itself has no authentication.
+services:
+  desk:
+    build: .
+    image: fermi-desk:0.2.3
+    # Default command (Dockerfile):
+    #   uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --static-dir web/dist
+    # Seeds other than 42 are refused with HTTP 400. To serve more, append e.g.
+    #   command: ["uv", "run", "fermi-desk", "serve", "--host", "0.0.0.0", "--port", "8000",
+    #             "--read-only", "--prewarm", "--static-dir", "web/dist", "--allowed-seeds", "42,7"]
+    # Only the first allowed seed that is 42 (or else the lowest) is prewarmed.
+    ports:
+      - "127.0.0.1:8000:8000"   # loopback only: publish through the reverse proxy
+    # The root filesystem is read-only. The server writes nothing under /app: the queue
+    # database was seeded at build time, is mode 0444 and is opened with SQLite mode=ro.
+    read_only: true
+    # The one writable path: HOME (astropy config and cache directories) and temp files.
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    # Prewarm and any cold request are CPU-bound Monte Carlo: cap what one container may use.
+    cpus: 2.0
+    mem_limit: 2g
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import json,sys,urllib.request as u; h=json.load(u.urlopen('http://127.0.0.1:8000/api/health', timeout=8)); sys.exit(0 if h['status']=='ok' and h['read_only'] else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 600s   # the port opens only after --prewarm has finished

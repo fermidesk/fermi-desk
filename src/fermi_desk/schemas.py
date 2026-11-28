@@ -316,6 +316,11 @@ class InfraredSpec(_Frozen):
     # until scripts/run_unwise_gate.py --promote-from has produced the artifact (v0.2.2b).
     unwise_gate_path: str | None = None
     unwise_gate_sha256: str | None = None
+    # v0.2.3: large-N W3 centroid false-alarm campaign under the frozen Gate #1 floor
+    # (WiseLargeNFalseAlarmFile, reproduced_archive), pinned by file SHA-256. Unset until
+    # scripts/run_wise_large_n_controls.py --promote-from has produced the artifact.
+    large_n_control_path: str | None = None
+    large_n_control_sha256: str | None = None
 
     @model_validator(mode="after")
     def _unique_ids(self) -> InfraredSpec:
@@ -342,6 +347,21 @@ class InfraredSpec(_Frozen):
             raise ProvenanceError(
                 "unwise_gate requires the locked sigma_sys calibration its fresh sample is "
                 "disjoint from"
+            )
+        if (self.large_n_control_path is None) != (self.large_n_control_sha256 is None):
+            raise ProvenanceError(
+                "large_n_control_path and large_n_control_sha256 must be given together"
+            )
+        if self.large_n_control_sha256 is not None and not _SHA256_RE.match(
+            self.large_n_control_sha256
+        ):
+            raise ProvenanceError("large_n_control_sha256 must be a 64-hex SHA-256")
+        if self.large_n_control_path is not None and (
+            self.sigma_sys_calibration_path is None or self.unwise_gate_path is None
+        ):
+            raise ProvenanceError(
+                "large_n_control requires the locked sigma_sys calibration it is evaluated "
+                "against and the unWISE gate sample it is disjoint from"
             )
         return self
 
@@ -1919,4 +1939,291 @@ class UnwiseGateWithheldFile(_Frozen):
                     f"reproduced_archive unWISE cutouts must be on the native "
                     f"{UNWISE_PIXEL_SCALE_ARCSEC} arcsec pixels (no resampling)"
                 )
+        return self
+
+
+# ---------------------- large-N W3 centroid false-alarm campaign (v0.2.3, SPEC Sec. 4.3)
+WISE_LARGE_N_PATH = "data/calibrations/wise_large_n_false_alarm.json"
+WISE_LARGE_N_MAX_BYTES = 5 * 1024 * 1024  # promoted artifact must stay strictly below
+WISE_LARGE_N_MIN_WITHHELD = 1000  # measured withheld controls required for promotion
+WISE_LARGE_N_MIN_PATCHES = 24
+WISE_LARGE_N_MIN_ABS_B_DEG = 30.0
+WISE_LARGE_N_MIN_PRIOR_SEPARATION_DEG = 6.0  # from every Gate #1 and unWISE patch centre
+WISE_LARGE_N_MIN_PATCH_SEPARATION_DEG = 12.0  # among the campaign's own patch centres
+WISE_LARGE_N_FLOORS: tuple[str, ...] = (
+    "locked_gate1",
+    "legacy_baseline",
+    "zero_floor",
+    "fresh_robust_median",
+)
+
+
+class LargeNLockedInputs(_Frozen):
+    """The locked files the campaign was evaluated against and kept disjoint from."""
+
+    sigma_sys_calibration_path: str = Field(min_length=1)
+    sigma_sys_calibration_sha256: str
+    sigma_sys_arcsec: float = Field(gt=0)
+    n_gate1_stars: int = Field(ge=1)
+    n_gate1_patches: int = Field(ge=1)
+    unwise_gate_path: str = Field(min_length=1)
+    unwise_gate_sha256: str
+    n_unwise_stars: int = Field(ge=1)
+    n_unwise_patches: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _hex(self) -> LargeNLockedInputs:
+        for name in ("sigma_sys_calibration_sha256", "unwise_gate_sha256"):
+            if not _SHA256_RE.match(getattr(self, name)):
+                raise ProvenanceError(f"locked_inputs.{name} must be a 64-hex SHA-256")
+        return self
+
+
+class LargeNPatch(_Frozen):
+    patch_id: str = Field(min_length=1)
+    l_deg: float
+    b_deg: float
+    ra_deg: float
+    dec_deg: float
+    radius_deg: float = Field(gt=0)
+    nearest_gate1_patch_id: str = Field(min_length=1)
+    nearest_gate1_patch_separation_deg: float = Field(ge=0)
+    nearest_unwise_patch_id: str = Field(min_length=1)
+    nearest_unwise_patch_separation_deg: float = Field(ge=0)
+    gaia_adql: str = Field(min_length=1)
+    allwise_adql: str = Field(min_length=1)
+    cut_counts: dict[str, int]
+    catalog_queried_at_utc: tuple[str, str]
+    catalog_code_git_sha: str
+
+
+class LargeNControl(_Frozen):
+    """One withheld control star. Its Gaia id is a decimal string (ruling v0.2.1-R4)."""
+
+    gaia_dr3_source_id: GaiaSourceIdStr
+    allwise: str = Field(min_length=1)
+    coadd_id: str = Field(min_length=1)
+    patch_id: str = Field(min_length=1)
+    split: Literal["withheld"]
+    l_deg: float
+    b_deg: float
+    gaia_ra_epoch_wise_deg: float
+    gaia_dec_epoch_wise_deg: float
+    w3_centroid_ra_deg: float
+    w3_centroid_dec_deg: float
+    offset_arcsec: float = Field(ge=0)
+    offset_position_angle_deg: float = Field(ge=0, le=360)
+    sigma_stat_arcsec: float = Field(gt=0)
+    allwise_catalog_offset_arcsec: float = Field(ge=0)
+    phot_g_mean_mag: float
+    bp_rp: float
+    parallax_mas: float = Field(gt=0)
+    pmra: float
+    pmdec: float
+    ruwe: float = Field(lt=1.4)
+    w3snr: float = Field(ge=8.0, le=20.0)
+    w3mpro: float
+    w3rchi2: float | None = None
+    w1mpro: float | None = None
+    w2mpro: float | None = None
+    nb: int | None = None
+    na: int | None = None
+    cc_flags: Literal["0000"]
+    ext_flg: Literal[0]
+    n_gaia_neighbours: Literal[0]
+    cutout_url: str = Field(min_length=1)
+    cutout_sha256: str
+    cutout_bytes: int = Field(ge=1)
+    cutout_fetched_at_utc: str
+    cutout_code_git_sha: str
+
+    @model_validator(mode="after")
+    def _contract(self) -> LargeNControl:
+        if not _SHA256_RE.match(self.cutout_sha256):
+            raise ProvenanceError("every measured cutout needs a 64-hex sha256")
+        _iso_utc(self.cutout_fetched_at_utc, f"controls[{self.gaia_dr3_source_id}].cutout")
+        return self
+
+
+class LargeNSample(_Frozen):
+    patches: list[LargeNPatch] = Field(min_length=1)
+    controls: list[LargeNControl] = Field(min_length=2)
+    selection: dict
+    cut_counts_total: dict[str, int]
+
+
+class LargeNFetch(_Frozen):
+    service: str = Field(min_length=1)
+    url_template: str = Field(min_length=1)
+    n_selected: int = Field(ge=1)
+    n_measured: int = Field(ge=0)
+    n_failed: int = Field(ge=0)
+    n_centroid_diverged: int = Field(ge=0)
+    n_patch_failures: int = Field(ge=0)
+    failures: list[dict]
+    n_catalog_queries: int = Field(ge=0)
+    catalog_queries_sha256: str
+    cache_manifest_sha256: str
+    assembled_at_utc: str  # when the receipt was built; query_window_utc holds the fetch times
+
+    @model_validator(mode="after")
+    def _counts(self) -> LargeNFetch:
+        _iso_utc(self.assembled_at_utc, "fetch.assembled_at_utc")
+        if self.n_measured + self.n_failed != self.n_selected:
+            raise SchemaValidationError("fetch counts do not add up")
+        if len(self.failures) != self.n_failed:
+            raise SchemaValidationError("fetch.failures disagrees with n_failed")
+        diverged = sum(f.get("kind") == "centroid_diverged" for f in self.failures)
+        if diverged != self.n_centroid_diverged:
+            raise SchemaValidationError("n_centroid_diverged disagrees with fetch.failures")
+        for name in ("catalog_queries_sha256", "cache_manifest_sha256"):
+            if not _SHA256_RE.match(getattr(self, name)):
+                raise ProvenanceError(f"fetch.{name} must be a 64-hex SHA-256")
+        return self
+
+
+class LargeNEvaluationConfig(_Frozen):
+    n_boot: int = Field(ge=1)
+    n_centroid_diverged: int = Field(ge=0)
+
+
+class WiseLargeNFalseAlarmFile(_Frozen):
+    """``WISE_LARGE_N_PATH``: large-N W3 centroid false alarms at the frozen Gate #1 floor.
+
+    ``reproduced_archive`` files come from ``scripts/run_wise_large_n_controls.py
+    --promote-from`` only: clean commit, source receipt, at least
+    ``WISE_LARGE_N_MIN_WITHHELD`` measured controls in at least ``WISE_LARGE_N_MIN_PATCHES``
+    patches whose whole cone lies at ``|b| > 30 deg``. ``synthetic_proxy`` files are the
+    in-memory dry-run rehearsal and offline test fixtures; they can never be promoted or
+    pinned.
+
+    Every control is ``withheld``: nothing in the file was used to fit the floor it is tested
+    against. ``locked_sigma_sys_sha256`` names the file the frozen floor was read from;
+    ``disjoint_from_gate1_sha256`` and ``disjoint_from_unwise_sha256`` name the two locked
+    samples the controls share no Gaia DR3 id with (re-checked star by star by
+    ``fermi-desk validate``).
+    """
+
+    id: str = Field(min_length=1)
+    schema_version: Literal[1]
+    data_tier: Literal["reproduced_archive", "synthetic_proxy"]
+    description: str = Field(min_length=1)
+    rule_version: str = Field(min_length=1)
+    code_git_sha: str
+    rng_seed: int
+    query_window_utc: tuple[str, str]
+    locked_sigma_sys_sha256: str
+    disjoint_from_gate1_sha256: str
+    disjoint_from_unwise_sha256: str
+    locked_inputs: LargeNLockedInputs
+    measurement: dict
+    sample: LargeNSample
+    endpoints: dict
+    fetch: LargeNFetch
+    evaluation_config: LargeNEvaluationConfig
+    evaluation: dict
+    information: dict
+    config: dict
+    caveats: list[str]
+    source_receipt: SourceReceipt | None = None
+    content_sha256: str
+
+    @property
+    def n_withheld(self) -> int:
+        return len(self.sample.controls)
+
+    @model_validator(mode="after")
+    def _contract(self) -> WiseLargeNFalseAlarmFile:
+        for name in (
+            "content_sha256",
+            "locked_sigma_sys_sha256",
+            "disjoint_from_gate1_sha256",
+            "disjoint_from_unwise_sha256",
+        ):
+            if not _SHA256_RE.match(getattr(self, name)):
+                raise ProvenanceError(f"{name} must be a 64-hex SHA-256")
+        li = self.locked_inputs
+        if (
+            self.locked_sigma_sys_sha256 != li.sigma_sys_calibration_sha256
+            or self.disjoint_from_gate1_sha256 != li.sigma_sys_calibration_sha256
+        ):
+            raise ProvenanceError(
+                "locked_sigma_sys_sha256 and disjoint_from_gate1_sha256 must both be the "
+                "SHA-256 of the locked sigma_sys calibration named in locked_inputs"
+            )
+        if self.disjoint_from_unwise_sha256 != li.unwise_gate_sha256:
+            raise ProvenanceError(
+                "disjoint_from_unwise_sha256 must be the SHA-256 of the unWISE gate file named "
+                "in locked_inputs"
+            )
+        start, end = (_utc(t, "query_window_utc") for t in self.query_window_utc)
+        if start > end:
+            raise ProvenanceError("query_window_utc is not ordered")
+        ev = self.evaluation
+        floors = ev.get("floors")
+        if not isinstance(floors, dict) or set(floors) != set(WISE_LARGE_N_FLOORS):
+            raise SchemaValidationError(
+                f"evaluation.floors must hold exactly {list(WISE_LARGE_N_FLOORS)}"
+            )
+        if floors["locked_gate1"].get("sigma_sys_arcsec") != li.sigma_sys_arcsec:
+            raise LeakageError(
+                "the evaluation floor is not the locked Gate #1 sigma_sys: the frozen floor "
+                "was replaced or refitted"
+            )
+        sample = self.sample
+        if ev.get("n_withheld") != len(sample.controls):
+            raise SchemaValidationError("evaluation.n_withheld disagrees with the controls table")
+        if self.evaluation_config.n_centroid_diverged != self.fetch.n_centroid_diverged:
+            raise SchemaValidationError("evaluation_config disagrees with fetch on diverged stars")
+        if self.fetch.n_measured != len(sample.controls):
+            raise SchemaValidationError("fetch.n_measured disagrees with the controls table")
+        patches = {p.patch_id: p for p in sample.patches}
+        if len(patches) != len(sample.patches):
+            raise SchemaValidationError("duplicate patch id")
+        for p in sample.patches:
+            if abs(p.b_deg) - p.radius_deg < WISE_LARGE_N_MIN_ABS_B_DEG:
+                raise SchemaValidationError(
+                    f"patch {p.patch_id} cone reaches |b| < {WISE_LARGE_N_MIN_ABS_B_DEG:g} deg"
+                )
+            for name, sep in (
+                ("Gate #1", p.nearest_gate1_patch_separation_deg),
+                ("unWISE", p.nearest_unwise_patch_separation_deg),
+            ):
+                if sep < WISE_LARGE_N_MIN_PRIOR_SEPARATION_DEG:
+                    raise LeakageError(
+                        f"patch {p.patch_id} lies {sep:.2f} deg from a locked {name} patch "
+                        f"(< {WISE_LARGE_N_MIN_PRIOR_SEPARATION_DEG:g} deg)"
+                    )
+        ids = [c.gaia_dr3_source_id for c in sample.controls]
+        if len(set(ids)) != len(ids):
+            raise SchemaValidationError("duplicate control star")
+        if any(
+            c.patch_id not in patches or abs(c.b_deg) <= WISE_LARGE_N_MIN_ABS_B_DEG
+            for c in sample.controls
+        ):
+            raise SchemaValidationError("control outside a declared high-latitude patch")
+        if self.data_tier == "reproduced_archive":
+            if not _GIT_SHA_RE.match(self.code_git_sha):
+                raise ProvenanceError(
+                    f"code_git_sha {self.code_git_sha!r} is not a clean 40-hex commit (dirty run?)"
+                )
+            shas = sorted(
+                {c.cutout_code_git_sha for c in sample.controls}
+                | {p.catalog_code_git_sha for p in sample.patches}
+            )
+            if any(not _GIT_SHA_RE.match(s) for s in shas):
+                raise ProvenanceError(f"archive data were fetched from a non-clean tree: {shas}")
+            if self.source_receipt is None:
+                raise ProvenanceError("reproduced_archive large-N file needs its source_receipt")
+            if len(sample.controls) < WISE_LARGE_N_MIN_WITHHELD:
+                raise ProvenanceError(
+                    f"undersized sample: {len(sample.controls)} withheld controls, at least "
+                    f"{WISE_LARGE_N_MIN_WITHHELD} required"
+                )
+            if len(sample.patches) < WISE_LARGE_N_MIN_PATCHES:
+                raise ProvenanceError(
+                    f"{len(sample.patches)} patches, at least {WISE_LARGE_N_MIN_PATCHES} required"
+                )
+            if self.fetch.n_patch_failures != 0:
+                raise ProvenanceError("a promoted campaign may not carry failed patches")
         return self

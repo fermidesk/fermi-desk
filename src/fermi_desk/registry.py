@@ -24,12 +24,13 @@ from astropy.coordinates import SkyCoord
 from fermi_desk.errors import (
     DoubleCountingError,
     FermiDeskError,
+    LeakageError,
     MergePolicyError,
     ProvenanceError,
     SchemaValidationError,
     UnitValidationError,
 )
-from fermi_desk.models import hephaistos, hephaistos_fits, radio, unwise_fits
+from fermi_desk.models import hephaistos, hephaistos_fits, radio, unwise_fits, wise_large_n
 from fermi_desk.models.expansion import DISK_PROFILES, FINITE_DISK, ExpansionModel
 from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
@@ -41,6 +42,12 @@ from fermi_desk.schemas import (
     UNWISE_GATE_MIN_ABS_B_DEG,
     UNWISE_GATE_MIN_LOCKED_SEPARATION_DEG,
     UNWISE_GATE_PATH,
+    WISE_LARGE_N_MAX_BYTES,
+    WISE_LARGE_N_MIN_ABS_B_DEG,
+    WISE_LARGE_N_MIN_PATCH_SEPARATION_DEG,
+    WISE_LARGE_N_MIN_PRIOR_SEPARATION_DEG,
+    WISE_LARGE_N_MIN_WITHHELD,
+    WISE_LARGE_N_PATH,
     BackgroundSummaryFile,
     Hypothesis,
     MergeProvenance,
@@ -50,6 +57,7 @@ from fermi_desk.schemas import (
     Survey,
     UnwiseGateWithheldFile,
     WiseFitsGate2File,
+    WiseLargeNFalseAlarmFile,
     validate_pointing_merge_policy,
 )
 
@@ -2207,6 +2215,241 @@ def load_unwise_gate(survey: Survey, root: Path) -> UnwiseGateResult | None:
     return UnwiseGateResult(survey.id, ir.unwise_gate_path, sha, rec, detail)
 
 
+# ---------------- large-N W3 centroid false-alarm campaign at the frozen floor (v0.2.3)
+def seal_large_n(doc: Mapping) -> dict:
+    """Return ``doc`` with ``content_sha256`` (re)computed over everything else."""
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    return {**body, "content_sha256": _canonical_sha256(body)}
+
+
+def large_n_bytes(doc: Mapping) -> bytes:
+    """Canonical on-disk serialisation (compact separators; the 5 MB budget is for these bytes)."""
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def gate1_prior_patches(locked: SigmaSysCalibration) -> wise_large_n.PriorPatches:
+    """The 12 locked Gate #1 cones (read-only)."""
+    ids, centres = locked_gate1_centres(locked)
+    radius = max(p.radius_deg for p in locked.record.patches)
+    return wise_large_n.PriorPatches("gate1", tuple(ids), centres, radius * u.deg)
+
+
+def unwise_prior_patches(rec: UnwiseGateWithheldFile) -> wise_large_n.PriorPatches:
+    """The 16 locked unWISE W3 cones (read-only)."""
+    patches = rec.sample.patches
+    centres = SkyCoord(
+        l=[p.l_deg for p in patches] * u.deg, b=[p.b_deg for p in patches] * u.deg, frame="galactic"
+    )
+    radius = max(p.radius_deg for p in patches)
+    return wise_large_n.PriorPatches(
+        "unwise", tuple(p.patch_id for p in patches), centres, radius * u.deg
+    )
+
+
+@dataclass(frozen=True)
+class LargeNResult:
+    """Verified large-N false-alarm campaign (``reproduced_archive``)."""
+
+    survey_id: str
+    path: str
+    file_sha256: str
+    record: WiseLargeNFalseAlarmFile
+    detail: str
+
+    def summary(self) -> dict:
+        r = self.record
+        ev, fetch = r.evaluation, r.fetch
+        counts: dict[str, int] = {p.patch_id: 0 for p in r.sample.patches}
+        for c in r.sample.controls:
+            counts[c.patch_id] += 1
+        return {
+            "id": r.id,
+            "path": self.path,
+            "file_sha256": self.file_sha256,
+            "content_sha256": r.content_sha256,
+            "data_tier": r.data_tier,
+            "rule_version": r.rule_version,
+            "code_git_sha": r.code_git_sha,
+            "rng_seed": r.rng_seed,
+            "query_window_utc": list(r.query_window_utc),
+            "locked_sigma_sys_sha256": r.locked_sigma_sys_sha256,
+            "disjoint_from_gate1_sha256": r.disjoint_from_gate1_sha256,
+            "disjoint_from_unwise_sha256": r.disjoint_from_unwise_sha256,
+            "locked_sigma_sys_arcsec": r.locked_inputs.sigma_sys_arcsec,
+            "n_gate1_stars": r.locked_inputs.n_gate1_stars,
+            "n_unwise_stars": r.locked_inputs.n_unwise_stars,
+            "n_shared_with_gate1": 0,  # enforced by verify_large_n (LeakageError otherwise)
+            "n_shared_with_unwise": 0,
+            "n_patches": len(r.sample.patches),
+            "n_patches_with_controls": sum(v > 0 for v in counts.values()),
+            "n_withheld": r.n_withheld,
+            "min_abs_b_deg": min(abs(c.b_deg) for c in r.sample.controls),
+            "min_cone_abs_b_deg": min(abs(p.b_deg) - p.radius_deg for p in r.sample.patches),
+            "patches": [
+                {
+                    "patch_id": p.patch_id,
+                    "l_deg": p.l_deg,
+                    "b_deg": p.b_deg,
+                    "radius_deg": p.radius_deg,
+                    "n_withheld_controls": counts[p.patch_id],
+                    "nearest_gate1_patch_id": p.nearest_gate1_patch_id,
+                    "nearest_gate1_patch_separation_deg": p.nearest_gate1_patch_separation_deg,
+                    "nearest_unwise_patch_id": p.nearest_unwise_patch_id,
+                    "nearest_unwise_patch_separation_deg": p.nearest_unwise_patch_separation_deg,
+                }
+                for p in r.sample.patches
+            ],
+            "cut_counts_total": dict(r.sample.cut_counts_total),
+            "n_selected": fetch.n_selected,
+            "n_measured": fetch.n_measured,
+            "n_failed": fetch.n_failed,
+            "n_centroid_diverged": fetch.n_centroid_diverged,
+            "n_patch_failures": fetch.n_patch_failures,
+            "measurement_failures": [dict(f) for f in fetch.failures],
+            "measurement": dict(r.measurement),
+            "sigma_levels": ev["sigma_levels"],
+            "floors": ev["floors"],
+            "fresh_sigma_sys": ev["fresh_sigma_sys"],
+            "centroid_diverged": ev["centroid_diverged"],
+            "outliers_above_3sigma_locked_floor": ev["outliers_above_3sigma_locked_floor"],
+            "per_patch": ev["per_patch"],
+            "information": dict(r.information),
+            "caveats": list(r.caveats),
+        }
+
+
+def verify_large_n(
+    doc: Mapping,
+    rec: WiseLargeNFalseAlarmFile,
+    locked: SigmaSysCalibration,
+    unwise: UnwiseGateResult,
+) -> str:
+    """Offline re-derivation of a large-N file against both locked samples.
+
+    ``doc`` is the raw JSON the record was validated from. Checks: the locked inputs (both
+    file hashes and the frozen ``sigma_sys`` value, which must be the Gate #1 number
+    exactly); zero Gaia DR3 id overlap with the 154 Gate #1 and the 252 unWISE controls
+    (``LeakageError``); the patch layout (whole cones at ``|b| > 30 deg``, >= 12 deg apart,
+    clear of LMC/SMC/M31 and of every Gate #1 / unWISE cone); the recorded nearest-patch
+    distances; every control passing the declared Gate #1 cuts; each stored offset being the
+    separation of its two stored positions; and every statistic of ``evaluation`` and
+    ``information`` following from the stored per-star table.
+    """
+    li = rec.locked_inputs
+    if li.sigma_sys_calibration_path != locked.path or (
+        li.sigma_sys_calibration_sha256 != locked.file_sha256
+    ):
+        raise ProvenanceError("large-N file was evaluated against a different sigma_sys file")
+    sys_locked = float(locked.sigma_sys.to_value(u.arcsec))
+    if not math.isclose(li.sigma_sys_arcsec, sys_locked, rel_tol=0, abs_tol=1e-12):
+        raise LeakageError(
+            f"large-N floor {li.sigma_sys_arcsec} is not the locked Gate #1 sigma_sys "
+            f"{sys_locked}: the frozen floor may never be refitted or replaced"
+        )
+    if li.unwise_gate_path != unwise.path or li.unwise_gate_sha256 != unwise.file_sha256:
+        raise ProvenanceError("large-N file was checked against a different unWISE gate file")
+    gate1_ids = [c.gaia_dr3_source_id for c in locked.record.controls]
+    unwise_ids = [c.gaia_dr3_source_id for c in unwise.record.sample.controls]
+    g1, un = gate1_prior_patches(locked), unwise_prior_patches(unwise.record)
+    if (li.n_gate1_stars, li.n_gate1_patches) != (len(gate1_ids), len(g1.patch_ids)) or (
+        li.n_unwise_stars,
+        li.n_unwise_patches,
+    ) != (len(unwise_ids), len(un.patch_ids)):
+        raise ProvenanceError("large-N file records different locked sample sizes")
+    disjoint = wise_large_n.assert_disjoint_from_prior_samples(
+        [c.gaia_dr3_source_id for c in rec.sample.controls], gate1_ids, unwise_ids
+    )
+    patches = [p.model_dump() for p in rec.sample.patches]
+    audit = wise_large_n.patch_layout_audit(
+        patches,
+        g1,
+        un,
+        min_abs_b=WISE_LARGE_N_MIN_ABS_B_DEG * u.deg,
+        min_prior_separation=WISE_LARGE_N_MIN_PRIOR_SEPARATION_DEG * u.deg,
+        min_patch_separation=WISE_LARGE_N_MIN_PATCH_SEPARATION_DEG * u.deg,
+    )
+    for p in rec.sample.patches:
+        c = SkyCoord(l=p.l_deg * u.deg, b=p.b_deg * u.deg, frame="galactic")
+        for prior, pid, stored in (
+            (g1, p.nearest_gate1_patch_id, p.nearest_gate1_patch_separation_deg),
+            (un, p.nearest_unwise_patch_id, p.nearest_unwise_patch_separation_deg),
+        ):
+            sep = c.separation(prior.centres).deg
+            _close(float(sep.min()), stored, f"{p.patch_id}.nearest_{prior.name}", 1e-6)
+            if prior.patch_ids[int(np.argmin(sep))] != pid:
+                raise ProvenanceError(
+                    f"patch {p.patch_id}: nearest {prior.name} patch is misrecorded"
+                )
+    cuts = unwise_fits.ControlCuts(min_abs_b=WISE_LARGE_N_MIN_ABS_B_DEG * u.deg)
+    kept, _ = unwise_fits.apply_control_cuts(doc["sample"]["controls"], cuts)
+    if len(kept) != rec.n_withheld:
+        raise ProvenanceError("a stored control fails the declared Gate #1 cuts")
+    got = wise_large_n.recompute_large_n(doc)
+    if got["max_offset_separation_residual_arcsec"] > 1e-6:
+        raise ProvenanceError(
+            "a stored offset is not the separation of its Gaia and W3 centroid positions"
+        )
+    _close(got["evaluation"], doc["evaluation"], "evaluation", 1e-6)
+    stored_info = {k: v for k, v in doc["information"].items() if k != "inputs"}
+    _close(got["information"], stored_info, "information", 1e-6)
+    fl = rec.evaluation["floors"]["locked_gate1"]
+    s3, s4, s5 = (fl["screen"][k] for k in ("3", "4", "5"))
+    return (
+        f"{rec.n_withheld} withheld controls in {audit['n_patches']} patches (cones at |b| > "
+        f"{audit['min_cone_abs_b_deg']:.2f} deg, >= {audit['min_patch_separation_deg']:.2f} deg "
+        f"apart; nearest Gate #1 patch {audit['min_gate1_separation_deg']:.2f} deg, nearest "
+        f"unWISE patch {audit['min_unwise_separation_deg']:.2f} deg); 0 of "
+        f"{disjoint['n_fresh']} ids among the {disjoint['n_gate1_locked']} Gate #1 or the "
+        f"{disjoint['n_unwise_locked']} unWISE controls; locked floor {sys_locked:.4f} arcsec "
+        f"(never refitted): 3-sigma {s3['n_flagged']}/{s3['n_stars']} (95% CP upper "
+        f"{s3['clopper_pearson_95'][1]:.4f}), 4-sigma {s4['n_flagged']}, 5-sigma "
+        f"{s5['n_flagged']}, Rayleigh KS p = {fl['ks_rayleigh_p_value']:.3g}; all statistics "
+        "recomputed from the stored per-star table"
+    )
+
+
+def load_large_n(survey: Survey, root: Path) -> LargeNResult | None:
+    """Load and fully verify a survey's pinned large-N campaign (None if not pinned).
+
+    Checks: file size < 5 MB; file SHA-256 == survey pin; schema; ``reproduced_archive``
+    tier; content_sha256; then everything in :func:`verify_large_n`.
+    """
+    ir = survey.infrared
+    if ir is None or ir.large_n_control_path is None:
+        return None
+    locked = load_sigma_sys_calibration(survey, root)
+    unwise = load_unwise_gate(survey, root)
+    if locked is None or unwise is None:
+        raise ProvenanceError(
+            "large-N campaign pinned without the locked sigma_sys calibration and unWISE gate"
+        )
+    path = root / ir.large_n_control_path
+    if not path.is_file():
+        raise ProvenanceError(
+            f"large-N campaign {path} missing (scripts/run_wise_large_n_controls.py)"
+        )
+    raw = path.read_bytes()
+    if len(raw) >= WISE_LARGE_N_MAX_BYTES:
+        raise ProvenanceError(f"{ir.large_n_control_path}: {len(raw)} bytes is not < 5 MB")
+    sha = hashlib.sha256(raw).hexdigest()
+    if sha != ir.large_n_control_sha256:
+        raise ProvenanceError(
+            f"{ir.large_n_control_path}: sha256 {sha} != pinned {ir.large_n_control_sha256}"
+        )
+    doc = json.loads(raw)
+    rec = WiseLargeNFalseAlarmFile.model_validate(doc)
+    if rec.data_tier != "reproduced_archive":
+        raise ProvenanceError(
+            f"{ir.large_n_control_path}: data_tier {rec.data_tier!r} can never be pinned "
+            "(only a promoted reproduced_archive run)"
+        )
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    if _canonical_sha256(body) != rec.content_sha256:
+        raise ProvenanceError(f"{ir.large_n_control_path}: content_sha256 mismatch")
+    detail = verify_large_n(doc, rec, locked, unwise)
+    return LargeNResult(survey.id, ir.large_n_control_path, sha, rec, detail)
+
+
 # --------------------------------------------------------------------- validation
 @dataclass(frozen=True)
 class CheckResult:
@@ -2378,6 +2621,45 @@ def _check_unwise_gate_promotion(graph: FactorGraph) -> str:
     return "pinned by " + "; ".join(rows)
 
 
+def _check_large_n_promotion(graph: FactorGraph) -> str:
+    """The large-N false-alarm artifact must be absent, or pinned and fully re-verified.
+
+    Unpinned (v0.2.3a Phase 0) it passes with a note. Once a survey pins it, the SHA-256, the
+    schema, zero Gaia DR3 id overlap with Gate #1 and the unWISE gate, ``n_withheld >= 1000``
+    and the offline recomputation are all enforced here.
+    """
+    pinned = [
+        s
+        for s in graph.surveys.values()
+        if s.infrared is not None and s.infrared.large_n_control_path is not None
+    ]
+    present = (graph.root / WISE_LARGE_N_PATH).is_file()
+    if present and WISE_LARGE_N_PATH not in {s.infrared.large_n_control_path for s in pinned}:
+        raise ProvenanceError(
+            f"{WISE_LARGE_N_PATH} exists but no survey pins its SHA-256 "
+            "(infrared.large_n_control_path / large_n_control_sha256 in data/surveys/)"
+        )
+    if not pinned:
+        return (
+            f"not promoted yet - belongs to Phase 1: no survey pins a large-N campaign and "
+            f"{WISE_LARGE_N_PATH} is absent (scripts/run_wise_large_n_controls.py --fetch, then "
+            "--promote-from); once pinned, SHA-256, zero Gaia id overlap with Gate #1 and "
+            f"unWISE, n_withheld >= {WISE_LARGE_N_MIN_WITHHELD} and offline recomputation are "
+            "enforced automatically"
+        )
+    rows = []
+    for s in pinned:
+        g = load_large_n(s, graph.root)
+        assert g is not None
+        if g.record.n_withheld < WISE_LARGE_N_MIN_WITHHELD:
+            raise ProvenanceError(f"{g.path}: n_withheld {g.record.n_withheld} < 1000")
+        rows.append(
+            f"{s.id} -> {g.path}: sha256 {g.file_sha256[:16]}..., {g.record.data_tier}, git "
+            f"{g.record.code_git_sha[:12]}; {g.detail}"
+        )
+    return "pinned by " + "; ".join(rows)
+
+
 def _check_pointing_corrections(graph: FactorGraph, survey: Survey) -> str:
     """The pinned pointing-correction overlay (ruling v0.2.1-R5), end to end and offline.
 
@@ -2472,6 +2754,7 @@ def run_validation(root: Path | None = None) -> list[CheckResult]:
     record("pointing_merge_policy", lambda: _check_merge_policy_contract(graph))
     record("background_field_promotion", lambda: _check_background_promotion(graph))
     record("unwise_gate_promotion", lambda: _check_unwise_gate_promotion(graph))
+    record("large_n_wise_promotion", lambda: _check_large_n_promotion(graph))
     for s in graph.surveys.values():
         if s.background_summary_path is not None:
 

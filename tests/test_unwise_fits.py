@@ -1090,7 +1090,7 @@ def test_validate_reports_not_promoted_yet_while_unpinned(data_copy):
     row = res["unwise_gate_promotion"]
     assert row.ok and "not promoted yet" in row.detail and "v0.2.2b" in row.detail
     assert all(r.ok for r in res.values()), [r for r in res.values() if not r.ok]
-    assert len(res) == 42
+    assert len(res) == 43  # v0.2.3: + large_n_wise_promotion
 
 
 def test_survey_pin_fields_are_optional_and_checked(data_copy):

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from fermi_desk.errors import QueueStateError, ReplayMismatchError
+from fermi_desk.errors import QueueStateError, QueueUnavailableError, ReplayMismatchError
 from fermi_desk.inference.eig import utility_bits_per_hour
 from fermi_desk.inference.engine import canonical_sha256, git_state
 from fermi_desk.queue import runners
@@ -250,9 +250,28 @@ def execute_job(graph: FactorGraph, job_id: str, parameters: Mapping, seed: int)
     return {**payload, "output_sha256": canonical_sha256(payload)}
 
 
+PRESEED_HINT = (
+    "pre-seed it where the queue is writable (image build or a local shell) with "
+    "`uv run fermi-desk queue seed`, then serve it read-only"
+)
+
+
 class JobStore:
-    def __init__(self, path: Path) -> None:
+    """The SQLite job queue.
+
+    ``read_only=True`` (v0.2.3, public ``serve --read-only`` hosts) opens an EXISTING database
+    through the SQLite URI ``mode=ro``: no directory is created, no ``CREATE TABLE`` /
+    ``ALTER TABLE`` is issued and nothing is seeded, so the file may live on a read-only
+    volume or carry mode ``0444``. A missing, empty or outdated database raises
+    ``QueueUnavailableError``; every mutating method raises ``QueueStateError``.
+    """
+
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = Path(path)
+        self.read_only = read_only
+        if read_only:
+            self.conn = self._open_read_only()
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
@@ -263,6 +282,42 @@ class JobStore:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {sql_type}")
         self.conn.commit()
 
+    def _open_read_only(self) -> sqlite3.Connection:
+        if not self.path.is_file():
+            raise QueueUnavailableError(
+                f"queue database {self.path.name} does not exist and a read-only server never "
+                f"creates it: {PRESEED_HINT}"
+            )
+        conn = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            have = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+            missing = sorted({name for name, _ in MIGRATED_COLUMNS} - have)
+            n_jobs = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] if have else 0
+        except sqlite3.DatabaseError as exc:
+            conn.close()
+            raise QueueUnavailableError(
+                f"queue database {self.path.name} is not readable ({exc}): {PRESEED_HINT}"
+            ) from exc
+        if not have or missing or n_jobs == 0:
+            conn.close()
+            state = (
+                "has no jobs table"
+                if not have
+                else f"predates this version (missing columns {missing})"
+                if missing
+                else "holds no jobs"
+            )
+            raise QueueUnavailableError(
+                f"queue database {self.path.name} {state} and a read-only server never "
+                f"migrates or seeds it: {PRESEED_HINT}"
+            )
+        return conn
+
+    def _require_writable(self, action: str) -> None:
+        if self.read_only:
+            raise QueueStateError(f"queue is open read-only; cannot {action}")
+
     def close(self) -> None:
         self.conn.close()
 
@@ -271,6 +326,7 @@ class JobStore:
         self, graph: FactorGraph, jobs: Iterable[JobDefinition] = JOB_DEFINITIONS
     ) -> list[str]:
         """Register jobs that are not yet present (existing rows keep their status)."""
+        self._require_writable("seed jobs")
         inserted = []
         for job in jobs:
             if self.get(job.job_id) is not None:
@@ -346,6 +402,7 @@ class JobStore:
         rows, existing completions, the registered EIG prediction, seeds of other jobs and
         the ``executions`` log are never touched.
         """
+        self._require_writable("record archival completions")
         done = []
         for job in jobs:
             resolver = runners.ARCHIVAL_COMPLETIONS.get(job.job_id)
@@ -412,6 +469,7 @@ class JobStore:
 
     # ----------------------------------------------------------- transitions
     def claim(self, job_id: str, by: str) -> None:
+        self._require_writable("claim a job")
         row = self.require(job_id)
         if row["status"] != "open":
             raise QueueStateError(f"{job_id} is {row['status']}, only open jobs can be claimed")
@@ -422,6 +480,7 @@ class JobStore:
         self.conn.commit()
 
     def reject(self, job_id: str, reason: str) -> None:
+        self._require_writable("reject a job")
         row = self.require(job_id)
         if row["status"] not in ("open", "claimed"):
             raise QueueStateError(f"{job_id} is {row['status']}; cannot reject")
@@ -431,6 +490,7 @@ class JobStore:
         self.conn.commit()
 
     def run(self, graph: FactorGraph, job_id: str, seed: int, out_dir: Path) -> dict:
+        self._require_writable("run a job")
         row = self.require(job_id)
         if row["tier"] != "0_compute":
             raise QueueStateError(
@@ -453,6 +513,7 @@ class JobStore:
     def replay(
         self, graph: FactorGraph, job_id: str, out_dir: Path, raise_on_mismatch: bool = True
     ) -> dict:
+        self._require_writable("replay a job")
         row = self.require(job_id)
         if row["status"] != "completed" or row["output_sha256"] is None:
             raise QueueStateError(f"{job_id} has no completed run to replay")
