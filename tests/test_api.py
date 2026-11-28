@@ -16,6 +16,8 @@ from conftest import ROOT
 from fermi_desk.api import create_app, is_loopback_host, json_safe
 from fermi_desk.queue.store import JOB_DEFINITIONS
 
+# v0.2.3a: SHA-256 of the promoted data/calibrations/wise_large_n_false_alarm.json
+LARGE_N_SHA256 = "dd4f1b35d89435e23f34354e67b37b8d6674d0dd91162f9d87b14443d31ca7a0"
 # v0.2.2b: SHA-256 of the promoted data/calibrations/unwise_w3_gate_withheld.json
 UNWISE_GATE_SHA256 = "b49e997054726bcfebd5b7ba5ca255a4071c3627af9ce7f871eee2799302f238"
 
@@ -88,8 +90,14 @@ def test_health_reports_provenance(client):
     assert h["version"] == "0.2.3"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
-    assert {"large_n_control_sha256", "large_n_control_data_tier", "large_n_n_controls"} <= set(h)
-    assert "large_n_false_alarm_3sigma" in h
+    # v0.2.3a: the promoted large-N campaign at the frozen Gate #1 floor, read from the file.
+    assert h["large_n_control_sha256"] == LARGE_N_SHA256
+    assert h["large_n_control_data_tier"] == "reproduced_archive"
+    assert h["large_n_n_controls"] == 1248
+    fa = h["large_n_false_alarm_3sigma"]
+    assert (fa["n_flagged"], fa["n_stars"], fa["nominal_false_alarm"]) == (41, 1248, 0.0027)
+    assert fa["rate"] == pytest.approx(41 / 1248)
+    assert fa["clopper_pearson_95"] == pytest.approx([0.0237, 0.0443], abs=1e-4)
     # v0.1.2: live control-sample provenance, read from the verified calibration files.
     assert (h["n_controls"], h["n_calibration"], h["n_withheld"]) == (154, 77, 77)
     assert h["calibration_data_tier"] == "reproduced_archive"
@@ -386,7 +394,9 @@ def test_queue_lists_split_tiers(client):
         (j["utility_score"] for j in t1), reverse=True
     )
     assert t1[0]["linked_evidence"]["withheld_at_measured_floor"]["n_stars"] == 77
-    assert t1[0]["commands"]["script"].startswith("uv run python scripts/")
+    assert t1[0]["commands"]["script"] == (
+        "uv run python scripts/run_wise_large_n_controls.py --dry-run"
+    )
     # v0.2.1: the background-extension job points at its opt-in script, offline mode only.
     bg = next(j for j in t1 if j["job_id"] == "wlodarczyk_sroka_288k_background_extension")
     assert bg["archival_script"] == "scripts/fetch_wlodarczyk_sroka_288k.py"
@@ -405,7 +415,25 @@ def test_queue_lists_split_tiers(client):
         "flat_probability",
     }
     assert "692" in ev["statement"] and "1,327" in ev["statement"] and "288,315" in ev["statement"]
-    assert t1[0]["commands"]["report"] is None  # the WISE job has no promoted large-N artifact
+    # v0.2.3a: the WISE control-fields job is completed BY the pinned large-N artifact. Its
+    # registered prediction (1.058 bits for 200,000 controls) stays; the Gate #1 small-sample
+    # bounds keep their keys and the realized outcome is linked beside them.
+    wise = t1[0]
+    assert wise["status"] == "completed" and wise["output_sha256"] == LARGE_N_SHA256
+    assert len(wise["code_git_sha"]) == 40 and wise["rng_seed"] == 42
+    assert wise["expected_eig_bits"] == pytest.approx(1.0584, abs=1e-4)
+    assert wise["commands"]["report"] == "uv run fermi-desk ir-drilldown --seed 42"
+    assert wise["archival_script"] == "scripts/run_wise_large_n_controls.py"
+    big = wise["linked_evidence"]["large_n_control_campaign"]
+    assert big["kind"] == "large_n_false_alarm" and big["artifact_sha256"] == LARGE_N_SHA256
+    assert big["artifact_data_tier"] == "reproduced_archive" and big["n_withheld"] == 1248
+    assert big["false_alarm_locked_floor"]["3"]["n_flagged"] == 41
+    assert big["false_alarm_locked_floor"]["5"]["n_flagged"] == 15
+    assert big["predicted_eig_bits"] == pytest.approx(1.0584, abs=1e-4)
+    assert big["predicted_n_control_stars"] == 200000
+    assert big["realized"]["commensurability"]["commensurable"] is False
+    assert big["n_shared_with_gate1"] == big["n_shared_with_unwise"] == 0
+    assert "41/1248" in big["statement"] and "200,000" in big["statement"]
     assert all(j["expected_eig_bits"] == 0.0 and j["diagnostic_impact"] for j in t0)
     assert [j["diagnostic_priority"] for j in t0] == sorted(j["diagnostic_priority"] for j in t0)
     assert "queue.sqlite" in q["queue_path"]
@@ -414,7 +442,7 @@ def test_queue_lists_split_tiers(client):
 def test_tier1_run_is_refused_with_script_path(client):
     r = client.post("/api/queue/wise_independent_control_fields/run", json={"seed": 42})
     assert r.status_code == 400
-    assert r.json()["detail"]["archival_script"] == "scripts/run_wise_control_experiment.py"
+    assert r.json()["detail"]["archival_script"] == "scripts/run_wise_large_n_controls.py"
 
 
 def test_tier0_run_then_replay_matches(env):

@@ -25,7 +25,7 @@ from fermi_desk.inference.engine import (
 from fermi_desk.inference.ir_drilldown import LEGACY, MEASURED, registration_floors
 from fermi_desk.models import hephaistos, radio
 from fermi_desk.models.expansion import C_KPC_PER_GYR
-from fermi_desk.registry import FactorGraph
+from fermi_desk.registry import FactorGraph, load_large_n
 
 LOCAL_VALIDITY_KPC = 8.0
 
@@ -475,8 +475,118 @@ def background_extension_completion(graph: FactorGraph) -> dict | None:
     }
 
 
+CONTROL_FIELDS_JOB_ID = "wise_independent_control_fields"
+
+
+def _large_n_campaign(graph: FactorGraph):
+    """The verified large-N artifact of the IR survey (None until promoted and pinned)."""
+    survey = next(s for s in graph.surveys.values() if s.channel == "infrared")
+    return load_large_n(survey, graph.root)
+
+
+def control_fields_completion(graph: FactorGraph) -> dict | None:
+    """Verified completion record of the WISE control-fields job, or None if not promoted.
+
+    Like the background-field job, it is completed by its promoted, SHA-256-pinned artifact:
+    loading it re-runs the pin / schema / disjointness / offline-recomputation check.
+    """
+    g = _large_n_campaign(graph)
+    if g is None or g.record.data_tier != "reproduced_archive":
+        return None
+    return {
+        "output_sha256": g.file_sha256,
+        "output_path": g.path,
+        "code_git_sha": g.record.code_git_sha,
+        "completed_at": g.record.fetch.assembled_at_utc,
+        "rng_seed": g.record.rng_seed,
+    }
+
+
+def control_fields_evidence(graph: FactorGraph, p: Mapping) -> dict | None:
+    """Realized outcome of the control-fields job beside its registered prediction.
+
+    ``None`` until the IR survey pins the large-N artifact. The prediction (``I(C;K)`` at
+    ``n_control_stars`` controls, recomputed here from the same definition) is never
+    replaced: the campaign measured one screen's 3-sigma false-alarm rate on far fewer stars,
+    so the realized block reports that update and the same definition at the realized sample
+    size side by side (``wise_large_n.information_summary``).
+    """
+    g = _large_n_campaign(graph)
+    if g is None:
+        return None
+    predicted = eig_control_fields(graph, p)
+    rec = g.record
+    lock = rec.evaluation["floors"]["locked_gate1"]
+    info = rec.information
+    upd = info["screen_false_alarm_update"]
+    s3, s4, s5 = (lock["screen"][k] for k in ("3", "4", "5"))
+    return {
+        "kind": "large_n_false_alarm",
+        "linked_archival_job": CONTROL_FIELDS_JOB_ID,
+        "artifact_path": g.path,
+        "artifact_sha256": g.file_sha256,
+        "artifact_data_tier": rec.data_tier,
+        "artifact_code_git_sha": rec.code_git_sha,
+        "query_window_utc": list(rec.query_window_utc),
+        "n_withheld": rec.n_withheld,
+        "n_patches": len(rec.sample.patches),
+        "locked_sigma_sys_arcsec": rec.locked_inputs.sigma_sys_arcsec,
+        "locked_sigma_sys_sha256": rec.locked_sigma_sys_sha256,
+        "n_shared_with_gate1": 0,
+        "n_shared_with_unwise": 0,
+        "false_alarm_locked_floor": {
+            k: {
+                key: v[key]
+                for key in (
+                    "n_flagged",
+                    "n_stars",
+                    "rate",
+                    "clopper_pearson_95",
+                    "nominal_false_alarm",
+                    "excess_ratio",
+                    "binomial_p_at_least_k_given_nominal",
+                )
+            }
+            for k, v in lock["screen"].items()
+        },
+        "ks_rayleigh_p_value": lock["ks_rayleigh_p_value"],
+        "max_normalized_offset": lock["normalized_offset_quantiles"]["max"],
+        "predicted_eig_bits": predicted.bits,
+        "predicted_n_control_stars": int(p["n_control_stars"]),
+        "predicted_basis": predicted.basis,
+        "realized": {
+            "same_definition_at_realized_n": info["same_definition_at_realized_n"],
+            "commensurability": info["commensurability"],
+            "screen_false_alarm_update": upd,
+        },
+        "statement": (
+            f"Large-N campaign: {s3['n_flagged']}/{s3['n_stars']} withheld 3-sigma centroid "
+            f"false alarms at the frozen Gate #1 floor (95% CP "
+            f"{s3['clopper_pearson_95'][0]:.4f}-{s3['clopper_pearson_95'][1]:.4f}, nominal "
+            f"{s3['nominal_false_alarm']}); 4-sigma {s4['n_flagged']}, 5-sigma "
+            f"{s5['n_flagged']}; Rayleigh KS p = {lock['ks_rayleigh_p_value']:.3g}. Registered "
+            f"prediction {predicted.bits:.4g} bits at n = {int(p['n_control_stars']):,} control "
+            f"stars; the same definition at the realized n = {rec.n_withheld:,} gives "
+            f"{info['same_definition_at_realized_n']['eig_bits']:.4g} bits; the realized update "
+            f"of the screen's false-alarm rate is {upd['realized_information_bits']:.3g} bits "
+            f"(posterior 95% upper bound {upd['posterior']['upper_95']:.4g})."
+        ),
+        "tier_note": (
+            "Counts and intervals are reproduced_archive. The registered EIG and its "
+            "same-definition value depend on the illustrative_calibration false-positive "
+            "bracket and are not verified bounds; the flag count of one screen is not the K "
+            "of that definition (see commensurability)."
+        ),
+        "commands": {
+            "report": "uv run fermi-desk ir-drilldown --seed 42",
+            "validate": "uv run fermi-desk validate",
+        },
+    }
+
+
 ARCHIVAL_COMPLETIONS: dict[str, Callable[[FactorGraph], dict | None]] = {
     BACKGROUND_JOB_ID: background_extension_completion,
+    CONTROL_FIELDS_JOB_ID: control_fields_completion,
 }
 
 

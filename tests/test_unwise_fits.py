@@ -49,7 +49,7 @@ from fermi_desk.registry import (
     unwise_gate_bytes,
     verify_unwise_gate,
 )
-from fermi_desk.schemas import UNWISE_GATE_PATH, UnwiseGateWithheldFile
+from fermi_desk.schemas import UNWISE_GATE_PATH, WISE_LARGE_N_PATH, UnwiseGateWithheldFile
 
 IR = "hephaistos_wise_mid_ir"
 SEPS = np.array([0.5, 3.0, 6.0]) * u.arcsec
@@ -1064,11 +1064,21 @@ def test_offline_recompute_catches_resealed_tampering(doc, locked):
 
 # ------------------------------------------------------------ validate & survey pin
 def _unpin(root):
-    """Put a data/ copy back into the pre-promotion (v0.2.2a) state: no artifact, no pin."""
+    """Put a data/ copy back into the pre-promotion (v0.2.2a) state: no artifact, no pin.
+
+    That state also predates the v0.2.3a large-N campaign, whose pin requires the unWISE gate
+    it is disjoint from (``InfraredSpec``), so its artifact and pin are removed with it.
+    """
     (root / UNWISE_GATE_PATH).unlink(missing_ok=True)
+    (root / WISE_LARGE_N_PATH).unlink(missing_ok=True)
     path = root / "data/surveys" / f"{IR}.yaml"
     doc = yaml.safe_load(path.read_text("utf-8"))
-    for key in ("unwise_gate_path", "unwise_gate_sha256"):
+    for key in (
+        "unwise_gate_path",
+        "unwise_gate_sha256",
+        "large_n_control_path",
+        "large_n_control_sha256",
+    ):
         doc["infrared"].pop(key, None)
     path.write_text(yaml.safe_dump(doc, sort_keys=False), "utf-8")
 

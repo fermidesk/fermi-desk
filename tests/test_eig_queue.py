@@ -128,6 +128,17 @@ def test_seed_registers_six_jobs_idempotently(store, graph):
 def test_state_machine_guards(store, graph, tmp_path):
     with pytest.raises(QueueStateError):
         store.run(graph, "lookback_window_t_sweep", 42, tmp_path)  # unclaimed
+    # v0.2.3a: both Tier-1 jobs are completed by their promoted, pinned artifacts when the
+    # queue is seeded, and a completed job cannot be claimed again.
+    assert store.get("wise_independent_control_fields")["status"] == "completed"
+    with pytest.raises(QueueStateError):
+        store.claim("wise_independent_control_fields", "tester")
+    # Re-open the row (as in a tree without the artifact) to exercise the Tier-1 guards.
+    store.conn.execute(
+        "UPDATE jobs SET status='open', output_sha256=NULL, code_git_sha=NULL, rng_seed=NULL, "
+        "output_path=NULL, completed_at=NULL WHERE job_id='wise_independent_control_fields'"
+    )
+    store.conn.commit()
     store.claim("wise_independent_control_fields", "tester")
     with pytest.raises(QueueStateError):
         store.run(graph, "wise_independent_control_fields", 42, tmp_path)  # archival

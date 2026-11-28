@@ -90,7 +90,15 @@ JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
         est_cpu_seconds=3600.0,
         est_reviewer_minutes=240.0,
         source="SPEC.md Sec. 5 (Milestone 2)",
-        archival_script="scripts/run_wise_control_experiment.py",
+        archival_script="scripts/run_wise_large_n_controls.py",
+        notes=(
+            "Gate #1 (scripts/run_wise_control_experiment.py, 154 controls) measured the floor "
+            "and saw 0/77 withheld false alarms. Executed at large N in v0.2.3a "
+            "(scripts/run_wise_large_n_controls.py): the job is completed by the SHA-256-pinned "
+            "artifact data/calibrations/wise_large_n_false_alarm.json; expected_eig_bits stays "
+            "the registered prediction for 200,000 control stars and the realized outcome is "
+            "linked evidence."
+        ),
     ),
     JobDefinition(
         job_id="hephaistos_blend_recovery_grid",

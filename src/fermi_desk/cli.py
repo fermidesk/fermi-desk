@@ -662,6 +662,140 @@ def _print_unwise_gate(gate: dict | None) -> None:
     )
 
 
+def _fa_text(row: dict) -> str:
+    lo, hi = row["clopper_pearson_95"]
+    return f"{row['n_flagged']}/{row['n_stars']} = {row['rate']:.4f} ({lo:.4f}-{hi:.4f})"
+
+
+def _print_large_n(block: dict | None) -> None:
+    """The promoted large-N W3 centroid false-alarm campaign beside Gate #1 (v0.2.3a)."""
+    if block is None:
+        console.print("  [yellow]No large-N control campaign pinned in the IR survey.[/]")
+        return
+    cmp_ = block["gate1_comparison"]
+    console.print(
+        escape(
+            f"  large-N W3 centroid false-alarm campaign ({block['data_tier']}): {block['path']} "
+            f"sha256={block['file_sha256'][:16]}... git={block['code_git_sha'][:12]} "
+            f"seed={block['rng_seed']} | {block['n_withheld']} withheld controls in "
+            f"{block['n_patches']} patches (cones at |b| > {block['min_cone_abs_b_deg']:.2f} deg, "
+            f"star min |b| {block['min_abs_b_deg']:.2f} deg) | selected {block['n_selected']}, "
+            f"measured {block['n_measured']}, failed {block['n_failed']} "
+            f"({block['n_centroid_diverged']} diverged centroid), {block['n_patch_failures']} "
+            f"patch failures | {block['n_shared_with_gate1']} of {block['n_withheld']} among the "
+            f"{block['n_gate1_stars']} Gate #1 stars, {block['n_shared_with_unwise']} among the "
+            f"{block['n_unwise_stars']} unWISE stars | floor "
+            f"{block['locked_sigma_sys_arcsec']:.4f} arcsec read from "
+            f"{block['locked_sigma_sys_sha256'][:16]}..., never refitted"
+        )
+    )
+    t = _table(
+        "Gate #1 withheld half (n = 77) vs large-N withheld campaign: centroid false alarms "
+        "k/n = rate (95% CP) at 3 / 4 / 5 sigma (nominal 2.7e-3 / 6.3e-5 / 5.7e-7), Rayleigh "
+        "KS p and normalized-offset tail",
+        (
+            "floor",
+            "sample",
+            "sigma_sys [arcsec]",
+            "3-sigma FA",
+            "4-sigma FA",
+            "5-sigma FA",
+            "KS p",
+            "p99",
+            "p99.5",
+            "max r/sigma",
+        ),
+    )
+    for row in cmp_["floors"]:
+        for key, name in (("gate1_withheld", "Gate #1 n=77"), ("large_n", "large-N")):
+            cell = row[key]
+            fa, q = cell["false_alarm"], cell["normalized_offset_quantiles"]
+            t.add_row(
+                row["label"] if key == "gate1_withheld" else "",
+                f"{name} (n={cell['n_stars']})" if key == "large_n" else name,
+                f"{cell['sigma_sys_arcsec']:.4f}",
+                _fa_text(fa["3"]),
+                _fa_text(fa["4"]),
+                _fa_text(fa["5"]),
+                f"{cell['ks_rayleigh_p_value']:.3g}",
+                f"{q['p99']:.3f}",
+                f"{q['p99p5']:.3f}",
+                f"{q['max']:.3f}",
+            )
+    console.print(t)
+    fresh = cmp_["fresh_sigma_sys"]
+
+    def est(d: dict) -> str:
+        return ", ".join(f"{k}={v:.4f}" for k, v in d.items())
+
+    lo, hi = fresh["large_n_robust_median_68_arcsec"]
+    in_sample = fresh["large_n_in_sample_floor"]
+    console.print(
+        escape(
+            "  sigma_sys estimators [arcsec] - Gate #1 calibration half (robust_median is the "
+            f"LOCKED floor): {est(fresh['gate1_calibration_half_locked'])} | Gate #1 withheld "
+            f"half (reference): {est(fresh['gate1_withheld_half_reference'])} | large-N "
+            f"(DIAGNOSTIC ONLY): {est(fresh['large_n_diagnostic'])}, robust_median 68% "
+            f"{lo:.4f}-{hi:.4f}; in-sample 3-sigma at that fresh floor "
+            f"{_fa_text(in_sample['false_alarm']['3'])}, KS p = "
+            f"{in_sample['ks_rayleigh_p_value']:.3g}"
+        )
+    )
+    outliers = block["outliers_above_3sigma_locked_floor"]
+    if outliers:
+        t = _table(
+            f"{len(outliers)} star(s) above 3 sigma at the locked floor (worst first; catalog "
+            "offset = AllWISE catalog position vs Gaia, not the statistic)",
+            (
+                "Gaia DR3 id",
+                "patch",
+                "offset [arcsec]",
+                "r/sigma",
+                "levels",
+                "W3 SNR",
+                "catalog offset [arcsec]",
+                "w3rchi2",
+                "nb",
+                "W1-W3",
+            ),
+        )
+        for o in outliers[:20]:
+            colour = (
+                "-"
+                if o["w1mpro"] is None or o["w3mpro"] is None
+                else f"{o['w1mpro'] - o['w3mpro']:.2f}"
+            )
+            t.add_row(
+                str(o["gaia_dr3_source_id"]),
+                o["patch_id"],
+                f"{o['offset_arcsec']:.3f}",
+                f"{o['normalized_offset_locked_floor']:.2f}",
+                ",".join(str(k) for k in o["exceeds_sigma_levels"]),
+                f"{o['w3snr']:.1f}",
+                f"{o['allwise_catalog_offset_arcsec']:.3f}",
+                "-" if o["w3rchi2"] is None else f"{o['w3rchi2']:.2f}",
+                "-" if o["nb"] is None else str(o["nb"]),
+                colour,
+            )
+        console.print(t)
+    info = block["information"]
+    upd = info["screen_false_alarm_update"]
+    console.print(
+        escape(
+            f"  BOED ({info['linked_archival_job']}): registered prediction "
+            f"{info['predicted']['eig_bits']:.4f} bits at n = "
+            f"{info['predicted']['n_control_stars']:,} ({info['predicted']['data_tier']}); the "
+            f"same definition at the realized n = "
+            f"{info['same_definition_at_realized_n']['n_control_stars']:,}: "
+            f"{info['same_definition_at_realized_n']['eig_bits']:.4f} bits; realized update of "
+            f"the screen false-alarm rate: {upd['realized_information_bits']:.3f} bits "
+            f"(posterior mean {upd['posterior']['mean']:.5f}, 95% upper "
+            f"{upd['posterior']['upper_95']:.5f}; P(rate > nominal) = "
+            f"{upd['posterior_probability_rate_exceeds_nominal']:.3f}) | {block['statement']}"
+        )
+    )
+
+
 @app.command("ir-drilldown")
 def ir_drilldown(
     seed: Annotated[int, typer.Option(help="RNG seed for the injection-recovery grid (required).")],
@@ -836,6 +970,7 @@ def ir_drilldown(
         console.print(t)
 
     _print_unwise_gate(r.get("unwise_w3_gate"))
+    _print_large_n(r.get("large_n_control_campaign"))
 
     t = _table(
         "Published anchors: Hephaistos candidates D and E (W3 centroid screen) under each floor",

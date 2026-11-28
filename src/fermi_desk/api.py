@@ -630,6 +630,17 @@ def create_app(
         )
 
     @lru_cache(maxsize=2)
+    def large_n_cached(sha: str) -> dict | None:
+        """Realized-vs-predicted evidence of the WISE control-fields job (None until pinned)."""
+        job = next(
+            (j for j in (*jobs, *JOB_DEFINITIONS) if j.job_id == runners.CONTROL_FIELDS_JOB_ID),
+            None,
+        )
+        assert job is not None
+        ev = runners.control_fields_evidence(graph, job.parameters)
+        return None if ev is None else json_safe(ev)
+
+    @lru_cache(maxsize=2)
     def radio_cached(sha: str) -> dict:
         from fermi_desk.adversary.checks import (
             audit_duplicate_pointings,
@@ -820,6 +831,15 @@ def create_app(
             from fermi_desk.inference.ir_drilldown import LINKED_ARCHIVAL_JOB, small_sample_bounds
 
             evidence = {LINKED_ARCHIVAL_JOB: small_sample_bounds(cal.summary())}
+        large_n = large_n_cached(sha())
+        if large_n is not None:
+            # v0.2.3a: the promoted large-N campaign completes the job. The Gate #1 bounds
+            # above keep their keys; the realized outcome is added beside them.
+            key = runners.CONTROL_FIELDS_JOB_ID
+            evidence = {
+                **(evidence or {}),
+                key: {**((evidence or {}).get(key) or {}), "large_n_control_campaign": large_n},
+            }
         bg = background_cached(sha())
         if bg["promoted"]:
             ev = bg["eig"]
@@ -854,11 +874,10 @@ def create_app(
                     "commands": {
                         "claim": f"uv run fermi-desk queue claim {r['job_id']} --by <name>",
                         "script": (
-                            f"uv run python {script} --n-controls 120 --seed 42"
-                            if r["job_id"] == "wise_independent_control_fields"
                             # Offline rehearsal only: the live fetch needs an explicit --fetch.
-                            else f"uv run python {script} --dry-run"
-                            if r["job_id"] == runners.BACKGROUND_JOB_ID
+                            f"uv run python {script} --dry-run"
+                            if r["job_id"]
+                            in (runners.BACKGROUND_JOB_ID, runners.CONTROL_FIELDS_JOB_ID)
                             else f"uv run python {script}"
                         )
                         if runnable
@@ -866,6 +885,8 @@ def create_app(
                         # Offline report of a completed archival job (None otherwise).
                         "report": bg["commands"]["report"]
                         if r["job_id"] == runners.BACKGROUND_JOB_ID and bg["promoted"]
+                        else large_n["commands"]["report"]
+                        if r["job_id"] == runners.CONTROL_FIELDS_JOB_ID and large_n is not None
                         else None,
                     },
                     "linked_evidence": (evidence or {}).get(r["job_id"]),

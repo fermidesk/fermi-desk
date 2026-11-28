@@ -15,6 +15,11 @@ v0.2.2b: when the survey pins the promoted unsmoothed unWISE W3 fresh-split gate
 (unWISE W3 / AllWISE W3 Atlas Gate #2 / synthetic Gaussian). Tiers are never blended: every
 cell names its own source, and the synthetic column stays ``illustrative_calibration``.
 
+v0.2.3a: when the survey pins the promoted large-N W3 centroid false-alarm campaign
+(``reproduced_archive``), it is reported as ``large_n_control_campaign`` beside the Gate #1
+withheld half it extends: same frozen floor, same measurement, disjoint stars. The floor is
+read from the locked Gate #1 file and never refitted; fresh-sample estimates are diagnostics.
+
 Milestone 2.5: the drill-down is evaluated under every available W3 centroid
 registration floor side by side - the legacy 0.50 arcsec baseline and, when the
 survey pins one, the measured ``reproduced_archive`` floor from the live control
@@ -32,6 +37,7 @@ import numpy as np
 import yaml
 
 from fermi_desk.adversary.checks import HEPHAISTOS_DE_CLAIM, audit_hephaistos_blend_anchors
+from fermi_desk.errors import ProvenanceError
 from fermi_desk.inference.engine import (
     EXPANSION_PARAMS,
     RunConfig,
@@ -42,10 +48,11 @@ from fermi_desk.inference.engine import (
     ir_signature_grid,
     resolve_parameters,
 )
-from fermi_desk.models import hephaistos, infrared
+from fermi_desk.models import hephaistos, infrared, wise_large_n
 from fermi_desk.registry import (
     FactorGraph,
     load_fits_gate2,
+    load_large_n,
     load_sigma_sys_calibration,
     load_unwise_gate,
 )
@@ -476,6 +483,150 @@ def unwise_w3_gate(graph: FactorGraph, by_floor: dict, gate2: dict | None) -> di
     return out
 
 
+LARGE_N_COMPARED_FLOORS = (
+    ("locked_gate1", "locked Gate #1 floor (frozen, out of sample)"),
+    ("legacy_baseline", "legacy 0.500 arcsec baseline"),
+    ("zero_floor", "no floor (statistical term only)"),
+)
+_FA_KEYS = (
+    "n_flagged",
+    "n_stars",
+    "rate",
+    "clopper_pearson_95",
+    "nominal_false_alarm",
+    "threshold_normalized_offset",
+    "expected_count_under_rayleigh",
+    "excess_ratio",
+    "binomial_p_at_least_k_given_nominal",
+)
+
+
+def _large_n_cell(floor: dict) -> dict:
+    """One (sample, floor) cell of the Gate #1 vs large-N table."""
+    return {
+        "sigma_sys_arcsec": floor["sigma_sys_arcsec"],
+        "n_stars": floor["n_stars"],
+        "false_alarm": {k: {key: v[key] for key in _FA_KEYS} for k, v in floor["screen"].items()},
+        "ks_rayleigh_p_value": floor["ks_rayleigh_p_value"],
+        "normalized_offset_quantiles": floor["normalized_offset_quantiles"],
+        "rayleigh_expected_quantiles": floor["rayleigh_expected_quantiles"],
+        "max_normalized_offset": floor["normalized_offset_quantiles"]["max"],
+    }
+
+
+def large_n_control_campaign(graph: FactorGraph) -> dict | None:
+    """Promoted large-N W3 centroid false-alarm campaign beside Gate #1 (v0.2.3a).
+
+    Everything is read from the verified ``reproduced_archive`` artifact (pin, schema,
+    disjointness from both locked samples and the offline recomputation are enforced on
+    load). The Gate #1 column is the same kernel run on the locked Gate #1 withheld half, so
+    the two columns share one definition of every statistic; its 3-sigma count is checked
+    against the number stored in the locked file. Returns None while no survey pins the
+    artifact.
+    """
+    sv = next(s for s in graph.surveys.values() if s.channel == "infrared")
+    g = load_large_n(sv, graph.root)
+    if g is None:
+        return None
+    out = g.summary()
+    cal = load_sigma_sys_calibration(sv, graph.root)
+    withheld = [
+        {
+            "gaia_dr3_source_id": str(c.gaia_dr3_source_id),
+            "patch_id": c.patch_id,
+            "offset_arcsec": c.offset_arcsec,
+            "w3snr": c.w3snr,
+        }
+        for c in cal.record.controls
+        if c.split == "withheld"
+    ]
+    gate1 = wise_large_n.evaluate_large_n(
+        withheld, cal.sigma_sys, seed=cal.record.rng_seed, n_boot=200
+    )
+    stored = cal.stats["withheld"]["out_of_sample_false_alarm_at_calibrated_floor"]
+    g3 = gate1["floors"]["locked_gate1"]["screen"]["3"]
+    if (g3["n_flagged"], g3["n_stars"]) != (stored["n_flagged"], stored["n_stars"]):
+        raise ProvenanceError("Gate #1 withheld recomputation disagrees with the locked file")
+    floors = out["floors"]
+    rows = [
+        {
+            "floor": name,
+            "label": label,
+            "sigma_sys_arcsec": floors[name]["sigma_sys_arcsec"],
+            "gate1_withheld": _large_n_cell(gate1["floors"][name]),
+            "large_n": _large_n_cell(floors[name]),
+        }
+        for name, label in LARGE_N_COMPARED_FLOORS
+    ]
+    cal_summary = cal.summary()
+    lock, fresh = floors["locked_gate1"], out["fresh_sigma_sys"]
+    s3, s4, s5 = (lock["screen"][k] for k in ("3", "4", "5"))
+    out["linked_archival_job"] = LINKED_ARCHIVAL_JOB
+    out["gate1_comparison"] = {
+        "samples": {
+            "gate1_withheld": {
+                "label": "Gate #1 withheld half (v0.1.2)",
+                "data_tier": cal.record.data_tier,
+                "path": cal.path,
+                "file_sha256": cal.file_sha256,
+                "code_git_sha": cal.record.code_git_sha,
+                "n_stars": len(withheld),
+                "n_patches": cal.record.n_patches_with_controls,
+                "min_abs_b_cut_deg": cal_summary["min_abs_b_deg"],
+            },
+            "large_n": {
+                "label": "large-N withheld campaign (v0.2.3a)",
+                "data_tier": out["data_tier"],
+                "path": out["path"],
+                "file_sha256": out["file_sha256"],
+                "code_git_sha": out["code_git_sha"],
+                "n_stars": out["n_withheld"],
+                "n_patches": out["n_patches"],
+                "min_abs_b_cut_deg": 30.0,
+            },
+        },
+        "sigma_levels": out["sigma_levels"],
+        "floors": rows,
+        "fresh_sigma_sys": {
+            "gate1_calibration_half_locked": cal_summary["sigma_sys_by_estimator_arcsec"],
+            "gate1_withheld_half_reference": gate1["fresh_sigma_sys"]["by_estimator_arcsec"],
+            "large_n_diagnostic": fresh["by_estimator_arcsec"],
+            "large_n_robust_median_68_arcsec": fresh["bootstrap"]["p16_p84_arcsec"],
+            "large_n_in_sample_floor": _large_n_cell(floors["fresh_robust_median"]),
+            "note": (
+                "only the Gate #1 calibration-half robust_median value is a threshold (the "
+                "locked floor); every other number in this block is a side-by-side diagnostic"
+            ),
+        },
+        "note": (
+            "Two disjoint reproduced_archive samples measured the same way (windowed W3 "
+            "centroid on AllWISE Atlas cutouts) and tested against the same frozen floor. "
+            "Gate #1 drew its patches at |b| > 20 deg, the large-N campaign at |b| > 30 deg."
+        ),
+    }
+    out["statement"] = (
+        f"{s3['n_flagged']}/{s3['n_stars']} withheld 3-sigma centroid false alarms at the frozen "
+        f"Gate #1 floor {lock['sigma_sys_arcsec']:.4f} arcsec (rate {s3['rate']:.4f}, "
+        f"Clopper-Pearson 95% {s3['clopper_pearson_95'][0]:.4f}-{s3['clopper_pearson_95'][1]:.4f}; "
+        f"nominal {s3['nominal_false_alarm']}; binomial p(>= k | nominal) = "
+        f"{s3['binomial_p_at_least_k_given_nominal']:.3g}); 4-sigma {s4['n_flagged']}/"
+        f"{s4['n_stars']}, 5-sigma {s5['n_flagged']}/{s5['n_stars']}; Rayleigh KS p = "
+        f"{lock['ks_rayleigh_p_value']:.3g}; largest r / sigma_tot "
+        f"{lock['normalized_offset_quantiles']['max']:.2f}. Gate #1 withheld half: "
+        f"{g3['n_flagged']}/{g3['n_stars']} (95% upper {g3['clopper_pearson_95'][1]:.4f}). "
+        f"{out['n_withheld']} stars in {out['n_patches']} patches at |b| > 30 deg, 0 shared with "
+        f"the {out['n_gate1_stars']} Gate #1 or the {out['n_unwise_stars']} unWISE controls. The "
+        f"floor was not refitted: the fresh-sample robust_median "
+        f"{fresh['by_estimator_arcsec']['robust_median']:.4f} arcsec is a diagnostic."
+    )
+    out["tier_note"] = (
+        "reproduced_archive measurement of the centroid screen's null false-alarm rate. It "
+        "re-tiers nothing: the IR completeness / false-positive bracket stays "
+        "illustrative_calibration and the IR channel stays out of the verified headline."
+    )
+    return out
+
+
 def _evaluate_floor(graph, floor, seed, n_trials, snr, scenarios, grids, k, n) -> tuple:
     spec = hephaistos.CutoutSpec(snr=snr, sigma_sys=floor.sigma_sys)
     grid = hephaistos.blend_recovery_grid(
@@ -616,6 +767,7 @@ def run_ir_drilldown(
         "real_fits_gate2": gate2,
         "blend_survival_side_by_side": gate2_side,
         "unwise_w3_gate": unwise,
+        "large_n_control_campaign": large_n_control_campaign(graph),
         "registration_floors": [f.as_dict() for f in floors],
         "small_sample_false_alarm_bounds": small_sample_bounds(meas),
         "control_experiment": control_experiment(meas),

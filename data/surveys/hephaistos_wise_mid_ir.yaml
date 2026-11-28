@@ -38,6 +38,14 @@ infrared:
   # false-positive bracket below, which stays illustrative.
   unwise_gate_path: "data/calibrations/unwise_w3_gate_withheld.json"
   unwise_gate_sha256: "b49e997054726bcfebd5b7ba5ca255a4071c3627af9ce7f871eee2799302f238"
+  # v0.2.3a / Sprint 4: large-N W3 centroid false-alarm campaign at the FROZEN Gate #1 floor
+  # (1,248 strictly withheld controls / 60 patches at |b| > 30 deg, zero stars shared with
+  # Gate #1 or the unWISE gate; reproduced_archive, seed 42, code 48a4828). The floor above
+  # is read, never refitted. Result: 41/1,248 three-sigma false alarms (nominal 0.27%), a
+  # measured heavy tail. It does NOT re-tier the completeness / false-positive bracket
+  # below, which stays illustrative.
+  large_n_control_path: "data/calibrations/wise_large_n_false_alarm.json"
+  large_n_control_sha256: "dd4f1b35d89435e23f34354e67b37b8d6674d0dd91162f9d87b14443d31ca7a0"
   calibration_data_tier: illustrative_calibration
   calibration_construction: >-
     3 completeness values x 5 false-positive rates spanning 0.1x to 5x the published

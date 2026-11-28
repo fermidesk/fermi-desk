@@ -48,6 +48,7 @@ Every milestone and pull request must preserve six non-negotiable invariants:
 ├── AGENTS.md                       # Universal rules for coding & research models
 ├── SPEC.md                         # This master specification
 ├── pyproject.toml                  # Managed via uv; pinned scientific stack
+├── Dockerfile, compose.yaml        # Read-only public-host image: validate + queue seed at build (v0.2.3)
 ├── docs/
 │   ├── MILESTONE_1.md              # Active milestone brief
 │   ├── MILESTONE_2.md              # WISE drill-down, Adversary runner, BOED queue (final)
@@ -71,6 +72,7 @@ Every milestone and pull request must preserve six non-negotiable invariants:
 │   │   ├── hephaistos.py           # WISE centroid vs. image-level blend-recovery grid (M2)
 │   │   ├── hephaistos_fits.py      # Gate #2: frozen screens on real AllWISE W3 Atlas cutouts (v0.1.2, locked)
 │   │   ├── unwise_fits.py          # unsmoothed unWISE W3: GLS + conformal screens on a fresh split (v0.2.2)
+│   │   ├── wise_large_n.py         # large-N W3 centroid false alarms at the frozen Gate #1 floor (v0.2.3)
 │   │   └── solar_system.py         # Local Solar System / ISO null-bound forward model
 │   ├── inference/
 │   │   ├── engine.py               # Joint likelihood engine + separate Earth-unreached conditioning
@@ -531,6 +533,213 @@ stays `illustrative_calibration`, and the IR channel stays out of the verified h
   otherwise. `GET /api/health` reports `unwise_gate_sha256`, `unwise_gate_data_tier`,
   `unwise_n_controls`, `unwise_n_calibration` and `unwise_n_withheld`.
 
+**Large-N W3 centroid false-alarm campaign (v0.2.3a; proposed for planning ratification).**
+Tier-1 archival job `wise_independent_control_fields`. Gate #1 fitted `sigma_sys` on 77
+calibration stars and saw 0/77 withheld 3-sigma centroid false alarms (95% Clopper-Pearson
+upper bound 4.68%), with 2/77 in sample on the calibration half. v0.2.3a tests the same frozen
+floor on a much larger, strictly withheld sample (`models/wise_large_n.py`,
+`scripts/run_wise_large_n_controls.py`). Nothing measured on the new sample is used as a
+threshold; there is no calibration half.
+
+- **Measurement (proposed ruling v0.2.3-P1).** Exactly the Gate #1 statistic: the
+  Gaussian-windowed W3 centroid on a 60 arcsec AllWISE Atlas W3 cutout against the Gaia DR3
+  position propagated to epoch 2010.5, with `sigma_stat = FWHM / (2.355 SNR_W3)` and
+  `r / sigma_tot = r / sqrt(sigma_stat^2 + sigma_sys^2)`. The v0.2.3a brief asked for a
+  catalog-only campaign; that was not built, because the AllWISE *catalog* position (a
+  multi-band profile fit dominated by W1/W2) is not the statistic the floor was fitted to: on
+  the 154 locked Gate #1 stars its offset from Gaia has a median of 0.041 arcsec against 0.568
+  arcsec for the W3 image centroid, the largest normalized catalog offset is 0.33, and the two
+  are uncorrelated, so a catalog-only run would return ~0/N false alarms by construction. The
+  catalog offset is stored per star (`allwise_catalog_offset_arcsec`) for auditing only. The
+  kernel reproduces all 154 locked Gate #1 offsets from the cached Gate #2 cutouts to 1e-8
+  arcsec (unit-tested when that gitignored cache is present). Three declared differences from
+  Gate #1: the Atlas tile is the catalog row's own `coadd_id` (Gate #1 took the first IRSA SIA
+  match; the derived path reproduces all 154 locked Gate #1 URLs), the WCS must be on the
+  native 1.375 arcsec pixels and the cutout must contain every pixel within 3 FWHM of the
+  star, and a centroid estimate outside the cutout is counted (`centroid_diverged`) and
+  entered as a flag in conservative rows instead of being dropped.
+- **Sample (proposed ruling v0.2.3-P2).** Seeded patches of radius 2 deg whose whole cone lies
+  at `|b| > 30 deg`, clear of LMC/SMC/M31, at least 12 deg apart, and at least 6 deg (and never
+  less than the sum of the cone radii) from every one of the 12 Gate #1 **and** the 16 unWISE
+  patch centres, so no cone overlaps a locked one. Default 60 patches with at most 24 controls
+  each, not the 30 patches the brief suggested: the v0.2.2b unWISE campaign measured ~24
+  isolated controls per 2 deg patch under these cuts (12 to 45), so 30 patches would yield
+  ~720. Each patch's selection is a pure function of (seed, patch): Gate #1 cuts unchanged
+  (RUWE < 1.4, W3 SNR in [8, 20], `cc_flags == '0000'`, `ext_flg == 0`, no other Gaia DR3
+  source within 15 arcsec), candidates taken in a seeded order
+  (`SeedSequence([seed, 0x4C4F, patch index])`) until the cap; there is no cross-patch top-up.
+  Any Gaia DR3 id shared with `wise_sigma_sys_control.json` (154) or
+  `unwise_w3_gate_withheld.json` (252) raises `LeakageError`.
+- **Evaluation (proposed ruling v0.2.3-P3).** At the locked floor, and side by side at the
+  legacy 0.5 arcsec baseline and at zero floor: flag counts with exact 95% Clopper-Pearson
+  intervals at 3, 4 and 5 sigma, where the k-sigma screen flags
+  `r / sigma_tot > sqrt(-2 ln p_k)` with `p_3 = 0.0027` (the frozen Gate #1 constant) and
+  `p_4, p_5 = 2 (1 - Phi(k))`; the raw exceedance of `r / sigma_tot > k` against
+  `exp(-k^2 / 2)`; a Rayleigh KS test; the 95th / 99th / 99.5th / maximum normalized offset
+  against their Rayleigh expectations; and one audit row per star above 3 sigma (W3 SNR and
+  profile-fit chi^2, W1 / W2 / W3 magnitudes, blend counts, catalog offset, offset position
+  angle, Gaia astrometry). Fresh-sample `sigma_sys` estimators (robust median, Rayleigh MLE,
+  moment, seeded bootstrap) and the in-sample screen at the fresh robust floor are
+  **diagnostics**: the schema raises `LeakageError` if the evaluation floor is not the locked
+  Gate #1 number.
+- **Realized information (proposed ruling v0.2.3-P4).** The job's registered EIG is
+  `I(C;K)` about which illustrative IR calibration holds, with
+  `K ~ Binomial(200,000, alpha_C)` end-to-end false positives (`alpha_C` from 1.1e-6 to
+  5.5e-5). The campaign measures one screen's 3-sigma rate (nominal 2.7e-3, larger than every
+  `alpha_C`) on ~1e3 stars, so three numbers are reported and never equated: the registered
+  prediction, the same definition at the realized sample size, and
+  `KL(posterior || prior)` for the screen's false-alarm rate (Jeffreys prior updated with the
+  Gate #1 withheld half, then with the campaign). No posterior over `C` is derived from the
+  flag count.
+- **Artifact and validation.** `data/calibrations/wise_large_n_false_alarm.json`
+  (`WiseLargeNFalseAlarmFile`, `< 5 MB`, Gaia ids as strings per v0.2.1-R4, every control
+  `split: withheld`, `locked_sigma_sys_sha256`, `disjoint_from_gate1_sha256`,
+  `disjoint_from_unwise_sha256`) is pinned by `infrared.large_n_control_path` /
+  `large_n_control_sha256`. `fermi-desk validate` reports `large_n_wise_promotion`: "not
+  promoted yet" while unpinned; once pinned it enforces the SHA-256, the locked floor value,
+  zero id overlap with both locked samples, the patch layout, the Gate #1 cuts on every
+  control, each offset being the separation of its two stored positions, `n_withheld >= 1000`
+  and the recomputation of every statistic from the stored per-star table. Promotion refuses
+  a dirty commit, a synthetic payload, any leakage violation, fewer than 1,000 measured
+  controls, fewer than 24 patches, a failed patch or an output of 5 MB or more.
+- **Live run.** Per-patch selections and per-star cutouts are cached in the gitignored
+  `data/cache/wise_large_n/` under a SHA-256 manifest with a write-once protocol file; a
+  resumed run never redraws a patch; three consecutive failed requests stop the run.
+  `--allow-dirty` was not used. A transport smoke test (`--max-patches 1 --max-new-cutouts 3`,
+  into a temporary cache outside the repository) was run from the clean `v0.2.3a-prep` commit
+  before the campaign and needed no fix.
+
+**Promoted result (v0.2.3a, `reproduced_archive`).**
+`data/calibrations/wise_large_n_false_alarm.json`, 1,723,944 bytes, SHA-256 `dd4f1b35d89435e23f34354e67b37b8d6674d0dd91162f9d87b14443d31ca7a0`, code
+`48a4828412f35884ddc092b63145c46fa6680ee8`, seed 42. 1,248 withheld controls
+in 60 patches (7 to 24 per patch; cones at
+`|b| > 30.06 deg`, stars at `|b| >= 30.14 deg`),
+0 of 1,248 among the 154 Gate #1 or the
+252 unWISE controls. Archive window
+`2026-11-28T11:58:33.341486+00:00` to `2026-11-28T13:14:48.204968+00:00`;
+1,858 catalog queries, 0 patch
+failures. Cuts, summed over patches: 12,281 Gaia M dwarfs in the
+cones, 3,399 joined to an AllWISE W3 SNR 8 - 20 row,
+2,115 after RUWE / `cc_flags` / `ext_flg`,
+1,738 isolation queries
+(490 rejected),
+1,248 selected, 1,248 measured, 0 dropped
+before any offset was measured (none), 0 diverged
+centroids.
+
+| Floor | Sample | `sigma_sys` [arcsec] | 3-sigma FA (95% CP) | 4-sigma FA (95% CP) | 5-sigma FA (95% CP) | Rayleigh KS p | `r / sigma_tot` p95 / p99 / p99.5 | max |
+|---|---|---:|---|---|---|---:|---|---:|
+| locked Gate #1 floor (frozen, out of sample) | Gate #1 withheld (n = 77) | 0.4356 | 0/77 = 0.00% (0.00-4.68%) | 0/77 = 0.00% (0.00-4.68%) | 0/77 = 0.00% (0.00-4.68%) | 0.448 | 2.17 / 2.68 / 2.72 | 2.76 |
+| locked Gate #1 floor (frozen, out of sample) | Large-N withheld (n = 1248) | 0.4356 | 41/1248 = 3.29% (2.37-4.43%) | 20/1248 = 1.60% (0.98-2.46%) | 15/1248 = 1.20% (0.67-1.97%) | 7.33e-08 | 3.04 / 6.26 / 10.42 | 39.50 |
+| legacy 0.500 arcsec baseline | Gate #1 withheld (n = 77) | 0.5000 | 0/77 = 0.00% (0.00-4.68%) | 0/77 = 0.00% (0.00-4.68%) | 0/77 = 0.00% (0.00-4.68%) | 0.014 | 1.99 / 2.41 / 2.47 | 2.52 |
+| legacy 0.500 arcsec baseline | Large-N withheld (n = 1248) | 0.5000 | 30/1248 = 2.40% (1.63-3.41%) | 17/1248 = 1.36% (0.80-2.17%) | 14/1248 = 1.12% (0.61-1.88%) | 0.187 | 2.73 / 5.68 / 9.48 | 35.89 |
+| no floor (statistical term only) | Gate #1 withheld (n = 77) | 0.0000 | 11/77 = 14.29% (7.35-24.13%) | 3/77 = 3.90% (0.81-10.97%) | 1/77 = 1.30% (0.03-7.02%) | 1.51e-14 | 4.21 / 4.87 / 5.28 | 5.69 |
+| no floor (statistical term only) | Large-N withheld (n = 1248) | 0.0000 | 425/1248 = 34.05% (31.43-36.76%) | 224/1248 = 17.95% (15.86-20.19%) | 107/1248 = 8.57% (7.08-10.27%) | 0 | 6.05 / 11.31 / 19.78 | 68.09 |
+| fresh-sample floor (DIAGNOSTIC, in sample) | Large-N withheld (n = 1248) | 0.4917 | 31/1248 = 2.48% (1.69-3.51%) | 17/1248 = 1.36% (0.80-2.17%) | 15/1248 = 1.20% (0.67-1.97%) | 0.0979 | 2.77 / 5.75 / 9.60 | 36.33 |
+
+Nominal rates 0.27% / 0.0063% / 0.000057%; Rayleigh expectations for the quantiles
+2.45 / 3.03 / 3.26 and, for the largest of
+1,248 draws, a median of 3.87. At the locked floor the 3-sigma
+count is 41 against 3.37
+expected (excess ratio 12.17, binomial
+`P(K >= k | nominal)` = 2.73e-30); the raw
+exceedances of `r / sigma_tot > 3 / 4 / 5` are 64 / 26 /
+15 against 13.86 /
+0.419 / 0.0047
+expected. Conservative 3-sigma row counting diverged centroids as flags:
+41/1248.
+
+- *Floors, side by side.* Locked Gate #1 0.4356 arcsec (robust median of
+  the 77 Gate #1 calibration stars; MLE 0.4413, moment
+  0.4574), unchanged and never refitted. Fresh-sample diagnostics on the
+  1,248 withheld stars: robust median 0.4917 arcsec (68%
+  bootstrap 0.4780 - 0.5010), Rayleigh MLE 0.9949, moment
+  1.0217.
+- *Stars above 3 sigma at the locked floor (41).* Catalog offset = AllWISE catalog
+  position against Gaia (not the statistic); W1 - W3 from the AllWISE profile-fit magnitudes.
+
+| Gaia DR3 id | Patch | W3 offset [arcsec] | r / sigma_tot | Levels exceeded | W3 SNR | Catalog offset [arcsec] | `w3rchi2` | `nb` | W1 - W3 |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| `5145003141343329408` | L02 | 21.12 | 39.50 | 3/4/5 | 8.9 | 0.106 | 1.00 | 1 | 0.84 |
+| `3926597507325582720` | L09 | 18.50 | 34.33 | 3/4/5 | 8.7 | 0.032 | 1.08 | 1 | 0.65 |
+| `2509662610686451200` | L11 | 18.33 | 34.01 | 3/4/5 | 8.7 | 0.036 | 1.10 | 1 | 0.64 |
+| `2508616768969834880` | L11 | 18.24 | 33.13 | 3/4/5 | 8.2 | 0.058 | 0.94 | 1 | 0.59 |
+| `1247311421051163904` | L55 | 16.96 | 31.07 | 3/4/5 | 8.4 | 0.043 | 1.00 | 1 | 0.45 |
+| `1601812317946981760` | L48 | 6.97 | 14.73 | 3/4/5 | 14.9 | 0.088 | 1.04 | 1 | 0.63 |
+| `4016420185611277696` | L52 | 5.91 | 10.97 | 3/4/5 | 8.7 | 0.072 | 1.04 | 1 | 0.56 |
+| `1132047933484680960` | L56 | 4.61 | 8.63 | 3/4/5 | 8.9 | 0.139 | 1.08 | 1 | 1.48 |
+| `1631314310864213504` | L07 | 3.79 | 7.73 | 3/4/5 | 12.2 | 0.061 | 1.03 | 1 | 0.85 |
+| `591649646448079488` | L59 | 3.05 | 6.62 | 3/4/5 | 18.2 | 0.063 | 1.27 | 1 | 0.60 |
+| `5044088280519788160` | L40 | 3.30 | 6.44 | 3/4/5 | 10.3 | 0.083 | 1.03 | 1 | 1.06 |
+| `2335516289722604416` | L18 | 3.24 | 6.39 | 3/4/5 | 10.6 | 0.045 | 0.91 | 1 | 0.66 |
+| `3172819167646966400` | L25 | 3.24 | 6.29 | 3/4/5 | 10.0 | 0.123 | 1.09 | 1 | 0.41 |
+| `5084920500244479488` | L03 | 3.39 | 6.23 | 3/4/5 | 8.5 | 0.047 | 1.09 | 1 | 0.65 |
+| `1602915540426349952` | L48 | 3.12 | 5.89 | 3/4/5 | 9.2 | 0.055 | 0.91 | 1 | 0.51 |
+| `5086151781469825152` | L03 | 2.68 | 4.97 | 3/4 | 8.7 | 0.145 | 0.97 | 1 | 0.73 |
+| `4989252989942638080` | L50 | 2.49 | 4.91 | 3/4 | 10.6 | 0.043 | 0.85 | 1 | 0.47 |
+| `1265463567752030720` | L16 | 2.62 | 4.71 | 3/4 | 8.0 | 0.103 | 0.95 | 1 | 0.44 |
+| `1386704962600283648` | L13 | 2.22 | 4.45 | 3/4 | 11.3 | 0.053 | 1.01 | 1 | 0.37 |
+| `5074404289998769024` | L03 | 2.29 | 4.44 | 3/4 | 10.0 | 0.075 | 0.92 | 1 | 0.75 |
+| `1063659375388719872` | L15 | 2.32 | 4.35 | 3 | 9.0 | 0.060 | 1.12 | 1 | 0.55 |
+| `32961468815226112` | L37 | 2.31 | 4.21 | 3 | 8.3 | 0.018 | 0.91 | 1 | 0.02 |
+| `6182790110482028416` | L44 | 2.24 | 4.18 | 3 | 8.9 | 0.070 | 1.01 | 1 | 0.35 |
+| `2608138338108535296` | L17 | 2.01 | 4.10 | 3 | 12.1 | 0.082 | 0.93 | 1 | 0.29 |
+| `2589805016802395392` | L45 | 2.13 | 4.08 | 3 | 9.6 | 0.068 | 1.05 | 1 | 0.35 |
+| `1320676918530818560` | L46 | 2.06 | 4.02 | 3 | 10.1 | 0.094 | 1.05 | 1 | 0.95 |
+| `4561378624110947840` | L27 | 2.03 | 3.98 | 3 | 10.4 | 0.038 | 1.02 | 1 | 0.22 |
+| `1265340697327711616` | L16 | 2.06 | 3.98 | 3 | 9.9 | 0.071 | 1.00 | 1 | 0.40 |
+| `2509987378933500032` | L11 | 1.94 | 3.86 | 3 | 10.9 | 0.082 | 0.96 | 1 | 0.58 |
+| `6472706931312727040` | L47 | 2.11 | 3.83 | 3 | 8.2 | 0.035 | 0.96 | 1 | 0.71 |
+| `4771134484564339840` | L33 | 2.02 | 3.76 | 3 | 8.8 | 0.067 | 0.88 | 1 | 0.36 |
+| `308419887834552320` | L49 | 1.97 | 3.72 | 3 | 9.2 | 0.039 | 1.04 | 1 | 0.32 |
+| `1063621614036782080` | L15 | 1.76 | 3.69 | 3 | 14.2 | 0.036 | 1.10 | 1 | 0.16 |
+| `2703738473256836224` | L58 | 1.82 | 3.66 | 3 | 11.5 | 0.014 | 1.06 | 1 | 0.23 |
+| `5039958514845218176` | L34 | 1.76 | 3.64 | 3 | 13.2 | 0.075 | 1.19 | 1 | 0.36 |
+| `5143573535709045120` | L02 | 1.96 | 3.63 | 3 | 8.6 | 0.057 | 1.01 | 1 | 0.14 |
+| `4917823388843205504` | L51 | 1.90 | 3.63 | 3 | 9.5 | 0.067 | 0.83 | 1 | 0.12 |
+| `1682240390927430912` | L53 | 1.70 | 3.54 | 3 | 13.5 | 0.037 | 0.90 | 1 | 0.52 |
+| `5034923301346003968` | L34 | 1.93 | 3.52 | 3 | 8.3 | 0.076 | 0.98 | 1 | 0.12 |
+| `6376960771571531008` | L26 | 1.59 | 3.47 | 3 | 18.7 | 0.018 | 1.00 | 1 | 0.32 |
+| `2589573981921667328` | L45 | 1.90 | 3.46 | 3 | 8.2 | 0.071 | 0.93 | 1 | 0.40 |
+
+- *Realized information.* Registered prediction 1.0584 bits at
+  `n_control = 200,000` (unchanged in the queue). The same
+  definition at the realized `n = 1,248`:
+  0.0164 bits. Update of the screen's 3-sigma
+  false-alarm rate, Jeffreys prior with the Gate #1 withheld half
+  (`Beta(0.5, 77.5)`, 95% upper 0.0246) to
+  `Beta(41.5, 1284.5)` (mean 0.03130,
+  95% upper 0.03954): 4.366 bits;
+  posterior probability that the rate exceeds the nominal 0.27%:
+  1.000.
+
+Reading, stated without grading: at the frozen Gate #1 floor the centroid screen flags 41 of
+1,248 isolated, Gaia-clean controls at 3 sigma (3.29%, 95% CP 2.37 - 4.43%), twelve times its
+nominal 0.27%. That rate lies inside the 4.68% upper bound that 0/77 left open. The stated aim
+of pushing the bound below 0.4% is not met: the campaign measured the rate instead of bounding
+it. Two things contribute and are not separated here. (a) The bulk is wider than the locked
+floor: the median normalized offset is 1.28 against 1.18 for a unit Rayleigh law, the
+fresh-sample robust-median floor is 0.4917 arcsec against the locked 0.4356 (whose own 95%
+bootstrap interval is 0.356 - 0.580), and at the legacy 0.5 arcsec floor the KS test no longer
+rejects (p = 0.19) while 30 stars are still flagged. (b) A tail that no floor of this size
+removes: 15 stars (1.2%) exceed 5 sigma at the locked floor and 14 still do at 0.5 arcsec. Five
+of them have the windowed centroid 17 - 21 arcsec from the star, i.e. on another W3 source
+inside the 60 arcsec cutout; ten more lie 3 - 7 arcsec away. Every flagged star has an AllWISE
+catalog position within 0.2 arcsec of Gaia, `nb = 1` and `w3rchi2` between 0.83 and 1.27, so
+the catalog columns stored here do not single them out; 23 of the 41 have W3 SNR below 10. The
+1.2% rate above 5 sigma is of the same order as the one image-screen outlier among the 126
+unWISE withheld stars (patch U04). What the off-centre W3 flux is (a background galaxy, an
+artefact, a companion unseen by Gaia) is **not established**: no image was inspected. The result
+re-tiers nothing: the IR completeness / false-positive bracket stays `illustrative_calibration`,
+the IR channel stays out of the verified headline, the locked floor is unchanged, and the
+synthetic drill-down grids keep their own (synthetic) false-alarm rates.
+
+- **Surfaces.** `fermi-desk ir-drilldown` and `GET /api/infrared/drilldown` report the block
+  as `results.large_n_control_campaign`, with `gate1_comparison` holding the table above (the
+  Gate #1 column is the same kernel run on the locked Gate #1 withheld half). `GET /api/health`
+  reports `large_n_control_sha256`, `large_n_control_data_tier`, `large_n_n_controls` and
+  `large_n_false_alarm_3sigma`; `GET /api/queue` links the outcome to the completed job.
+
 **HIP 1692 canonical distance (planning ruling, Milestone 2).** Gaia DR3 inverse
 parallax (788.71 pc, ~1,176x EIRP_min) is canonical in `bl_692_targets.csv`; the
 Bailer-Jones DR2 distance (752.61 pc, ~1,071x) is the historical Wlodarczyk-Sroka
@@ -563,6 +772,52 @@ offline verification, `fermi-desk queue seed` records the job `completed` with
 transition is non-destructive: only `open` / `claimed` rows move (a claim keeps its
 `claimed_by`), and `expected_eig_bits` stays the registered prediction; the realized value is
 linked evidence (`fermi-desk background-field`, `GET /api/queue`).
+
+**Tier-1 completion of `wise_independent_control_fields` (v0.2.3a; proposed for planning
+ratification, v0.2.3-P4).** The same non-destructive rule: once the IR survey pins the
+promoted large-N artifact, `fermi-desk queue seed` records the job `completed` with
+`output_sha256` = the artifact's file hash and `code_git_sha` = the commit that queried the
+archives. `expected_eig_bits` stays the registered 1.058 bits (the prediction for 200,000
+control stars); the realized outcome is linked evidence in `GET /api/queue`
+(`linked_evidence.large_n_control_campaign`, beside the unchanged Gate #1 small-sample
+bounds) and in `fermi-desk ir-drilldown`. The job's `archival_script` is now
+`scripts/run_wise_large_n_controls.py`.
+
+### 4.5 Public-Host `--read-only` Contract (v0.2.3a; proposed for planning ratification, v0.2.3-P5)
+`fermi-desk serve --read-only` (required for any non-loopback `--host`) is the only supported
+public deployment. In that mode:
+
+1. **Seed allowlist.** `POST /api/compare`, `GET /api/infrared/drilldown` and
+   `GET /api/adversary` answer only the seeds in `--allowed-seeds` (comma-separated;
+   `create_app(allowed_seeds=...)`), default `(42,)`. Any other seed is HTTP `400`
+   (`error: seed_not_allowed`) with the allowed seeds and the equivalent local CLI command.
+   With `read_only=False` every valid seed is answered unless `--allowed-seeds` restricts them.
+2. **Heavy-request guard.** `POST /api/compare` with `marginalize_lookback: true` **and**
+   `pointing_merge_policy: union_targets_by_pointing` (~17 minutes uncached) is HTTP `400`
+   (`error: heavy_request_refused`) with the local CLI command. Either option alone is served.
+3. **Zero SQLite writes.** `GET /api/queue` opens an existing queue database through the SQLite
+   URI `mode=ro`: no directory is created and no `CREATE TABLE`, `ALTER TABLE` or seeding is
+   issued, so the file may be mode `0444` on a read-only volume. A missing, empty or outdated
+   database is HTTP `503` (`error: queue_not_preseeded`) naming `fermi-desk queue seed`.
+   `/api/queue/{job_id}/run` and `/replay` stay HTTP `403`, refused before any database access.
+4. **Prewarm.** `--prewarm` (default off; on in the image) fills the seed-42 caches before the
+   port opens: `/api/health` validation, the default `thin_disk_2d` comparison, the
+   `finite_disk_3d` uniform comparison, `/api/radio/drilldown`, `/api/infrared/drilldown` and
+   `/api/adversary`. `GET /api/health` reports `allowed_seeds`, `prewarmed` and, once promoted,
+   `large_n_control_sha256`, `large_n_control_data_tier`, `large_n_n_controls` and
+   `large_n_false_alarm_3sigma`.
+5. **Packaging.** The multi-stage `Dockerfile` builds `web/dist` with Node, installs the locked
+   Python environment with `uv`, runs `fermi-desk validate` (the image does not build if a
+   pinned artifact drifted) and `fermi-desk queue seed`, sets `runs/queue.sqlite` to `0444`
+   and runs `uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm
+   --static-dir web/dist` as a non-root user. `compose.yaml` runs it with a read-only root
+   filesystem and a `/tmp` tmpfs.
+
+Stated limits: the allowlist bounds the seed, not the other request options, so a cold
+`marginalize_lookback` request (1 - 2.5 minutes) or a `finite_disk_3d` merged request (~66 s)
+on an allowed seed is still computed on demand, and concurrent identical cold requests are not
+de-duplicated; the app has no authentication or rate limiting, which belong to the reverse
+proxy in front of it. In a container without git, `git_sha` is reported as `unknown`.
 
 ---
 
@@ -638,6 +893,13 @@ linked evidence (`fermi-desk background-field`, `GET /api/queue`).
    v0.2.2-R5), on a fresh sample rather than the locked 154 stars so that the image screens
    are also tested out of sample. Promoted in `v0.2.2b`: fresh floor 0.3272 arcsec beside the
    locked 0.4356 arcsec, which is unchanged.
+
+4. **Large-N WISE control campaign and public-host hardening (Sprint 4).** Close
+   `wise_independent_control_fields` with `N >= 1,000` strictly withheld controls at
+   `|b| > 30 deg` under the frozen Gate #1 floor, and harden `serve --read-only` for public
+   hosting. **Implemented in v0.2.3a** (Sec. 4.3 "Large-N W3 centroid false-alarm campaign",
+   Sec. 4.5; proposed rulings v0.2.3-P1 to v0.2.3-P5 await planning ratification). The UI
+   panel for the campaign belongs to v0.2.3b.
 
 ### v0.1.2: Public-Launch Gate #2 (brief: `docs/V0_1_2_GATE_2.md`)
 - Frozen-method real AllWISE W3 FITS blend screens on the 154 locked controls: empirical
