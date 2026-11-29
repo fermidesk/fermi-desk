@@ -81,6 +81,9 @@ class LedgerEntry:
     path: str
     sha256: str
     effective_supersession: str  # active | superseded_by:<id> | corrected_by:<id>
+    # Digest of the attempt's result payload, read from its manifest (``None`` when the
+    # attempt carries no result payload, e.g. a verifier's audit note, or was not read).
+    output_sha256: str | None = None
 
     @property
     def active(self) -> bool:
@@ -105,6 +108,48 @@ def _check_inventory(record: LedgerRecord, root: Path) -> None:
                 f"ledger/{record.record_id}.json: {row.path} is not the {row.bytes} bytes / "
                 f"SHA-256 {row.sha256[:16]}... the record lists"
             )
+
+
+def payload_output_sha256(root: Path, record: LedgerRecord) -> str | None:
+    """Digest of one attempt's result payload, by the roles its own manifest declares.
+
+    Tier-0: the compute receipt's ``output_sha256``. Tier-1: the file SHA-256 of the
+    archival submission. ``None`` for an attempt with neither (a verifier's audit note) or
+    whose manifest cannot be read: this is a display digest, never a gate.
+    """
+    base = Path(root)
+    manifest_path = base / "artifacts" / record.job_id / record.attempt_id / "manifest.json"
+    try:
+        manifest = validate_guarded_model(ArtifactManifest, manifest_path.read_bytes())
+        for row in manifest.files:
+            if row.role == "compute_receipt":
+                receipt = validate_guarded_model(
+                    ComputeReceipt, base.joinpath(*row.path.split("/")).read_bytes()
+                )
+                return receipt.output_sha256
+            if row.role == "archival_submission":
+                return row.sha256
+    except (OSError, FermiDeskError, ValidationError):
+        return None
+    return None
+
+
+# CRediT roles a ledger record earns (docs/V0_3_SPEC.md Section 8, pillar 1). Derived from
+# what the record is, never self-declared: a Data-Lane execution is an Investigation; an
+# archival one also curates the pre-cut archive rows it publishes; a verifier's record is
+# Validation. Methodology and Software belong to Methods-Lane pull requests, which have
+# no ledger record.
+CREDIT_ROLES = {
+    (CONTRIBUTOR_ROLE, "0_compute"): ("Investigation",),
+    (CONTRIBUTOR_ROLE, "1_archival"): ("Investigation", "Data Curation"),
+    (VERIFIER_ROLE, "0_compute"): ("Validation",),
+    (VERIFIER_ROLE, "1_archival"): ("Validation",),
+}
+
+
+def credit_roles(author_role: str, tier: str | None) -> list[str]:
+    """The derived CRediT roles of one ledger record (empty when the tier is unknown)."""
+    return list(CREDIT_ROLES.get((author_role, tier or ""), ()))
 
 
 def load_ledger(root: Path, *, check_artifacts: bool = True) -> list[LedgerEntry]:
@@ -193,7 +238,13 @@ def load_ledger(root: Path, *, check_artifacts: bool = True) -> list[LedgerEntry
             f"{newer.supersedes_as}:{newer.record_id}" if newer is not None else record.supersession
         )
         entries.append(
-            LedgerEntry(record, f"{LEDGER_ROOT}/{record.record_id}.json", digest, effective)
+            LedgerEntry(
+                record,
+                f"{LEDGER_ROOT}/{record.record_id}.json",
+                digest,
+                effective,
+                payload_output_sha256(root, record) if check_artifacts else None,
+            )
         )
     entries.sort(key=lambda entry: (entry.record.created_at_utc, entry.record.record_id))
     return entries
@@ -400,12 +451,18 @@ def job_contract(
 ) -> dict[str, Any]:
     """The typed v0.3 fields of one queue job (``GET /api/queue``, ``runs/board.json``)."""
     steps = cli_steps(job_id, tier, mission)
+    assignment = mission.assignment if mission is not None else None
     return {
         "lane": mission.lane if mission is not None else None,
         "mission_registered": mission is not None,
         "spec_sha256": mission.spec_sha256 if mission is not None else None,
         "assignment_sha256": mission.assignment_sha256 if mission is not None else None,
         "assignment_status": mission.assignment_status if mission is not None else None,
+        # The witnessed draw (v0.3.0d). A registered assignment was re-verified end to end
+        # when the registry was loaded: witness round, BLS signature, seed and cone draw.
+        "assignment_id": assignment.assignment_id if assignment is not None else None,
+        "drand_round": assignment.drand_round if assignment is not None else None,
+        "n_assigned_cones": len(mission.assigned_cones) if assignment is not None else None,
         "evidence_status": state.evidence_status if state is not None else None,
         "closed_by_record_id": (
             state.closing.record.record_id if state is not None and state.closing else None
@@ -482,7 +539,33 @@ def _mission_card(mission: Mission, state: JobState, as_of_commit: str) -> dict[
     }
 
 
-def _record_row(entry: LedgerEntry, state: JobState) -> dict[str, Any]:
+def _referenced_by(entries: Sequence[LedgerEntry]) -> dict[str, list[dict[str, str]]]:
+    """``record_id -> [{record_id, relation}]``: the later records that name each record.
+
+    ``subject_of``: a verifier record about it (audit, confirmation, drift);
+    ``superseded_by`` / ``corrected_by``: the verifier record that replaces it. Oldest
+    first, as ``entries`` is ordered.
+    """
+    out: dict[str, list[dict[str, str]]] = {}
+    for entry in entries:
+        record = entry.record
+        if record.subject_record_id is not None:
+            out.setdefault(record.subject_record_id, []).append(
+                {"record_id": record.record_id, "relation": "subject_of"}
+            )
+        if record.supersedes_record_id is not None:
+            out.setdefault(record.supersedes_record_id, []).append(
+                {"record_id": record.record_id, "relation": str(record.supersedes_as)}
+            )
+    return out
+
+
+def _record_row(
+    entry: LedgerEntry,
+    state: JobState,
+    tier: str | None = None,
+    referenced_by: Sequence[Mapping[str, str]] = (),
+) -> dict[str, Any]:
     record = entry.record
     closes = state.closing is not None and state.closing.record.record_id == record.record_id
     return {
@@ -490,6 +573,10 @@ def _record_row(entry: LedgerEntry, state: JobState) -> dict[str, Any]:
         "path": entry.path,
         "sha256": entry.sha256,
         "job_id": record.job_id,
+        "tier": tier,
+        "credit_roles": credit_roles(record.author_role, tier),
+        "output_sha256": entry.output_sha256,
+        "referenced_by": [dict(ref) for ref in referenced_by],
         "attempt_id": record.attempt_id,
         "operator": record.operator,
         "author_role": record.author_role,
@@ -545,8 +632,15 @@ def build_board(
                 **job_contract(row["job_id"], row["tier"], mission, state, as_of_commit),
             }
         )
+    references = _referenced_by(snapshot.entries)
     records = [
-        _record_row(entry, snapshot.states[entry.record.job_id]) for entry in snapshot.entries
+        _record_row(
+            entry,
+            snapshot.states[entry.record.job_id],
+            snapshot.missions[entry.record.job_id].tier,
+            references.get(entry.record.record_id, ()),
+        )
+        for entry in snapshot.entries
     ]
     return {
         "schema": BOARD_SCHEMA,

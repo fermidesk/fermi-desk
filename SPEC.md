@@ -1155,6 +1155,52 @@ document in memory. A board stamped `unknown` is served with the commit declared
 `FERMI_DESK_GIT_SHA` (the file keeps `unknown`). `serve --prewarm` warms `/api/board` after
 `/api/queue`.
 
+**Registry state after `v0.3.0c-witness` (`969ae48`).** That commit pinned the maintainer's
+Ed25519 trust root (`data/intake/trust_root.pub`, one `ed25519:<64 hex>` line, `-text` in
+`.gitattributes` since v0.3.0d) and committed Pilot Mission 2's witnessed assignment
+(`data/missions/wise_low_latitude_crowding_boundary/assignment.json`: `m2-001`, drand
+quicknet round `34385204`, 6 cones, SHA-256 `dd24bcef9d537db5...`). Statements above that no
+trust root is committed and that Mission 2's assignment is pending describe v0.3.0c before
+that commit. The spec bytes (`c3fad9d76514cd9f...`) are unchanged: they are the freeze the
+draw is bound to.
+
+**v0.3.0d additions (proposed; additive, no key removed or renamed).** The job contract
+(`GET /api/queue` rows, board `jobs` and `missions`) also carries the witnessed draw:
+`assignment_id`, `drand_round` and `n_assigned_cones` (`null` without a registered
+assignment). A registered assignment was re-verified end to end when the registry was loaded,
+so `assignment_status: witnessed` means the BLS signature and the cone re-draw held then. Each
+board `ledger` row also carries `tier`, `output_sha256` (the compute receipt's digest, or the
+file SHA-256 of the archival submission; `null` for an attempt with no result payload),
+`referenced_by` (`[{record_id, relation}]` with relation `subject_of`, `superseded_by` or
+`corrected_by`: the later verifier records that name it) and `credit_roles`. CRediT roles are
+**derived**, never self-declared: a contributor's Tier-0 record is `Investigation`, a
+contributor's Tier-1 record `Investigation` + `Data Curation`, a verifier's record
+`Validation`; `Methodology` and `Software` belong to Methods-Lane pull requests, which have
+no ledger record. The ledger schema holds no ORCID and no downstream-mission reuse link yet.
+
+**Pilot Mission 2 runner (`scripts/run_wise_low_latitude.py`, v0.3.0d).** The queue job's
+`archival_script`; the frozen `spec.json` and the witnessed `assignment.json` are read, pinned
+by digest in the script, and never edited. One pipeline serves three exclusive modes:
+`--dry-run` (offline; a seeded in-memory `synthetic_proxy` archive answers the exact requests
+the live run sends, so VOTable decoding, the `QUERY_STATUS` / `COUNT(*)` rule, the cuts, the
+seeded order, the cap and the measurement run as they do live; the contributor envelope and a
+verifier admission are assembled and validated in a temporary directory outside the tree),
+`--fetch` (contributor: writes `runs/submissions/<job_id>/<attempt_id>/envelope/` and
+`PR_HANDOFF.md`) and `--verify-requery` (verifier: a from-scratch re-query and replay in a
+separate cache; writes `verifier_requery.json` and, with a subject record, the audit note and
+the verifier's ledger record in the admission layout). Transport rules it implements: a
+`COUNT(*)` twin of each frozen cone query is derived mechanically (select list replaced,
+`ORDER BY` removed); TABLEDATA VOTables only, with an explicit `MAXREC` of 16,384;
+`declared_row_count` is the TABLE's `nrows` when the service writes one, otherwise the number
+of `<TR>` elements in the stream; a cone transfer that fails ruling `v0.3.0-P4` ends the
+attempt with a rowless receipt for that cone and no later cone queried. Section 5.2 of
+`docs/V0_3_SPEC.md` is enforced by one client: one request in flight per endpoint, at least
+1 s apart, at most 2 retries with seeded jitter that honour `Retry-After`, no retry of a
+refusal (HTTP 403 and other non-429 4xx), and a breaker that opens after 3 consecutive
+failed attempts and then sends nothing. Raw replies and FITS cutouts stay in a gitignored
+cache under `data/cache/` with a SHA-256 manifest, bound to one (spec, assignment, role).
+The live modes were not exercised against the archives in v0.3.0d.
+
 ---
 
 ## 5. Three-Vertical Roadmap & Launch Gate

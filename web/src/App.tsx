@@ -5,6 +5,7 @@ import { ReferenceDrawer } from "./components/ReferenceDrawer";
 import { Hash, useApi } from "./components/ui";
 import { isCleanGitSha } from "./lib/format";
 import { AdversaryShelf } from "./views/AdversaryShelf";
+import { ContributionsView } from "./views/ContributionsView";
 import { InfraredDrilldown } from "./views/InfraredDrilldown";
 import { MacroDesk, type View } from "./views/MacroDesk";
 import { Overview } from "./views/Overview";
@@ -18,11 +19,22 @@ const NAV: { id: View; label: string }[] = [
   { id: "infrared", label: "Infrared" },
   { id: "adversary", label: "Adversary & Quarantine" },
   { id: "queue", label: "Action Queue" },
+  { id: "contributions", label: "Contributions & Provenance" },
 ];
 
 export function App() {
   const [view, setView] = useState<View>("overview");
   const [seed, setSeed] = useState(42);
+  // A jump to one job of the Action Queue (e.g. Pilot Mission 1 from the Contributions view).
+  const [queueFocus, setQueueFocus] = useState<string | null>(null);
+  const go = (v: View) => {
+    setQueueFocus(null);
+    setView(v);
+  };
+  const openJob = (jobId: string) => {
+    setQueueFocus(jobId);
+    setView("queue");
+  };
   const health = useApi(() => get<Health>("/api/health"), []);
   const h = health.data;
   const served = h?.allowed_seeds ?? null;
@@ -63,18 +75,19 @@ export function App() {
       {health.error ? <div className="error-box">⚠ API unreachable — start it with `uv run fermi-desk serve`</div> : null}
       <nav className="nav">
         {NAV.map((n) => (
-          <button key={n.id} className={view === n.id ? "nav-btn on" : "nav-btn"} onClick={() => setView(n.id)}>
+          <button key={n.id} className={view === n.id ? "nav-btn on" : "nav-btn"} onClick={() => go(n.id)}>
             {n.label}
           </button>
         ))}
       </nav>
       <main>
-        {view === "overview" ? <Overview health={h} go={setView} /> : null}
-        {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={setView} allowedSeeds={served} /> : null}
+        {view === "overview" ? <Overview health={h} go={go} /> : null}
+        {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={go} allowedSeeds={served} /> : null}
         {view === "radio" ? <RadioDrilldown /> : null}
         {view === "infrared" ? <InfraredDrilldown seed={seed} /> : null}
         {view === "adversary" ? <AdversaryShelf seed={seed} /> : null}
-        {view === "queue" ? <QueueView readOnly={h ? h.read_only : null} /> : null}
+        {view === "queue" ? <QueueView readOnly={h ? h.read_only : null} focusJob={queueFocus} /> : null}
+        {view === "contributions" ? <ContributionsView openJob={openJob} /> : null}
       </main>
       <footer className="foot muted small">
         Every number is computed by the local fermi-desk engine (no network). Tier colours: <span className="tier tier-published">published_catalog</span>{" "}

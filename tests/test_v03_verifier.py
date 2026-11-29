@@ -892,7 +892,9 @@ def test_keygen_refuses_a_private_key_inside_any_git_work_tree(tmp_path):
     # The real repository is a work tree: the guard holds there too.
     with pytest.raises(KeyFileError, match="inside the Git repository"):
         write_keypair_files(ROOT / "data" / "intake" / "private.key", outside / "x.pub")
-    assert not (ROOT / "data" / "intake").exists()
+    # v0.3.0c-witness pinned the public trust root there; no private key ever joins it.
+    assert not (ROOT / "data" / "intake" / "private.key").exists()
+    assert sorted(p.name for p in (ROOT / "data" / "intake").iterdir()) == ["trust_root.pub"]
     # The public key may live in a repository; only the private one may not.
     key = write_keypair_files(outside / "seed", repo / "trust_root.pub")
     assert (repo / "trust_root.pub").read_text("ascii") == format_public_key(key)

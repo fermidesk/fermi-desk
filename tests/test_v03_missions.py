@@ -47,6 +47,7 @@ from fermi_desk.intake.missions import (
     load_missions,
     parse_mission,
 )
+from fermi_desk.intake.receipt import read_public_key_file
 from fermi_desk.intake.schemas import Phase0MissionSpec
 from fermi_desk.models import wise_low_latitude as wl
 from fermi_desk.queue import runners
@@ -123,10 +124,17 @@ def test_gate2_artifact_keeps_its_pinned_digest_prefix():
     assert _file_sha("data/calibrations/wise_fits_gate2_withheld.json").startswith("d4818c10")
 
 
-def test_no_zenodo_json_no_claude_md_no_trust_root_and_no_doi():
+def test_no_zenodo_json_no_claude_md_no_doi_and_one_pinned_trust_root():
     assert not (ROOT / ".zenodo.json").exists()
     assert not (ROOT / "CLAUDE.md").exists()
-    assert not (ROOT / "data" / "intake" / "trust_root.pub").exists()
+    # v0.3.0c-witness pinned the maintainer's Ed25519 trust root: one public-key line, and
+    # nothing else under data/intake/ (never a private key).
+    intake = ROOT / "data" / "intake"
+    assert sorted(p.name for p in intake.iterdir()) == ["trust_root.pub"]
+    line = (intake / "trust_root.pub").read_bytes()
+    assert line.startswith(b"ed25519:") and line.endswith(b"\n") and len(line) == 8 + 64 + 1
+    assert all(c in b"0123456789abcdef" for c in line[8:-1])
+    assert len(read_public_key_file(intake / "trust_root.pub")) == 32
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     assert "doi" not in citation.lower()
     assert 'version: "0.2.3"' in citation
@@ -407,14 +415,24 @@ def test_registry_loads_both_pilot_missions_with_their_file_digests(missions):
         assert mission.spec_bytes == raw and mission.spec_sha256 == sha256_hex(raw)
         assert mission.lane == "data" and mission.spec.job_id == job_id
         assert raw.endswith(b"\n") and b"\r" not in raw and raw.isascii()
-        assert sorted(p.name for p in (ROOT / "data" / "missions" / job_id).iterdir()) == [
-            "spec.json"
-        ]
+        names = sorted(p.name for p in (ROOT / "data" / "missions" / job_id).iterdir())
+        assert names == (
+            ["assignment.json", "spec.json"] if job_id == CROWDING_JOB else ["spec.json"]
+        )
     grid, crowd = missions[PRIOR_GRID_JOB], missions[CROWDING_JOB]
     assert (grid.tier, grid.assignment_status) == ("0_compute", "not_applicable")
-    # Phase-0 spec only: the real witness happens 30+ minutes after the push.
-    assert (crowd.tier, crowd.assignment_status) == ("1_archival", "pending_witness")
-    assert crowd.assignment is None and crowd.assigned_cones == ()
+    assert grid.assignment is None and grid.assigned_cones == ()
+    # v0.3.0c-witness: Mission 2's draw is committed and re-verified on every load (witness
+    # round, BLS signature, seed, cone draw). The spec bytes it binds are unchanged.
+    assert (crowd.tier, crowd.assignment_status) == ("1_archival", "witnessed")
+    raw = (ROOT / "data" / "missions" / CROWDING_JOB / "assignment.json").read_bytes()
+    assert crowd.assignment_bytes == raw and crowd.assignment_sha256 == sha256_hex(raw)
+    assert crowd.assignment_sha256.startswith("dd24bcef9d537db5")
+    assert crowd.spec_sha256.startswith("c3fad9d76514cd9f")
+    assert crowd.assignment.freeze_sha256 == crowd.spec_sha256
+    assert (crowd.assignment.assignment_id, crowd.assignment.drand_round) == ("m2-001", 34385204)
+    assert crowd.assigned_cones == ("ll030", "ll058", "ll038", "ll010", "ll050", "ll013")
+    assert len(crowd.assigned_cones) == crowd.spec.max_cones == 6
     assert load_mission(ROOT, "no_such_job") is None and load_mission(ROOT, "../etc") is None
     assert grid.queue_parameters()["cells"][0]["cell_id"] == "rgal12_uniform"
     assert crowd.queue_parameters() is None
@@ -814,7 +832,10 @@ def test_validate_covers_citation_missions_and_ledger():
         assert rows[name].ok, rows[name].detail
     assert "no DOI" in rows["citation:CITATION.cff"].detail
     assert "82-cone canonical pool" in rows[f"mission:{CROWDING_JOB}"].detail
-    assert "pending_witness" in rows[f"mission:{CROWDING_JOB}"].detail
+    assert (
+        "assignment witnessed (round 34385204, 6 cones re-drawn, sha256 dd24bcef9d537db5...)"
+        in rows[f"mission:{CROWDING_JOB}"].detail
+    )
     assert "10 cells" in rows[f"mission:{PRIOR_GRID_JOB}"].detail
     assert all(r.ok for r in rows.values())
     # Every locked empirical artifact is still covered by its own verification row.
@@ -858,6 +879,13 @@ def test_validate_fails_when_a_mission_spec_is_edited(data_copy):
     doc = json.loads(path.read_bytes())
     doc["sky_mask"]["candidate_cones"][0]["ra_deg"] = "178.1816"  # one pool cone nudged
     path.write_bytes(dumps(doc))
+    # Under the witnessed assignment any edit of the spec is refused first of all: the
+    # spec no longer hashes to the freeze the drand draw was bound to.
+    bad = rows(data_copy)[f"mission:{CROWDING_JOB}"]
+    assert not bad.ok and "freeze_sha256 is not the SHA-256 of the mission spec" in bad.detail
+    # The spec's own invariants, checked as they were before the draw existed (a copy of
+    # the registry without the assignment).
+    (path.parent / "assignment.json").unlink()
     bad = rows(data_copy)[f"mission:{CROWDING_JOB}"]
     assert not bad.ok and "canonical pool" in bad.detail
     doc = _mission2_doc()
@@ -906,7 +934,11 @@ def test_both_missions_are_queue_jobs_and_mission1_takes_its_parameters_from_the
     priorities = [j.diagnostic_priority for j in JOB_DEFINITIONS if j.tier == "0_compute"]
     assert sorted(priorities) == [1, 2, 3, 4, 5]
     # Mission 2: the registered I(C;K) definition at the mission's 144-star cap.
-    assert (crowd.tier, crowd.archival_script) == ("1_archival", None)
+    # v0.3.0d: its opt-in runner is registered in code; the frozen spec does not name it.
+    assert (crowd.tier, crowd.archival_script) == (
+        "1_archival",
+        "scripts/run_wise_low_latitude.py",
+    )
     assert crowd.parameters["n_control_stars"] == 144
     eig2 = compute_job_eig(graph, crowd)
     assert 0.0 < eig2.bits <= eig2.details["max_identifiable_bits"] + 1e-12

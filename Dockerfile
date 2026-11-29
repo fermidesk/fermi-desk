@@ -25,7 +25,13 @@ RUN npm run build
 
 # ------------------------------------------------------- Stage 2: Python runtime
 FROM python:3.13-slim-trixie AS runtime
-COPY --from=ghcr.io/astral-sh/uv:0.10.6 /uv /uvx /bin/
+# OS security patches published since the base image was built. Debian's own archive (the
+# base image's trust root); no package is added and the package lists are not kept.
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+# uv only: nothing in the image calls uvx.
+COPY --from=ghcr.io/astral-sh/uv:0.10.6 /uv /bin/uv
 
 ENV UV_FROZEN=1 \
     UV_NO_DEV=1 \

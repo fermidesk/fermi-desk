@@ -299,6 +299,12 @@ def test_git_never_rewrites_sha_pinned_data_lane_bytes():
     attributes = _read(".gitattributes")
     for line in ("data/missions/** -text", "artifacts/** -text", "ledger/*.json -text"):
         assert line in attributes.splitlines(), line
+    # v0.3.0d: the pinned trust root is one LF-terminated line; a CRLF checkout would
+    # change its bytes, so git never converts it either.
+    assert "data/intake/*.pub -text" in attributes.splitlines()
+    trust_root = (ROOT / "data/intake/trust_root.pub").read_bytes()
+    assert trust_root.endswith(b"\n") and b"\r" not in trust_root
+    assert trust_root.count(b"\n") == 1
     ignore = _read(".gitignore").splitlines()
     for pattern in ("*.ed25519", "*.pem", "*signing*.key", "intake_private*"):
         assert pattern in ignore, pattern

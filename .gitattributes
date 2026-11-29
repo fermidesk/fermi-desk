@@ -14,3 +14,6 @@ data/missions/** -text
 artifacts/** -text
 ledger/*.json -text
 docker/*.Dockerfile text eol=lf
+# The pinned Ed25519 trust root is one LF-terminated line (`ed25519:<64 hex>`): git never
+# converts it to CRLF in a Windows checkout.
+data/intake/*.pub -text

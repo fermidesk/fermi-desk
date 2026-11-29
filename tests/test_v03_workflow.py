@@ -385,6 +385,34 @@ def test_validator_image_is_built_from_this_repository_only():
     assert "\r" not in dockerfile and dockerfile.endswith("\n")
 
 
+def _code_lines(path: str) -> list[str]:
+    text = (ROOT / path).read_text(encoding="utf-8")
+    return [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+@pytest.mark.parametrize("path", ["Dockerfile", "docker/intake-validator.Dockerfile"])
+def test_runtime_images_take_os_security_patches_and_add_no_package(path):
+    """v0.3.0d static hygiene (text checks; no Docker daemon and no build here)."""
+    code = _code_lines(path)
+    joined = "\n".join(code)
+    runtime = code.index(next(ln for ln in code if ln.startswith("FROM python:3.13-slim-trixie")))
+    patch = code[runtime + 1 : runtime + 4]
+    # The first instruction of the runtime stage patches the base image, then drops the lists.
+    assert patch[0].startswith("RUN DEBIAN_FRONTEND=noninteractive apt-get update")
+    assert patch[1].startswith(
+        "&& DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends"
+    )
+    assert patch[2] == "&& rm -rf /var/lib/apt/lists/*"
+    assert joined.count("apt-get upgrade") == 1 and "apt-get install" not in joined
+    assert "dist-upgrade" not in joined and "apt-key" not in joined
+    # One pinned uv binary, nothing else copied from another image, and still a non-root user.
+    assert "COPY --from=ghcr.io/astral-sh/uv:0.10.6 /uv /bin/uv" in code
+    assert "uvx" not in joined and ":latest" not in joined
+    assert "useradd --uid 10001" in joined and "USER fermi" in code
+    assert code.index("USER fermi") > runtime + 3
+    assert not any(ln.startswith("USER root") for ln in code)
+
+
 def test_these_are_the_only_two_workflows_and_each_ends_with_a_newline(text, witness_text):
     workflows = sorted(p.name for p in WORKFLOW_PATH.parent.iterdir())
     assert workflows == ["validate-data-v03.yml", "witness-main-push.yml"]

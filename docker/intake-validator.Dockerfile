@@ -18,6 +18,12 @@
 # on stdout and exits non-zero unless every stage passed. It needs no network, no
 # environment variable, no secret and no writable path except the /tmp tmpfs (HOME).
 FROM python:3.13-slim-trixie
+# OS security patches published since the base image was built. Debian's own archive (the
+# base image's trust root); no package is added and the package lists are not kept. This
+# runs at build time only: the container itself has no network.
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.10.6 /uv /bin/uv
 
 ENV UV_FROZEN=1 \

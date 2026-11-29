@@ -560,6 +560,10 @@ def test_rebuild_writes_a_matching_board_and_queue_from_one_snapshot(desk, submi
     (record,) = board["ledger"]
     assert record["closes_job_effective"] is True and record["closing_refusal"] is None
     assert record["operator"] == OPERATOR and record["author_role"] == "contributor"
+    # v0.3.0d: what the Contributions view shows, derived and never self-declared.
+    assert (record["tier"], record["credit_roles"]) == ("0_compute", ["Investigation"])
+    assert record["output_sha256"] == submitted.payload["output_sha256"]
+    assert record["referenced_by"] == []
     assert board["counts"] == {
         "missions": 3,  # the fast Mission 1, the real Mission 2 spec, the synthetic Tier-1
         "missions_completed": 1,
@@ -572,6 +576,7 @@ def test_rebuild_writes_a_matching_board_and_queue_from_one_snapshot(desk, submi
     tier1 = next(m for m in board["missions"] if m["job_id"] == "synthetic_cone_mission")
     assert tier1["status"] == "open" and tier1["assignment_status"] == "witnessed"
     assert len(tier1["assigned_cones"]) == 4 and tier1["drand_round"] == 42
+    assert tier1["n_assigned_cones"] == 4 and tier1["assignment_id"] is not None
     assert "synthetic_cone_mission" not in {j["job_id"] for j in board["jobs"]}
     # No temporary file is left beside either destination.
     assert sorted(p.name for p in (desk / "runs").iterdir() if p.is_file()) == [
@@ -665,6 +670,14 @@ def test_rebuild_reflects_a_verifier_correction_by_reopening_the_job(desk, submi
     assert rows[submitted.record_id]["closes_job_effective"] is False
     assert "corrected_by:ver-fix-1" in rows[submitted.record_id]["closing_refusal"]
     assert rows["ver-fix-1"]["effective_supersession"] == "active"
+    # v0.3.0d: the later record is linked from the one it is about and corrects.
+    assert rows[submitted.record_id]["referenced_by"] == [
+        {"record_id": "ver-fix-1", "relation": "subject_of"},
+        {"record_id": "ver-fix-1", "relation": "corrected_by"},
+    ]
+    assert rows["ver-fix-1"]["referenced_by"] == []
+    assert rows["ver-fix-1"]["credit_roles"] == ["Validation"]
+    assert rows["ver-fix-1"]["output_sha256"] is None  # an audit note is not a result payload
     assert board["counts"]["ledger_records_active"] == 1 and board["counts"]["jobs_completed"] == 2
 
 
@@ -740,8 +753,20 @@ def test_queue_show_never_creates_a_database(tmp_path):
     flat = " ".join(done.output.split())
     assert done.exit_code == 0, done.output
     assert not (tmp_path / "runs").exists()
+    # v0.3.0c-witness: the committed registry holds Mission 2's witnessed draw.
+    real = load_mission(ROOT, CROWDING_JOB)
+    assert "witnessed" in flat and "pending_witness" not in flat and "1_archival" in flat
+    assert real.spec_sha256 in flat and real.assignment_sha256 in flat
+    assert "m2-001" in flat and "34385204" in flat
+    assert "ll030, ll058, ll038, ll010, ll050, ll013" in flat
+    # The same spec before its draw existed (a copy of the registry without the assignment).
+    (tmp_path / "data" / "missions" / CROWDING_JOB / "assignment.json").unlink()
+    done = CliRunner().invoke(app, ["queue", "show", CROWDING_JOB, "--root", str(tmp_path)])
+    flat = " ".join(done.output.split())
+    assert done.exit_code == 0, done.output
+    assert not (tmp_path / "runs").exists()
     assert "pending_witness" in flat and "82-cone pool frozen" in flat and "1_archival" in flat
-    assert load_mission(ROOT, CROWDING_JOB).spec_sha256 in flat
+    assert real.spec_sha256 in flat and real.assignment_sha256 not in flat
 
 
 def test_cli_tier1_claim_formats_a_request_and_changes_nothing(desk, tmp_path):
@@ -763,13 +788,22 @@ def test_cli_tier1_claim_formats_a_request_and_changes_nothing(desk, tmp_path):
         ["queue", "claim", "synthetic_cone_mission", "--by", "not a login", "--root", str(desk)],
     )
     assert bad.exit_code == 2
-    # The real Mission 2 is frozen but not witnessed: there is nothing to claim yet.
+    # The real Mission 2 is witnessed (v0.3.0c-witness): its claim is the same kind of
+    # non-exclusive request, naming the committed digests, and it still writes nothing.
     shutil.copytree(
         ROOT / "data", tmp_path / "data", ignore=shutil.ignore_patterns("cache", "fits")
     )
-    pending = runner.invoke(
-        app, ["queue", "claim", CROWDING_JOB, "--by", "some-operator", "--root", str(tmp_path)]
-    )
+    argv = ["queue", "claim", CROWDING_JOB, "--by", "some-operator", "--root", str(tmp_path)]
+    real = load_mission(ROOT, CROWDING_JOB)
+    witnessed = runner.invoke(app, argv)
+    flat = " ".join(witnessed.output.split())
+    assert witnessed.exit_code == 0, witnessed.output
+    assert real.spec_sha256 in flat and real.assignment_sha256 in flat and "m2-001" in flat
+    assert "non-exclusive" in flat and "grants nothing" in flat and "Claimed" not in flat
+    assert not (tmp_path / "runs").exists()
+    # Frozen but not witnessed (the registry without the assignment): nothing to claim yet.
+    (tmp_path / "data" / "missions" / CROWDING_JOB / "assignment.json").unlink()
+    pending = runner.invoke(app, argv)
     flat = " ".join(pending.output.split())
     assert pending.exit_code == 1 and "not witnessed yet" in flat
     assert not (tmp_path / "runs").exists()
@@ -838,6 +872,7 @@ TYPED_KEYS = {
     "lane", "mission_registered", "spec_sha256", "assignment_sha256", "assignment_status",
     "evidence_status", "closed_by_record_id", "issue_url", "issue_title", "issue_search_url",
     "as_of_commit", "cli_invocation", "cli_steps",
+    "assignment_id", "drand_round", "n_assigned_cones",  # v0.3.0d: the witnessed draw
 }  # fmt: skip
 
 
@@ -880,9 +915,23 @@ def test_api_queue_keeps_every_legacy_key_and_adds_the_typed_contract(api, desk,
     assert grid["closed_by_record_id"] == submitted.record_id and grid["issue_url"] is None
     crowd = by[CROWDING_JOB]
     assert crowd["tier"] == "1_archival" and crowd["lane"] == "data" and crowd["status"] == "open"
-    assert crowd["assignment_status"] == "pending_witness" and crowd["assignment_sha256"] is None
+    real = load_mission(ROOT, CROWDING_JOB)
+    assert crowd["assignment_status"] == "witnessed"
+    assert crowd["assignment_sha256"] == real.assignment_sha256
+    assert crowd["spec_sha256"] == real.spec_sha256
     assert crowd["expected_eig_bits"] > 0 and crowd["utility_score"] > 0
-    assert crowd["commands"]["script"] is None and crowd["linked_evidence"] is None
+    # v0.3.0d: the mission's opt-in runner, offered in its offline mode only.
+    assert crowd["archival_script"] == "scripts/run_wise_low_latitude.py"
+    assert crowd["commands"]["script"] == (
+        "uv run python scripts/run_wise_low_latitude.py --dry-run"
+    )
+    assert crowd["linked_evidence"] is None
+    assert (crowd["assignment_id"], crowd["drand_round"], crowd["n_assigned_cones"]) == (
+        "m2-001",
+        34385204,
+        6,
+    )
+    assert (grid["assignment_id"], grid["drand_round"]) == (None, None)
     assert [s["step"] for s in crowd["cli_steps"]] == ["show", "claim", "submit", "validate"]
     legacy = by["lookback_window_t_sweep"]
     assert legacy["lane"] is None and legacy["spec_sha256"] is None
@@ -1260,8 +1309,9 @@ def test_an_underpowered_mission2_run_is_recorded_as_such(crowding):
             code_git_sha="dirty",
             created_at_utc="2026-12-05T12:00:00Z",
         )
+    spec_bytes = (ROOT / "data" / "missions" / CROWDING_JOB / "spec.json").read_bytes()
     with pytest.raises(SubmissionError, match="no witnessed assignment"):
-        _crowding_submission(load_mission(ROOT, CROWDING_JOB), payload)
+        _crowding_submission(parse_mission(CROWDING_JOB, spec_bytes), payload)
 
 
 def _reseal_archival(

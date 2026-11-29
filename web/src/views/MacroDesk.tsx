@@ -74,7 +74,7 @@ import {
   showDiskProfile,
 } from "../lib/geometry";
 
-export type View = "overview" | "macro" | "radio" | "infrared" | "adversary" | "queue";
+export type View = "overview" | "macro" | "radio" | "infrared" | "adversary" | "queue" | "contributions";
 
 const COMPONENT_ORDER = ["earth_unreached", "radio", "solar_system", "radio+solar_system", "infrared"];
 const CHANNELS: readonly Channel[] = ["radio", "infrared", "solar_system"];

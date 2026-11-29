@@ -1246,7 +1246,53 @@ export interface Adversary {
   results: { findings: Finding[] };
 }
 
-export interface JobCore {
+/**
+ * One typed CLI step (v0.3.0c): an executable, a verb, known argument values and the names
+ * of the arguments the caller must supply. Never a shell string; render it for copying with
+ * `formatCliInvocation` (lib/cliInvocation.ts), which validates every field first.
+ */
+export interface CliInvocation {
+  step?: string;
+  executable: string;
+  verb: string[];
+  args: Record<string, unknown>;
+  inputs?: string[];
+}
+
+export type Lane = "data" | "methods";
+export type AssignmentStatus = "not_applicable" | "pending_witness" | "witnessed";
+
+/**
+ * The typed v0.3 fields of one queue job (`GET /api/queue` rows, board `jobs` and
+ * `missions`). Every key is optional: a prebuilt board or a server from before a field was
+ * added still renders. `null` means "this job has none" (a built-in desk job that is not a
+ * registered mission has no lane and no spec digest).
+ */
+export interface JobContract {
+  lane?: Lane | null;
+  mission_registered?: boolean;
+  /** SHA-256 of the frozen data/missions/<job_id>/spec.json bytes. */
+  spec_sha256?: string | null;
+  /** SHA-256 of the witnessed assignment.json bytes (Tier-1, once drawn). */
+  assignment_sha256?: string | null;
+  assignment_status?: AssignmentStatus | null;
+  /** v0.3.0d: identity of the sky draw, its drand quicknet round and the cones drawn. */
+  assignment_id?: string | null;
+  drand_round?: number | null;
+  n_assigned_cones?: number | null;
+  /** How far the result has been checked, per the newest relevant active ledger record. */
+  evidence_status?: string | null;
+  closed_by_record_id?: string | null;
+  /** Canonical GitHub issue; null until one is recorded (then title + search are given). */
+  issue_url?: string | null;
+  issue_title?: string | null;
+  issue_search_url?: string | null;
+  as_of_commit?: string;
+  cli_invocation?: CliInvocation;
+  cli_steps?: CliInvocation[];
+}
+
+export interface JobCore extends JobContract {
   job_id: string;
   tier: string;
   title: string;
@@ -1297,6 +1343,151 @@ export interface Queue {
   queue_path: string;
   tier1_archival: Tier1Job[];
   tier0_compute: Tier0Job[];
+  /** v0.3.0c typed surface. */
+  schema_version?: string;
+  as_of_commit?: string;
+  generated_at_utc?: string | null;
+  /** "prebuilt_board": the contract comes from runs/board.json; "live": read from the tree. */
+  contract_source?: "prebuilt_board" | "live";
+}
+
+// ------------------------------------------------- GET /api/board (v0.3.0c / v0.3.0d)
+export interface BoardJob extends JobContract {
+  job_id: string;
+  tier: string;
+  title: string;
+  status: string;
+  expected_eig_bits: number;
+  eig_bits_per_hr: number;
+  diagnostic_priority: number | null;
+  est_cpu_seconds: number;
+  est_reviewer_minutes: number;
+  source: string;
+  code_git_sha: string | null;
+  output_sha256: string | null;
+  completed_at: string | null;
+}
+
+export interface BoardMission extends JobContract {
+  job_id: string;
+  title: string;
+  question: string;
+  tier: string;
+  hypothesis_id: string;
+  competing_hypothesis_id: string;
+  spec_path: string;
+  assignment_path: string | null;
+  assigned_cones: string[];
+  n_candidate_cones: number;
+  max_cones: number | null;
+  status: string;
+  n_records: number;
+  n_active_records: number;
+}
+
+export type AuthorRole = "contributor" | "verifier";
+export type RecordRelation = "subject_of" | "superseded_by" | "corrected_by";
+
+/** Opt-in, self-reported reproducibility telemetry. Never proof of independence. */
+export interface HarnessTelemetry {
+  harness: string;
+  model?: string | null;
+  model_family?: string | null;
+}
+
+/**
+ * One append-only ledger record as the board materialises it. The four status fields are
+ * orthogonal (ruling v0.3.0-P1): `execution_status`, `scientific_outcome`,
+ * `evidence_status` and `supersession` (`effective_supersession` is the derived state: a
+ * ledger file is never edited, a later verifier record names the one it replaces).
+ */
+export interface LedgerRow {
+  record_id: string;
+  path: string;
+  sha256: string;
+  job_id: string;
+  attempt_id: string;
+  /** GitHub login of the accountable human operator. */
+  operator: string;
+  author_role: AuthorRole;
+  created_at_utc: string;
+  code_git_sha: string;
+  execution_status: string;
+  scientific_outcome: string;
+  evidence_status: string;
+  supersession: string;
+  effective_supersession: string;
+  subject_record_id: string | null;
+  supersedes_record_id: string | null;
+  supersedes_as: string | null;
+  qualified_null_controls_passed: boolean;
+  closes_job: boolean;
+  closes_job_effective: boolean;
+  closing_refusal: string | null;
+  harness_telemetry: HarnessTelemetry | null;
+  artifact_paths: string[];
+  // v0.3.0d additions (optional: an older prebuilt board lacks them).
+  tier?: string | null;
+  /** CRediT roles derived by rule from author_role and tier; never self-declared. */
+  credit_roles?: string[];
+  /** Digest of the attempt's result payload (null for a record with none). */
+  output_sha256?: string | null;
+  /** Later records that name this one (audit / confirmation subject, or supersession). */
+  referenced_by?: { record_id: string; relation: RecordRelation }[];
+  /** Not in the ledger schema yet; rendered only when present and well-formed. */
+  orcid?: string | null;
+}
+
+export interface BoardCounts {
+  missions: number;
+  missions_completed: number;
+  jobs: number;
+  jobs_completed: number;
+  ledger_records: number;
+  ledger_records_active: number;
+}
+
+export interface Board {
+  schema: string;
+  as_of_commit: string;
+  as_of_head?: string;
+  /** Prebuilt boards only: the commit stamped at build time ("unknown" in a git-less image). */
+  as_of_commit_built?: string;
+  generated_at_utc: string;
+  repository?: string;
+  /** "prebuilt": runs/board.json as `queue rebuild` wrote it; "live": assembled in memory. */
+  source: "prebuilt" | "live";
+  /** True when queue.sqlite was written by the same rebuild as this board (null when live). */
+  queue_consistent?: boolean | null;
+  missions: BoardMission[];
+  jobs: BoardJob[];
+  ledger: LedgerRow[];
+  counts: BoardCounts;
+}
+
+/** Outcome of loading the board: the document, or "not prebuilt" (HTTP 503, read-only host). */
+export type BoardLoad = { kind: "ok"; board: Board } | { kind: "not_prebuilt"; message: string };
+
+/**
+ * A read-only server that has no runs/board.json answers HTTP 503 `board_not_prebuilt`.
+ * That is an expected deployment state, not a fault: it is returned as a value so the view
+ * can name the fix (`fermi-desk queue rebuild`). Any other error gives null.
+ */
+export function boardNotPrebuilt(error: unknown): { kind: "not_prebuilt"; message: string } | null {
+  if (!(error instanceof ApiError) || error.status !== 503) return null;
+  const d = error.detail as { error?: unknown; message?: unknown } | null;
+  if (!d || typeof d !== "object" || d.error !== "board_not_prebuilt") return null;
+  return { kind: "not_prebuilt", message: typeof d.message === "string" ? d.message : "runs/board.json is not prebuilt" };
+}
+
+export async function fetchBoard(): Promise<BoardLoad> {
+  try {
+    return { kind: "ok", board: await get<Board>("/api/board") };
+  } catch (e) {
+    const missing = boardNotPrebuilt(e);
+    if (missing) return missing;
+    throw e;
+  }
 }
 
 export interface RunResult {

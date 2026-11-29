@@ -66,15 +66,35 @@ A Tier-1 mission queries public archives on your own network and budget. Its sky
 
 1. **Check that it is witnessed.** `uv run fermi-desk queue show <job_id>` must show `assignment status: witnessed`. If it shows `pending_witness`, stop: the cones do not exist yet and there is nothing to run.
 2. **Request the claim.** `uv run fermi-desk queue claim <job_id> --by <your-github-login>` prints a comment to post on the mission's canonical issue. It names `job_id`, `spec_sha256` and `assignment_sha256` and grants nothing. Start only after a maintainer replies with a grant naming you and an attempt id (72-hour window, one active Tier-1 lease per operator).
-3. **Run exactly the frozen protocol** on exactly the drawn cones, with the frozen ADQL templates. Record every cone, including an empty one. Stop and record a `technical_failure` if any query reports `OVERFLOW`, an error, or disagreeing row counts: never retry around it, never substitute a cone, never top up a short sample. Honour `Retry-After`; at most one request in flight per archive.
-4. **Write an `ArchivalSubmission` JSON** (`fermi_desk.intake.schemas.ArchivalSubmission`): one receipt per drawn cone with its complete pre-cut rows, and the mission's result block. Images are never committed; a cutout is bound by its SHA-256.
-5. **Submit.**
+3. **Rehearse offline first.** For `wise_low_latitude_crowding_boundary` the mission's runner is `scripts/run_wise_low_latitude.py`:
 
    ```bash
-   uv run fermi-desk submit <job_id> --by <your-github-login> --archival-submission <file.json>
+   uv run python scripts/run_wise_low_latitude.py --dry-run
    ```
 
-   `submit` applies the contributor ceilings for you: `evidence_status` is `archive_audited(0/K)` and `closes_job` is `false`. Only a maintainer's 100%-cone re-query can close a Tier-1 job.
+   It re-verifies the frozen spec, the witnessed assignment and the three pinned artifacts, prints the exact ADQL and endpoints, and rehearses the whole run on a synthetic in-memory archive. It makes no network request and writes nothing in the repository. It must end with `DRY RUN PASSED`.
+4. **Run exactly the frozen protocol** on exactly the drawn cones, from a clean checkout of `main`, with the attempt id the maintainer granted:
+
+   ```bash
+   uv run python scripts/run_wise_low_latitude.py --fetch --by <your-github-login> --attempt-id <granted-attempt-id>
+   ```
+
+   The runner issues the frozen ADQL once per drawn cone, records every cone (including an empty one), keeps raw replies and FITS cutouts in the gitignored `data/cache/wise_low_latitude/` (never in the envelope: a cutout is bound by its SHA-256), and applies the rate-limit discipline for you: one request in flight per archive, `Retry-After` honoured, at most 2 retries, a stop after 3 consecutive failures. If it prints `STOPPED`, wait and re-run the same command: it resumes from the cache. Never retry around a failure by hand, never substitute a cone, never top up a short sample, never change your address to get past a block. A cone query that reports `OVERFLOW`, an error, or disagreeing row counts ends the attempt as a `technical_failure` record, which is a valid submission.
+5. **Check what it wrote.** `runs/submissions/<job_id>/<attempt_id>/envelope/` holds the `ArchivalSubmission` JSON (one receipt per drawn cone with its complete pre-cut rows, and the mission's result block), the manifest and your ledger record; `PR_HANDOFF.md` is the pull-request body. The runner has already applied the contributor ceilings (`evidence_status` is `archive_audited(0/K)`, `closes_job` is `false`) and run `fermi-desk validate --artifact-only` over the envelope. Only a maintainer's 100%-cone re-query can close a Tier-1 job.
+
+For a Tier-1 mission without its own runner, write the `ArchivalSubmission` JSON (`fermi_desk.intake.schemas.ArchivalSubmission`) yourself under the same rules and assemble the envelope with:
+
+```bash
+uv run fermi-desk submit <job_id> --by <your-github-login> --archival-submission <file.json>
+```
+
+**Verifiers (maintainer-assigned only).** The independent audit of a submission that is already on `main` re-queries every drawn cone and re-fetches every cutout into a separate cache:
+
+```bash
+uv run python scripts/run_wise_low_latitude.py --verify-requery --attempt-id <verifier-attempt-id> --subject-record <record_id> --by <verifier-login>
+```
+
+It writes `verifier_requery.json`, the audit note and the verifier's ledger record in the layout `fermi-desk intake admit-verifier-record` reads. It records nothing itself: admission is the maintainer's signed step.
 
 ## 3. Open the pull request
 

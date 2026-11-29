@@ -1004,7 +1004,11 @@ def create_app(
                             # Offline rehearsal only: the live fetch needs an explicit --fetch.
                             f"uv run python {script} --dry-run"
                             if r["job_id"]
-                            in (runners.BACKGROUND_JOB_ID, runners.CONTROL_FIELDS_JOB_ID)
+                            in (
+                                runners.BACKGROUND_JOB_ID,
+                                runners.CONTROL_FIELDS_JOB_ID,
+                                runners.CROWDING_JOB_ID,
+                            )
                             else f"uv run python {script}"
                         )
                         if runnable

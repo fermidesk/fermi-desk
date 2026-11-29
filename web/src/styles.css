@@ -408,6 +408,76 @@ button.door:hover { border-color: var(--accent); }
 .egg-badge:focus-visible { outline: 1px dotted var(--muted); outline-offset: 2px; }
 .egg-footnote { display: block; font: italic 12px/1.4 var(--sans); color: var(--muted); margin-top: 2px; }
 
+/* v0.3.0d: typed job contract (Action Queue) and Contributions & Provenance.
+   Colour discipline (DESIGN.md Sec. 1): emerald / cyan / dashed amber are data tiers and are
+   not used here. Lane, witness, CRediT and status marks are neutral slate; only an attention
+   state is solid amber and only a problem state is red. No animation anywhere in this block. */
+.queue-prov { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.contract { border-left: 3px solid var(--line); padding: 4px 0 4px 10px; margin: 6px 0; display: flex; flex-direction: column; gap: 5px; }
+.contract-row { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.lane-badge { display: inline-block; font: 700 10.5px/1.7 var(--mono); letter-spacing: 0.04em; text-transform: uppercase; color: var(--text); border: 1px solid var(--muted); border-radius: 4px; padding: 0 7px; background: var(--panel-2); white-space: nowrap; }
+.lane-none { color: var(--muted); border-style: dotted; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.hash-copy { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; text-transform: none; letter-spacing: normal; }
+.hash-copy-label { font: 11px/1.4 var(--mono); color: var(--muted); }
+.chip { display: inline-flex; align-items: stretch; font: 11px/1.7 var(--mono); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; white-space: nowrap; max-width: 100%; }
+.chip-key { padding: 0 7px; color: var(--muted); background: var(--panel-2); border-right: 1px solid var(--line); font-family: var(--sans); }
+.chip-val { padding: 0 8px; color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+.chip-settled { border-color: var(--muted); }
+.chip-settled .chip-val { font-weight: 700; }
+.chip-attention { border-color: var(--amber); }
+.chip-attention .chip-val { color: var(--amber); font-weight: 700; }
+.chip-problem { border-color: var(--red); }
+.chip-problem .chip-val { color: var(--red); font-weight: 700; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin: 6px 0; }
+.witness { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; border: 1px solid var(--muted); border-radius: 6px; padding: 4px 10px; background: var(--panel-2); }
+.witness-mark { font: 700 11px/1.7 var(--mono); letter-spacing: 0.04em; text-transform: uppercase; color: var(--text); }
+.witness-pending { border-color: var(--amber); border-style: solid; }
+.witness-pending .witness-mark { color: var(--amber); }
+.cli-steps ol { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.cli-step { display: grid; grid-template-columns: minmax(120px, 190px) minmax(0, 1fr); gap: 4px 10px; align-items: center; }
+.cli-step-name { font-size: 12px; color: var(--muted); }
+.cli-step .cmd { margin: 0; }
+.issue-line { margin: 0 !important; }
+.issue-line a, .orcid, .rec-links a { color: var(--text); text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 2px; }
+.onboard-pill { display: inline-block; font: 700 11px/1.8 var(--mono); color: var(--bg); background: var(--text); border-radius: 999px; padding: 0 10px; white-space: nowrap; }
+.callout { border: 1px solid var(--muted); border-radius: 8px; padding: 8px 12px; margin: 6px 0; background: var(--panel-2); max-width: 96ch; }
+.callout p { margin: 2px 0; }
+.callout-title { font-weight: 700; }
+.job-focus { outline: 1px solid var(--text); outline-offset: 4px; border-radius: 6px; scroll-margin-top: 72px; }
+.job { scroll-margin-top: 72px; }
+
+.board-prov { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.board-stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.board-stat p { margin: 0; }
+.board-big { font-size: 24px; font-weight: 700; line-height: 1.25; }
+.launch-empty { border-color: var(--muted); }
+.pillars { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.pillars li { display: flex; flex-direction: column; gap: 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.launch-cta { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 10px 0 6px; }
+.ledger { list-style: none; margin: 0; padding: 0; }
+.ledger-rec { border-top: 1px solid var(--line); padding: 12px 0; scroll-margin-top: 72px; }
+.ledger-rec:first-child { border-top: none; }
+.ledger-rec p { margin: 4px 0; }
+.ledger-rec header { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.ledger-rec-replaced > header, .ledger-rec-replaced > .rec-ids { opacity: 0.72; }
+.rec-time { color: var(--muted); font-size: 12px; }
+.role-badge { font: 700 10.5px/1.7 var(--mono); text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid var(--muted); border-radius: 4px; padding: 0 7px; color: var(--text); }
+.role-verifier { background: var(--text); color: var(--bg); border-color: var(--text); }
+.credit { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.credit-badge { font: 600 11px/1.7 var(--sans); border: 1px solid var(--line); border-radius: 4px; padding: 0 7px; background: var(--panel-2); color: var(--text); white-space: nowrap; }
+.rec-hashes { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; }
+.rec-closes { font-weight: 700; color: var(--text); }
+.rec-links { list-style: none; margin: 4px 0; padding: 0 0 0 10px; border-left: 3px solid var(--line); }
+.rec-files summary { cursor: pointer; color: var(--muted); }
+.rec-files ul { margin: 4px 0 0; padding-left: 18px; }
+.hall-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); }
+.hall-entry { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+.hall-entry h4 { margin: 4px 0 2px; font-size: 14px; }
+.hall-entry p { margin: 4px 0; }
+.hall-headline { font-size: 15px; font-weight: 700; }
+.hall-rule { border: 1px solid var(--muted); border-radius: 8px; padding: 10px 12px; max-width: 110ch; }
+.hall-rule p { margin: 4px 0; }
+
 @media (prefers-reduced-motion: reduce) {
   .drawer, .drawer-backdrop { animation: none; }
   .glyph-sweep { transform: none; animation: egg-fade 1.5s ease-out 1 both; }

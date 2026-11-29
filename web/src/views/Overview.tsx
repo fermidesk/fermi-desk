@@ -241,6 +241,10 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
             <span className="door-q">Which experiment would shrink our ignorance the most, per hour of work?</span>
             <span className="door-to">Action Queue →</span>
           </button>
+          <button className="door" data-door="contributions" onClick={() => go("contributions")}>
+            <span className="door-q">Who ran which experiment, how was it checked, and how is the work credited?</span>
+            <span className="door-to">Contributions &amp; Provenance →</span>
+          </button>
         </div>
       </section>
     </div>

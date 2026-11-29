@@ -35,6 +35,7 @@ describe("legibility audit (DESIGN.md Sec. 2)", () => {
         "geometry",
         "include_illustrative",
         "ir_floor_view",
+        "ledger_filter",
         "marginalize_lookback",
         "queue_tab",
         "radio_mode",

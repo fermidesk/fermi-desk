@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, get, post, type LargeNQueueEvidence, type Queue, type ReplayResult, type RunResult, type RunSummary, type Tier0Job } from "../api";
 import { BoedScatter } from "../components/charts/BoedScatter";
+import { ContractStrip, HashCopy, hasTypedSteps } from "../components/contract";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
 import { Command, Control, ErrorBox, Hash, Loading, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
+import { AGENT_DOCS, ONBOARDING_MISSION_ID, ONBOARDING_PILL, fmtUtc, hexOrNull } from "../lib/contributions";
 import { QUEUE_TAB_CONTROL, queueTabCaption, type QueueTab } from "../lib/controls";
 import { fmtFalseAlarm, fmtInterval, fmtPValue } from "../lib/largeN";
 import { shortestTValidKyr, sweepSeries, type SweepRow } from "../lib/lookback";
@@ -10,18 +12,61 @@ import { fmtLog10, fmtNum, isCleanGitSha, longRunLabel, tier0Gate } from "../lib
 
 const QUEUE_TABS: readonly QueueTab[] = ["t1", "t0"];
 
-/** `readOnly` is /api/health's flag; null while health is still loading. */
-export function QueueView({ readOnly }: { readOnly: boolean | null }) {
+/** Which tab lists a job, or null when the queue does not hold it. */
+export function tabOfJob(q: Queue, jobId: string | null | undefined): QueueTab | null {
+  if (!jobId) return null;
+  if (q.tier0_compute.some((j) => j.job_id === jobId)) return "t0";
+  if (q.tier1_archival.some((j) => j.job_id === jobId)) return "t1";
+  return null;
+}
+
+/**
+ * Provenance strip of the queue (v0.3.0d): the database it lists and the commit its typed
+ * contract (lanes, spec digests, assignments, evidence) was read at.
+ */
+export function QueueProvenance({ q }: { q: Queue }) {
+  return (
+    <p className="eyebrow queue-prov" data-contract-source={q.contract_source ?? "unknown"}>
+      Split BOED action queue · {q.queue_path}
+      {q.as_of_commit ? (
+        <>
+          {" "}
+          ·{" "}
+          <span className={hexOrNull(q.as_of_commit) ? "" : "warn"} title={hexOrNull(q.as_of_commit) ? undefined : "not a clean commit id: the tree has local changes or no git"}>
+            <HashCopy label="as_of_commit" sha={q.as_of_commit} />
+          </span>
+        </>
+      ) : null}
+      {q.contract_source ? <> · contract {q.contract_source === "prebuilt_board" ? "from the prebuilt board" : "read live from the tree"}</> : null}
+      {q.generated_at_utc ? <> · built {fmtUtc(q.generated_at_utc)}</> : null}
+    </p>
+  );
+}
+
+/**
+ * `readOnly` is /api/health's flag; null while health is still loading. `focusJob` (set by
+ * a jump from another view) opens the tab that lists that job and scrolls to it.
+ */
+export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | null; focusJob?: string | null }) {
   const [tab, setTab] = useState<QueueTab>("t1");
   const q = useApi(() => get<Queue>("/api/queue"), []);
   const runs = useApi(() => get<{ runs: RunSummary[]; limit: number }>("/api/runs"), []);
+  const focusTab = q.data ? tabOfJob(q.data, focusJob) : null;
+  useEffect(() => {
+    if (focusTab) setTab(focusTab);
+  }, [focusTab, focusJob]);
+  useEffect(() => {
+    if (!focusJob || focusTab !== tab) return;
+    // Instant jump (no smooth scrolling), so it is motion-safe by construction.
+    document.getElementById(`job-${focusJob}`)?.scrollIntoView({ block: "start" });
+  }, [focusJob, focusTab, tab]);
   const listed = q.data ? (tab === "t1" ? q.data.tier1_archival : q.data.tier0_compute) : null;
   const counts = listed
     ? { total: listed.length, completed: listed.filter((j) => j.status === "completed").length, open: listed.filter((j) => j.status === "open").length }
     : null;
   return (
     <div className="view">
-      <p className="eyebrow">Split BOED action queue {q.data ? <>· {q.data.queue_path}</> : null}</p>
+      {q.data ? <QueueProvenance q={q.data} /> : <p className="eyebrow">Split BOED action queue</p>}
       <div className="controls controls-grid">
         <Control label={QUEUE_TAB_CONTROL.label} help={QUEUE_TAB_CONTROL.help} caption={queueTabCaption(tab, counts, readOnly)} full>
           <div className="tabs tabs-lg tabs-tall" role="radiogroup" aria-label={QUEUE_TAB_CONTROL.label}>
@@ -40,9 +85,9 @@ export function QueueView({ readOnly }: { readOnly: boolean | null }) {
       {!q.data ? (
         <Loading what="queue" />
       ) : tab === "t1" ? (
-        <Tier1 q={q.data} />
+        <Tier1 q={q.data} focusJob={focusJob} />
       ) : (
-        <Tier0 q={q.data} readOnly={readOnly} onChange={() => (q.reload(), runs.reload())} />
+        <Tier0 q={q.data} readOnly={readOnly} focusJob={focusJob} onChange={() => (q.reload(), runs.reload())} />
       )}
       <Panel title="Recent receipts" aside={<button className="btn btn-xs" onClick={runs.reload}>refresh</button>}>
         {runs.error ? <ErrorBox error={runs.error} /> : null}
@@ -85,7 +130,7 @@ export function QueueView({ readOnly }: { readOnly: boolean | null }) {
   );
 }
 
-function Tier1({ q }: { q: Queue }) {
+export function Tier1({ q, focusJob = null }: { q: Queue; focusJob?: string | null }) {
   return (
     <Panel
       title="Tier-1 archival jobs (live data; run from a terminal, never from the desk)"
@@ -95,11 +140,12 @@ function Tier1({ q }: { q: Queue }) {
       {q.tier1_archival.map((j, i) => {
         const modes = (j.eig_details["by_radio_mode"] ?? null) as Record<string, { eig_bits: number }> | null;
         return (
-          <article key={j.job_id} className="job">
+          <article key={j.job_id} id={`job-${j.job_id}`} className={j.job_id === focusJob ? "job job-focus" : "job"}>
             <header>
               <span className="rank num">#{i + 1}</span> <b>{j.job_id}</b> <StatusPill status={j.status} />
             </header>
             <p>{j.title}</p>
+            <ContractStrip job={j} />
             <div className="job-stats num">
               <span>EIG {fmtNum(j.expected_eig_bits, 4)} bits</span>
               <span>utility {fmtNum(j.utility_score, 4)} bits/hr</span>
@@ -138,7 +184,9 @@ function Tier1({ q }: { q: Queue }) {
               </div>
             ) : null}
             {j.commands.report ? <Command text={j.commands.report} /> : null}
-            <Command text={j.commands.claim} />
+            {/* The typed steps above already carry the claim; the raw string is a fallback
+                for a server that predates them. */}
+            {hasTypedSteps(j) ? null : <Command text={j.commands.claim} />}
             {j.commands.script ? <Command text={j.commands.script} /> : <p className="muted small">script: {j.archival_script}</p>}
           </article>
         );
@@ -172,17 +220,35 @@ function LargeNEvidence({ ev }: { ev: LargeNQueueEvidence }) {
   );
 }
 
-function Tier0({ q, readOnly, onChange }: { q: Queue; readOnly: boolean | null; onChange: () => void }) {
+export function Tier0({ q, readOnly, onChange, focusJob = null }: { q: Queue; readOnly: boolean | null; onChange: () => void; focusJob?: string | null }) {
   return (
     <Panel title="Tier-0 compute jobs (offline, deterministic; EIG = 0.0 bits by construction)">
       {q.tier0_compute.map((j) => (
-        <Tier0Row key={j.job_id} j={j} readOnly={readOnly} onChange={onChange} />
+        <Tier0Row key={j.job_id} j={j} readOnly={readOnly} onChange={onChange} focused={j.job_id === focusJob} />
       ))}
     </Panel>
   );
 }
 
-function Tier0Row({ j, readOnly, onChange }: { j: Tier0Job; readOnly: boolean | null; onChange: () => void }) {
+/**
+ * Pilot Mission 1 call-out (docs/V0_3_SPEC.md Sec. 7 and 8): the $0 offline way in, and
+ * the two files an operator's own agent reads to do it.
+ */
+export function OnboardingCallout({ estCpuSeconds }: { estCpuSeconds: number }) {
+  const minutes = Math.round((2 * estCpuSeconds) / 60);
+  return (
+    <div className="callout" data-callout="byoa">
+      <p className="callout-title">Contribute with Your Agent</p>
+      <p className="small">
+        Point your coding agent at <code>{AGENT_DOCS[0]}</code> and <code>{AGENT_DOCS[1]}</code>. The loop is claim → run → validate → replay → submit, all offline:
+        no API key, no archive query, no cost. The replay is the mission's recovery control, so one pass is a run plus a replay
+        {Number.isFinite(minutes) && minutes > 0 ? <span className="num"> (registered estimate 2 × {estCpuSeconds.toFixed(0)} s ≈ {minutes} min)</span> : null}.
+      </p>
+    </div>
+  );
+}
+
+function Tier0Row({ j, readOnly, onChange, focused = false }: { j: Tier0Job; readOnly: boolean | null; onChange: () => void; focused?: boolean }) {
   const [busy, setBusy] = useState<"" | "run" | "replay">("");
   const [run, setRun] = useState<RunResult | null>(null);
   const [rep, setRep] = useState<ReplayResult | null>(null);
@@ -202,14 +268,22 @@ function Tier0Row({ j, readOnly, onChange }: { j: Tier0Job; readOnly: boolean | 
   };
   const gate = tier0Gate(readOnly, j.status, busy !== "");
   const longRun = longRunLabel(j.est_cpu_seconds);
+  const onboarding = j.job_id === ONBOARDING_MISSION_ID;
   return (
-    <article className="job">
+    <article id={`job-${j.job_id}`} className={focused ? "job job-focus" : "job"}>
       <header>
         <span className="rank num">P{j.diagnostic_priority}</span> <b>{j.job_id}</b> <StatusPill status={j.status} />{" "}
         <span className="muted small">EIG = {j.expected_eig_bits.toFixed(1)} bits</span>
+        {onboarding ? (
+          <span className="onboard-pill" data-pill="onboarding" title="Pilot Mission 1: 100% offline, no API spend; run plus replay">
+            {ONBOARDING_PILL}
+          </span>
+        ) : null}
       </header>
       <p>{j.diagnostic_impact}</p>
       <p className="muted small">{j.eig_note}</p>
+      {onboarding ? <OnboardingCallout estCpuSeconds={j.est_cpu_seconds} /> : null}
+      <ContractStrip job={j} />
       <div className="job-stats num">
         <span>cpu ≈ {j.est_cpu_seconds.toFixed(0)} s</span>
         <span>
@@ -232,8 +306,10 @@ function Tier0Row({ j, readOnly, onChange }: { j: Tier0Job; readOnly: boolean | 
         </button>
         {gate.notice ? <span className="ro-notice">{gate.notice}</span> : null}
       </div>
-      {readOnly === true ? <Command text={j.commands.run} /> : null}
-      <Command text={j.commands.replay} />
+      {/* The typed steps above already carry run and replay; the raw strings are a
+          fallback for a server that predates them. */}
+      {!hasTypedSteps(j) && readOnly === true ? <Command text={j.commands.run} /> : null}
+      {hasTypedSteps(j) ? null : <Command text={j.commands.replay} />}
       {err ? <ErrorBox error={err instanceof ApiError ? err : err} /> : null}
       {rep ? (
         <p className={rep.match ? "ok" : "bad"}>

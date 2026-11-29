@@ -7,6 +7,7 @@
 // The merge-policy control and the earth_unreached term note live in merge.ts; the IR source
 // and screen controls live in unwise.ts.
 import type { Channel, DiskProfile, Geometry, RadioMode } from "../api";
+import { LEDGER_FILTER_CONTROL } from "./contributions";
 import { DISK_PROFILE_LABELS } from "./geometry";
 import type { HelpContent } from "./merge";
 
@@ -332,7 +333,7 @@ export function pairFilterCaption(shown: number, total: number, query: string, s
 
 // ---------------------------------------------------------------- audit registry
 /**
- * Every control the four views expose, for the legibility audit test: each must have a
+ * Every control the views expose, for the legibility audit test: each must have a
  * non-empty label, at least one CLI line and a caption function that reacts to its state.
  */
 export const CONTROL_HELP: Record<string, { label: string; help: HelpContent }> = {
@@ -347,5 +348,6 @@ export const CONTROL_HELP: Record<string, { label: string; help: HelpContent }> 
   table_tab: TABLE_TAB_CONTROL,
   ir_floor_view: FLOOR_VIEW_CONTROL,
   queue_tab: QUEUE_TAB_CONTROL,
+  ledger_filter: LEDGER_FILTER_CONTROL,
   radio_pair_filter: PAIR_FILTER_CONTROL,
 };

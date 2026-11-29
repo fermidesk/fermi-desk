@@ -26,7 +26,7 @@ Living design contract for `web/` (the Fermi Paradox Empirical Constraint Desk f
 
 ## 2. Control & Toggle Legibility Standard
 
-Every interactive control added to `Macro Desk`, `Radio`, `Infrared`, or `Action Queue` MUST ship with:
+Every interactive control added to `Macro Desk`, `Radio`, `Infrared`, `Action Queue`, or `Contributions & Provenance` MUST ship with:
 
 1. **Plain-English Label:** Avoid raw snake_case enum strings as the sole visible label (keep the exact API/CLI enum visible in subtle monospace beneath or inside the tooltip for reproducibility).
 2. **1-Line Dynamic Caption:** A concise sentence directly under the control group that updates immediately when the active option changes, stating *what physically changes* and *whether it affects the verified headline*.
@@ -56,6 +56,18 @@ Visualizations replace dense numeric tables with immediate physical intuition us
 | `V7` | Radio Drill-Down | GBT `8.4'` Off-Axis Beam Roll-Off $B(\theta)$ + $d^2$ Attenuation Visual (explaining why the realized `119,947` Gaia DR3 background stars add only `0.00235` bits in the physical mode vs. `0.651` bits flat, beside the `0.0145` / `0.827` synthetic-proxy predictions; EIG bars amber, `illustrative_calibration` inputs in both modes) | **Shipped (`v0.2.3b`)** | Done |
 | `V8` | Infrared Drill-Down | 1D PSF Cross-Section (`1"` galaxy inside `13.69"` Atlas PSF vs. `unWISE`) + 15-Point Contamination Flip Strip (Suazo vs. Zackrisson crossing `LR = 1.0`) | **Shipped (`v0.2.3b`)** | Done |
 | `V9` | Action Queue | BOED Priority Scatter (`Expected EIG Bits` vs. `Effort Hours` with diagonal `bits/hr` contours) | **Shipped (`v0.2.3b`)** | Done |
+| `V10` | Contributions & Provenance | Chronological ledger from `GET /api/board`: board provenance header (`as_of_commit`, `generated_at_utc`, active records, missions closed by the ledger), one card per record with four separate status chips, launch empty state (5-pillar attribution contract + jump to Pilot Mission 1), `503` state naming `fermi-desk queue rebuild`, and the Adversary Hall of Findings | **Shipped (`v0.3.0d`)** | Done |
+| `V11` | Action Queue | Typed job-contract strip on every Tier-1 / Tier-0 job: lane badge, copyable `spec_sha256`, evidence chip, Witnessed Assignment badge (`assignment_sha256` + `drand` round), copyable commands built from typed `cli_steps`, claim-issue link, Pilot Mission 1 `$0 Offline Onboarding` pill + "Contribute with Your Agent" call-out, and `as_of_commit` in the provenance strip | **Shipped (`v0.3.0d`)** | Done |
+
+### Contributions & Provenance and the Typed Queue Contract (Shipped — `v0.3.0d`)
+Rules for `web/src/views/ContributionsView.tsx`, `web/src/components/contract.tsx`, and the contract strip in `QueueView.tsx`:
+- **Chronological only.** Ledger records are listed oldest first, exactly in board order. No rank, ordinal, points, score, per-person total, or leaderboard, and no control that sorts by anything but time. The one filter (`ledger_filter`) hides rows and never reorders them; its `?` popover explains the four orthogonal `v0.3.0-P1` status fields.
+- **Four fields, four chips.** `execution_status`, `scientific_outcome`, `evidence_status`, and `supersession` (the derived, effective state) are always shown as four separate chips (`Run`, `Outcome`, `Checked`, `Standing`), never merged into one verdict. Chip tone is outcome-neutral: a qualified null and a qualified failed screen look the same.
+- **Tier colors stay tier colors.** Lane badges, the witness badge, CRediT badges, the `$0` pill, and status chips are neutral slate. Emerald, cyan, and dashed amber appear in these views only on a real `data_tier` badge; solid amber or red marks an attention or problem state only.
+- **Human author first.** The operator's GitHub login is labeled as the accountable author. Harness / model telemetry is labeled opt-in and self-reported. CRediT roles are labeled as derived from the record's role and tier. An ORCID is linked only when the board supplies a well-formed iD (check character verified).
+- **Commands come from typed fields.** Every copyable `fermi-desk` command is built by `formatCliInvocation` (`web/src/lib/cliInvocation.ts`) from `executable` + `verb` + `args` + `inputs`; an invocation that does not validate is shown as "not rendered", never as text to paste. The desk never executes a rendered command.
+- **No number from memory.** Hall of Findings figures are computed from `GET /api/adversary` and `GET /api/infrared/drilldown`; a missing payload shows a dash.
+- **Links out are opt-in.** GitHub issue and ORCID links are plain anchors (`rel="noopener noreferrer"`), restricted to `github.com/fermidesk/fermi-desk` and `orcid.org`; the page makes no outbound request unless one is clicked.
 
 ---
 

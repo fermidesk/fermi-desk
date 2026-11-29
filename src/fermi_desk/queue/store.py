@@ -214,6 +214,10 @@ JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
         est_cpu_seconds=900.0,
         est_reviewer_minutes=240.0,
         source="docs/V0_3_SPEC.md Sec. 7 (Pilot Mission 2; data/missions/)",
+        # v0.3.0d: the opt-in runner. `--dry-run` is offline; `--fetch` (contributor) and
+        # `--verify-requery` (verifier) query the pinned archives under the Section 5.2
+        # rate-limit discipline. The queue itself never runs it.
+        archival_script="scripts/run_wise_low_latitude.py",
         notes=(
             "Witnessed Tier-1 Data-Lane mission: the cones are drawn by a drand quicknet round "
             "at least 30 minutes after the frozen spec reached main. Never run by the queue; "
