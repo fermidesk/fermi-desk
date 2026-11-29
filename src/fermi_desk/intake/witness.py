@@ -38,12 +38,12 @@ def _require_archival(spec: Phase0MissionSpec) -> None:
 
 
 def _draw(
-    spec: Phase0MissionSpec, attempt_id: str, freeze_sha256: str, round_number: int, rnd: bytes
+    spec: Phase0MissionSpec, assignment_id: str, freeze_sha256: str, round_number: int, rnd: bytes
 ) -> tuple[bytes, ConeDraw]:
     seed = derive_assignment_seed(
         spec.protocol_version,
         spec.job_id,
-        attempt_id,
+        assignment_id,
         bytes.fromhex(freeze_sha256),
         QUICKNET_CHAIN_HASH_BYTES,
         round_number,
@@ -56,7 +56,7 @@ def build_witnessed_assignment(
     *,
     spec: Phase0MissionSpec,
     spec_bytes: bytes,
-    attempt_id: str,
+    assignment_id: str,
     upstream_repo_id: int,
     workflow_run_id: int,
     head_sha: str,
@@ -74,11 +74,11 @@ def build_witnessed_assignment(
     freeze_sha256 = hashlib.sha256(spec_bytes).hexdigest()
     round_number = select_witness_round(server_created_at_utc)
     rnd = verify_quicknet_pulse(pulse, round_number, require_randomness=True)
-    seed, draw = _draw(spec, attempt_id, freeze_sha256, round_number, rnd)
+    seed, draw = _draw(spec, assignment_id, freeze_sha256, round_number, rnd)
     return WitnessedAssignment(
         protocol_version=spec.protocol_version,
         job_id=spec.job_id,
-        attempt_id=attempt_id,
+        assignment_id=assignment_id,
         freeze_sha256=freeze_sha256,
         upstream_repo_id=upstream_repo_id,
         workflow_run_id=workflow_run_id,
@@ -125,7 +125,7 @@ def verify_witnessed_assignment(
         scheme_id=assignment.drand_scheme_id,
         require_randomness=True,
     )
-    seed, draw = _draw(spec, assignment.attempt_id, spec_sha256, expected_round, rnd)
+    seed, draw = _draw(spec, assignment.assignment_id, spec_sha256, expected_round, rnd)
     if not hmac.compare_digest(seed.hex(), assignment.derived_seed_sha256):
         raise WitnessVerificationError("derived_seed_sha256 does not match the 7-field seed")
     if not hmac.compare_digest(draw.pool_sha256, assignment.pool_sha256):

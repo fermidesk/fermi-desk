@@ -1,5 +1,8 @@
 """v0.3.0a (P0-A): strict intake schemas, the complete pre-cut multiset reconciler, the
-qualified-null closing rule, and ``fermi-desk validate --artifact-only <dir>``.
+qualified-null closing rule, and ``fermi-desk validate --artifact-only <dir>``; updated in
+v0.3.0b for rulings v0.3.0-P1 (four orthogonal ledger status fields), P3 (``assignment_id``
+is not ``attempt_id``), P4 (fail-closed ``QUERY_STATUS``) and P5 (release-qualified pinned
+tables, join multiplicity and the science-value multiset digest).
 
 100% offline. Every envelope here is synthetic (built by ``v03_helpers.Bundle``); only the
 drand round-42 pulse inside the Tier-1 witness is real.
@@ -44,9 +47,11 @@ from fermi_desk.intake.paths import check_relative_path
 from fermi_desk.intake.reconcile import (
     check_submission,
     evaluate_controls,
+    join_multiplicity,
     precut_multiset_sha256,
     reconcile_archival_submission,
     require_qualified_null,
+    science_multiset_sha256,
 )
 from fermi_desk.intake.schemas import (
     ArchivalSubmission,
@@ -54,30 +59,42 @@ from fermi_desk.intake.schemas import (
     ControlSummary,
     LedgerRecord,
     Phase0MissionSpec,
+    PinnedTableRef,
     VerifierRequery,
     WitnessedAssignment,
 )
 from v03_helpers import (
+    ALLWISE_TABLE,
+    AUTHORITY_VIOLATIONS,
+    GAIA_DR3_TABLE,
     ROUND_1_RANDOMNESS,
     ROUND_1_SIGNATURE,
+    SCIENCE_COLUMNS,
     Bundle,
+    authority_bundle,
     cone_receipt,
     controls_doc,
     dumps,
+    rows_for,
+    seal_receipt,
     sha256_hex,
     source_ids_for,
     spec_doc,
     verifier_cone,
 )
 
-OUTCOMES = (
+EXECUTION_STATUSES = ("completed", "technical_failure", "audit_pending", "expired", "withdrawn")
+SCIENTIFIC_OUTCOMES = (
     "qualified_null",
     "qualified_failed_screen",
-    "underpowered",
+    "positive_candidate",
     "inconclusive",
-    "technical_failure",
-    "audit_pending",
+    "underpowered",
+    "not_applicable",
 )
+UNFINISHED = ("technical_failure", "expired", "withdrawn")
+FINDINGS = ("qualified_null", "qualified_failed_screen", "positive_candidate")
+QUALIFIED = ("qualified_null", "qualified_failed_screen")
 CONES = ["cone_00", "cone_01", "cone_02"]
 
 
@@ -151,6 +168,8 @@ def test_unknown_fields_are_forbidden_in_every_envelope_document():
         ("epoch", "2016.0"),
         ("coordinate_frame", "galactic"),
         ("pinned_tables", "gaiadr3.gaia_source"),
+        # Ruling v0.3.0-P5: a pinned table is a typed reference, never a bare string.
+        ("pinned_tables", ["gaiadr3.gaia_source"]),
     ],
 )
 def test_spec_json_primitives_are_strict(field, value):
@@ -158,21 +177,92 @@ def test_spec_json_primitives_are_strict(field, value):
         _spec(**{field: value})
 
 
+def _table(service_id: str, table_name: str, release_tag: str) -> dict:
+    return {"service_id": service_id, "table_name": table_name, "release_tag": release_tag}
+
+
 @pytest.mark.parametrize(
-    "table", ["gaia_source", "gaia_source.", ".gaia_source", "GAIADR3.gaia_source", "a.b.c", ""]
+    "ref",
+    [
+        _table("gaia_tap", "gaiadr3.gaia_source", "gaiadr3"),
+        _table("gaia_tap", "gaiadr4.gaia_source", "gaiadr4"),
+        _table("irsa_tap", "allwise_p3as_psd", "allwise_p3as"),
+        _table("irsa_tap", "gaiadr3.gaia_source", "gaiadr3"),  # a schema also works on IRSA
+    ],
+    ids=lambda ref: f"{ref['service_id']}:{ref['table_name']}",
 )
-def test_pinned_tables_must_be_release_qualified(table):
-    template = spec_doc()["adql_template"].replace("gaiadr3.gaia_source", table or "x")
+def test_release_qualified_pinned_tables_are_accepted(ref):
+    parsed = PinnedTableRef.model_validate_json(dumps(ref))
+    assert (parsed.service_id, parsed.table_name, parsed.release_tag) == tuple(ref.values())
+    template = spec_doc()["adql_template"].replace("gaiadr3.gaia_source", ref["table_name"])
+    assert _spec(pinned_tables=[ref], adql_template=template).pinned_tables == [parsed]
+
+
+@pytest.mark.parametrize(
+    ("ref", "match"),
+    [
+        # The bare unversioned name, on every service and under every release label.
+        (_table("gaia_tap", "gaia_source", "gaiadr3"), "only accepted on service 'irsa_tap'"),
+        (_table("irsa_tap", "gaia_source", "gaiadr3"), "must be 'gaiadr3_<rest>'"),
+        (_table("irsa_tap", "gaia_source", "gaia"), "carries no version digit"),
+        # A flat catalog name is an IRSA form only.
+        (_table("gaia_tap", "allwise_p3as_psd", "allwise_p3as"), "only accepted on service"),
+        # The release named must be the release queried: no silent DR3 -> DR4 substitution.
+        (_table("gaia_tap", "gaiadr4.gaia_source", "gaiadr3"), "schema must be the release_tag"),
+        (_table("gaia_tap", "public.gaia_source", "public"), "carries no version digit"),
+        (_table("irsa_tap", "allwise_p3as_psd", "allwise"), "carries no version digit"),
+        (_table("irsa_tap", "allwise_p3as_psd", "neowiser_p1bs"), "must be 'neowiser_p1bs_<rest>'"),
+        (_table("irsa_tap", "allwise_p3as_", "allwise_p3as"), "must be 'allwise_p3as_<rest>'"),
+    ],
+    ids=lambda v: v if isinstance(v, str) else f"{v['service_id']}:{v['table_name']}",
+)
+def test_unversioned_or_mislabelled_pinned_tables_are_rejected(ref, match):
+    with pytest.raises(IntakeSchemaError, match=match):
+        PinnedTableRef.model_validate_json(dumps(ref))
+    template = spec_doc()["adql_template"].replace("gaiadr3.gaia_source", ref["table_name"])
+    with pytest.raises(IntakeSchemaError, match=match):
+        _spec(pinned_tables=[ref], adql_template=template)
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        _table("gaia_tap", "GAIADR3.gaia_source", "gaiadr3"),
+        _table("gaia_tap", "gaiadr3.gaia_source.", "gaiadr3"),
+        _table("gaia_tap", ".gaia_source", "gaiadr3"),
+        _table("gaia_tap", "a1.b.c", "a1"),
+        _table("gaia_tap", "", "gaiadr3"),
+        _table("gaia_tap", "gaiadr3.gaia_source", ""),
+        _table("Gaia TAP", "gaiadr3.gaia_source", "gaiadr3"),
+        _table("gaia_tap", "gaiadr3.gaia_source; DROP TABLE x", "gaiadr3"),
+        {"service_id": "gaia_tap", "table_name": "gaiadr3.gaia_source"},
+        {**_table("gaia_tap", "gaiadr3.gaia_source", "gaiadr3"), "url": "https://example.org"},
+    ],
+    ids=lambda ref: ascii(ref.get("table_name"))[:32] + "/" + ascii(ref.get("release_tag", "-")),
+)
+def test_pinned_table_fields_are_strict(ref):
     with pytest.raises(ValidationError):
-        _spec(pinned_tables=[table], adql_template=template)
+        PinnedTableRef.model_validate_json(dumps(ref))
 
 
 def test_pinned_tables_must_be_used_and_placeholders_must_be_exact():
-    assert _spec(pinned_tables=["gaiadr3.gaia_source"]).pinned_tables == ["gaiadr3.gaia_source"]
-    with pytest.raises(IntakeSchemaError, match="not used by adql_template"):
-        _spec(pinned_tables=["gaiadr3.gaia_source", "gaiadr4.gaia_source"])
+    gaia_dr4 = _table("gaia_tap", "gaiadr4.gaia_source", "gaiadr4")
+    assert [t.table_name for t in _spec().pinned_tables] == ["gaiadr3.gaia_source"]
+    with pytest.raises(IntakeSchemaError, match=r"gaiadr4\.gaia_source is not used"):
+        _spec(pinned_tables=[GAIA_DR3_TABLE, gaia_dr4])
+    with pytest.raises(IntakeSchemaError, match="allwise_p3as_psd is not used"):
+        _spec(pinned_tables=[GAIA_DR3_TABLE, ALLWISE_TABLE])
     with pytest.raises(IntakeSchemaError, match="duplicate pinned table"):
-        _spec(pinned_tables=["gaiadr3.gaia_source", "gaiadr3.gaia_source"])
+        _spec(pinned_tables=[GAIA_DR3_TABLE, GAIA_DR3_TABLE])
+    # The Mission 2 pair (V0_3_SPEC Section 7): Gaia DR3 joined to the flat IRSA AllWISE table.
+    joined = spec_doc()["adql_template"].replace(
+        "FROM gaiadr3.gaia_source", "FROM gaiadr3.gaia_source JOIN allwise_p3as_psd USING (x)"
+    )
+    both = _spec(pinned_tables=[GAIA_DR3_TABLE, ALLWISE_TABLE], adql_template=joined)
+    assert [(t.service_id, t.release_tag) for t in both.pinned_tables] == [
+        ("gaia_tap", "gaiadr3"),
+        ("irsa_tap", "allwise_p3as"),
+    ]
     base = spec_doc()["adql_template"]
     with pytest.raises(IntakeSchemaError, match="radius_deg"):
         _spec(adql_template=base.replace("{radius_deg}", "0.25"))
@@ -186,7 +276,7 @@ def test_spec_tier_rules():
     with pytest.raises(IntakeSchemaError, match="0_compute spec touches no archive"):
         _spec(tier="0_compute", max_cones=1)
     with pytest.raises(IntakeSchemaError, match="0_compute spec touches no archive"):
-        _spec(tier="0_compute", pinned_tables=["gaiadr3.gaia_source"])
+        _spec(tier="0_compute", pinned_tables=[GAIA_DR3_TABLE])
     with pytest.raises(IntakeSchemaError, match="must freeze sky_mask"):
         _spec(sky_mask=None)
     with pytest.raises(IntakeSchemaError, match="max_cones must be between 1 and"):
@@ -270,8 +360,18 @@ def _submission_doc(spec: Phase0MissionSpec, cones=CONES) -> dict:
         "protocol_version": "fermi-desk/v0.3/p0",
         "job_id": spec.job_id,
         "attempt_id": "1",
+        "science_columns": list(SCIENCE_COLUMNS),
         "cones": [cone_receipt(spec, cone_id) for cone_id in cones],
         "control_summary": controls_doc(),
+    }
+
+
+def _verifier_doc(spec: Phase0MissionSpec, submitted: dict) -> dict:
+    return {
+        "protocol_version": "fermi-desk/v0.3/p0",
+        "job_id": spec.job_id,
+        "science_columns": list(submitted["science_columns"]),
+        "cones": [verifier_cone(c) for c in submitted["cones"]],
     }
 
 
@@ -303,18 +403,61 @@ def _submission_doc(spec: Phase0MissionSpec, cones=CONES) -> dict:
 def test_source_ids_must_be_canonical_decimal_ascii_strings(bad_id):
     spec = _spec()
     doc = _submission_doc(spec)
-    doc["cones"][0]["precut_source_ids"][0] = bad_id
+    verifier = _verifier_doc(spec, doc)
+    VerifierRequery.model_validate_json(dumps(verifier))
+    doc["cones"][0]["precut_rows"][0]["source_id"] = bad_id
+    verifier["cones"][0]["precut_rows"][0]["source_id"] = bad_id
     with pytest.raises(ValidationError):
         ArchivalSubmission.model_validate_json(dumps(doc))
     with pytest.raises(ValidationError):
         ArchivalSubmission.model_validate(doc)
-    verifier = {
-        "protocol_version": "fermi-desk/v0.3/p0",
-        "job_id": spec.job_id,
-        "cones": [verifier_cone(c) for c in doc["cones"]],
-    }
     with pytest.raises(ValidationError):
         VerifierRequery.model_validate_json(dumps(verifier))
+
+
+@pytest.mark.parametrize(
+    "bad_cell",
+    [12.5, 12, True, "", "1 2", "12.5\n", "\u00b5as", "x" * 65, ["12.5"]],
+    ids=lambda v: ascii(v)[:20],
+)
+def test_science_cells_are_archive_text_never_json_numbers(bad_cell):
+    """A float cell would pass through an IEEE-754 double and lose its exact spelling."""
+    doc = _submission_doc(_spec())
+    ArchivalSubmission.model_validate_json(dumps(doc))
+    doc["cones"][0]["precut_rows"][0]["science_values"][0] = bad_cell
+    with pytest.raises(ValidationError):
+        ArchivalSubmission.model_validate_json(dumps(doc))
+
+
+def test_every_row_carries_exactly_one_cell_per_science_column():
+    spec = _spec()
+    doc = _submission_doc(spec)
+    doc["cones"][1]["precut_rows"][2]["science_values"].append("1.0")
+    with pytest.raises(IntakeSchemaError, match=r"3 science value\(s\) for 2 column"):
+        ArchivalSubmission.model_validate_json(dumps(doc))
+    doc = _submission_doc(spec)
+    doc["science_columns"] = ["phot_g_mean_mag"]
+    with pytest.raises(IntakeSchemaError, match=r"2 science value\(s\) for 1 column"):
+        ArchivalSubmission.model_validate_json(dumps(doc))
+    doc = _submission_doc(spec)
+    doc["science_columns"] = ["parallax", "parallax"]
+    with pytest.raises(IntakeSchemaError, match="duplicate submission science column"):
+        ArchivalSubmission.model_validate_json(dumps(doc))
+    verifier = _verifier_doc(spec, _submission_doc(spec))
+    verifier["cones"][0]["precut_rows"][0]["science_values"].pop()
+    with pytest.raises(IntakeSchemaError, match="verifier cone cone_00"):
+        VerifierRequery.model_validate_json(dumps(verifier))
+    for bad_column in ("Parallax", "1x", "ra dec", ""):
+        doc = _submission_doc(spec)
+        doc["science_columns"][0] = bad_column
+        with pytest.raises(ValidationError):
+            ArchivalSubmission.model_validate_json(dumps(doc))
+    # An empty cell is a value in its own right and survives as null.
+    doc = _submission_doc(spec)
+    cells = [row["science_values"][1] for cone in doc["cones"] for row in cone["precut_rows"]]
+    assert None in cells and any(cell is not None for cell in cells)
+    parsed = ArchivalSubmission.model_validate_json(dumps(doc))
+    assert [r.science_values[1] for c in parsed.cones for r in c.precut_rows] == cells
 
 
 def test_source_ids_survive_above_2_to_53_exactly_as_strings():
@@ -323,8 +466,8 @@ def test_source_ids_survive_above_2_to_53_exactly_as_strings():
     ids = ["0", "9007199254740993", "18446744073709551615"]  # 2**53 + 1 and 2**64 - 1
     doc["cones"][0] = cone_receipt(spec, "cone_00", ids)
     parsed = ArchivalSubmission.model_validate_json(dumps(doc))
-    assert parsed.cones[0].precut_source_ids == ids
-    assert all(type(i) is str for i in parsed.cones[0].precut_source_ids)
+    assert parsed.cones[0].source_ids() == ids
+    assert all(type(i) is str for i in parsed.cones[0].source_ids())
     assert float(9007199254740993) == float(9007199254740992)  # what a double would do to it
     # The raw JSON integer form is refused before it can be rounded.
     raw = dumps(doc).replace(b'"9007199254740993"', b"9007199254740993")
@@ -343,7 +486,10 @@ def _ledger_doc(**overrides) -> dict:
         "code_git_sha": "ab" * 20,
         "spec_sha256": "cd" * 32,
         "assignment_sha256": None,
-        "outcome": "qualified_null",
+        "execution_status": "completed",
+        "scientific_outcome": "qualified_null",
+        "evidence_status": "offline_replayed",
+        "supersession": "active",
         "qualified_null_controls_passed": True,
         "closes_job": True,
         "artifact_inventory": [
@@ -356,30 +502,185 @@ def _ledger_doc(**overrides) -> dict:
     return doc
 
 
-@pytest.mark.parametrize("outcome", OUTCOMES)
+def _ledger(**overrides) -> LedgerRecord:
+    return LedgerRecord.model_validate_json(dumps(_ledger_doc(**overrides)))
+
+
+def test_ledger_record_has_four_orthogonal_status_fields_and_no_collapsed_outcome():
+    record = _ledger()
+    assert (
+        record.execution_status,
+        record.scientific_outcome,
+        record.evidence_status,
+        record.supersession,
+    ) == ("completed", "qualified_null", "offline_replayed", "active")
+    assert "outcome" not in LedgerRecord.model_fields
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        _ledger(outcome="qualified_null")  # the v0.3.0a field is gone, not aliased
+    for field in ("execution_status", "scientific_outcome", "evidence_status", "supersession"):
+        doc = _ledger_doc()
+        del doc[field]
+        with pytest.raises(ValidationError, match=field):
+            LedgerRecord.model_validate_json(dumps(doc))
+
+
+@pytest.mark.parametrize("supersession", ["active", "superseded_by:rec-0002"])
 @pytest.mark.parametrize("controls_passed", [True, False])
-def test_only_a_controls_passed_qualified_null_may_close_a_job(outcome, controls_passed):
+@pytest.mark.parametrize("scientific_outcome", SCIENTIFIC_OUTCOMES)
+@pytest.mark.parametrize("execution_status", EXECUTION_STATUSES)
+def test_closes_job_needs_all_four_conditions(
+    execution_status, scientific_outcome, controls_passed, supersession
+):
+    """Ruling v0.3.0-P1, over the full 5 x 6 x 2 x 2 grid: exactly one combination closes."""
     doc = _ledger_doc(
-        outcome=outcome, qualified_null_controls_passed=controls_passed, closes_job=True
+        execution_status=execution_status,
+        scientific_outcome=scientific_outcome,
+        qualified_null_controls_passed=controls_passed,
+        supersession=supersession,
+        closes_job=True,
     )
-    if outcome == "qualified_null" and controls_passed:
+    may_close = (
+        execution_status == "completed"
+        and scientific_outcome == "qualified_null"
+        and controls_passed
+        and supersession == "active"
+    )
+    if may_close:
         assert LedgerRecord.model_validate_json(dumps(doc)).closes_job is True
     else:
         with pytest.raises(ClosingRuleError):
             LedgerRecord.model_validate_json(dumps(doc))
 
 
-@pytest.mark.parametrize("outcome", OUTCOMES)
-def test_every_outcome_can_be_recorded_without_closing(outcome):
-    qualified = outcome in ("qualified_null", "qualified_failed_screen")
-    doc = _ledger_doc(outcome=outcome, qualified_null_controls_passed=qualified, closes_job=False)
-    record = LedgerRecord.model_validate_json(dumps(doc))
-    assert record.outcome == outcome and record.closes_job is False
-    if qualified:  # a "qualified" outcome is a contradiction without passing controls
-        with pytest.raises(ClosingRuleError, match="qualified outcome"):
-            LedgerRecord.model_validate_json(
-                dumps({**doc, "qualified_null_controls_passed": False})
-            )
+@pytest.mark.parametrize("scientific_outcome", SCIENTIFIC_OUTCOMES)
+@pytest.mark.parametrize("execution_status", EXECUTION_STATUSES)
+def test_an_unfinished_run_cannot_report_a_scientific_finding(execution_status, scientific_outcome):
+    """technical_failure / expired / withdrawn admit only the three non-finding outcomes."""
+    doc = _ledger_doc(
+        execution_status=execution_status,
+        scientific_outcome=scientific_outcome,
+        qualified_null_controls_passed=scientific_outcome in QUALIFIED,
+        closes_job=False,
+    )
+    if execution_status in UNFINISHED and scientific_outcome in FINDINGS:
+        with pytest.raises(ClosingRuleError, match="did not complete"):
+            LedgerRecord.model_validate_json(dumps(doc))
+    else:
+        record = LedgerRecord.model_validate_json(dumps(doc))
+        assert record.closes_job is False
+        assert (record.execution_status, record.scientific_outcome) == (
+            execution_status,
+            scientific_outcome,
+        )
+
+
+@pytest.mark.parametrize("scientific_outcome", QUALIFIED)
+def test_a_qualified_outcome_requires_passing_controls(scientific_outcome):
+    with pytest.raises(ClosingRuleError, match="qualified outcome"):
+        _ledger(
+            scientific_outcome=scientific_outcome,
+            qualified_null_controls_passed=False,
+            closes_job=False,
+        )
+
+
+def test_an_audit_pending_qualified_null_is_recorded_but_does_not_close():
+    """The four fields are independent: the finding stands while the archive audit is open."""
+    record = _ledger(execution_status="audit_pending", closes_job=False)
+    assert record.scientific_outcome == "qualified_null" and record.closes_job is False
+    with pytest.raises(ClosingRuleError, match="execution_status 'completed'"):
+        _ledger(execution_status="audit_pending", closes_job=True)
+    # A superseded or corrected record is history: it can never be the one that closes a job.
+    for supersession in ("superseded_by:rec-0002", "corrected_by:rec-0002"):
+        assert _ledger(supersession=supersession, closes_job=False).supersession == supersession
+        with pytest.raises(ClosingRuleError, match="supersession 'active'"):
+            _ledger(supersession=supersession, closes_job=True)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "offline_replayed",
+        "independently_retrieved",
+        "independent_confirmation",
+        "archive_drift",
+        "archive_audited(0/1)",
+        "archive_audited(0/8)",
+        "archive_audited(3/8)",
+        "archive_audited(8/8)",
+        "archive_audited(999999/999999)",
+    ],
+)
+def test_evidence_status_accepts_the_fixed_labels_and_bounded_audit_coverage(value):
+    assert _ledger(evidence_status=value).evidence_status == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "archive_audited(9/8)",  # k > K
+        "archive_audited(0/0)",  # K >= 1
+        "archive_audited(1/0)",
+        "archive_audited(-1/8)",
+        "archive_audited(08/8)",  # one canonical spelling per coverage
+        "archive_audited(8/08)",
+        "archive_audited(8 / 8)",
+        "archive_audited(8/8) ",
+        " archive_audited(8/8)",
+        "archive_audited(8/8)\n",
+        "archive_audited(8)",
+        "archive_audited(/8)",
+        "archive_audited(8/)",
+        "archive_audited(1.0/8)",
+        "archive_audited(1e0/8)",
+        "archive_audited(\u0663/\u0668)",  # Arabic-Indic digits
+        "archive_audited(1000000/1000000)",
+        "archive_audited",
+        "ARCHIVE_AUDITED(8/8)",
+        "archive_audited(8/8)(8/8)",
+        "audited",
+        "verified",
+        "",
+        None,
+        8,
+    ],
+    ids=lambda v: ascii(v)[:34],
+)
+def test_evidence_status_rejects_malformed_or_impossible_audit_coverage(value):
+    with pytest.raises(ValidationError):
+        _ledger(evidence_status=value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "superseded_by:",
+        "corrected_by:",
+        "superseded_by",
+        "replaced_by:rec-0002",
+        "superseded_by:rec-0002 ",
+        "superseded_by: rec-0002",
+        "superseded_by:rec-0002\n",
+        "superseded_by:../rec",
+        "superseded_by:rec/0002",
+        "superseded_by:Rec-0002",  # not a record id that can exist under ledger/
+        "superseded_by:rec.0002",
+        "superseded_by:" + "r" * 97,
+        "superseded_by:rec-0002,corrected_by:rec-0003",
+        "Active",
+        "",
+        None,
+    ],
+    ids=lambda v: ascii(v)[:34],
+)
+def test_supersession_must_be_active_or_name_one_record(value):
+    with pytest.raises(ValidationError):
+        _ledger(supersession=value, closes_job=False)
+
+
+def test_supersession_cannot_name_the_record_itself():
+    with pytest.raises(IntakeSchemaError, match="cannot name the record itself"):
+        _ledger(supersession="corrected_by:rec-0001", closes_job=False)
 
 
 @pytest.mark.parametrize(
@@ -388,8 +689,13 @@ def test_every_outcome_can_be_recorded_without_closing(outcome):
         ("closes_job", 1),
         ("closes_job", "true"),
         ("qualified_null_controls_passed", 0),
-        ("outcome", "positive_candidate"),
-        ("outcome", "QUALIFIED_NULL"),
+        ("execution_status", "audit_passed"),
+        ("execution_status", "COMPLETED"),
+        ("execution_status", "qualified_null"),  # an outcome is not an execution status
+        ("scientific_outcome", "technical_failure"),  # and the reverse
+        ("scientific_outcome", "audit_pending"),
+        ("scientific_outcome", "QUALIFIED_NULL"),
+        ("scientific_outcome", None),
         ("operator", "has space"),
         ("code_git_sha", "abc123"),
         ("spec_sha256", "CD" * 32),
@@ -439,16 +745,26 @@ class Recon:
     def __init__(self) -> None:
         self.spec = _spec()
         self.submitted = _submission_doc(self.spec)
-        self.verifier = {
-            "protocol_version": "fermi-desk/v0.3/p0",
-            "job_id": self.spec.job_id,
-            "cones": [verifier_cone(c) for c in self.submitted["cones"]],
-        }
+        self.verifier = _verifier_doc(self.spec, self.submitted)
 
     def resubmit(self, index: int, ids: list[str]) -> None:
         """Replace one submitted cone with a fully self-consistent receipt for ``ids``."""
         cone_id = self.submitted["cones"][index]["cone_id"]
         self.submitted["cones"][index] = cone_receipt(self.spec, cone_id, ids)
+
+    def requery(self, index: int, ids: list[str]) -> None:
+        """Make the verifier's complete re-query of one cone return ``ids``."""
+        self.verifier["cones"][index].update(
+            count_star=len(ids), declared_row_count=len(ids), precut_rows=rows_for(ids)
+        )
+
+    def check_alone(self) -> tuple:
+        """What the submission looks like with no verifier: its own self-consistency."""
+        return check_submission(
+            ArchivalSubmission.model_validate_json(dumps(self.submitted)),
+            assigned_cones=CONES,
+            spec=self.spec,
+        )
 
     def run(self, assigned=CONES):
         return reconcile_archival_submission(
@@ -466,6 +782,7 @@ def test_reconciler_passes_an_identical_complete_requery():
     assert report.classification == "qualified" and report.qualified_null_eligible
     assert report.findings == ()
     assert report.multiset_reconciled and report.submitted_transport_complete
+    assert report.science_values_reconciled and report.verifier_transport_complete
     assert report.n_rows_submitted == report.n_rows_verifier == 15
     require_qualified_null(report)
 
@@ -477,12 +794,7 @@ def test_reconciler_catches_an_omitted_control_star():
     control_star = ids[2]
     recon.resubmit(1, [i for i in ids if i != control_star])
     report = recon.run()
-    assert (
-        check_submission(
-            ArchivalSubmission.model_validate_json(dumps(recon.submitted)), assigned_cones=CONES
-        )
-        == ()
-    )  # nothing looks wrong from the submission alone
+    assert recon.check_alone() == ()  # nothing looks wrong from the submission alone
     assert report.classification == "multiset_mismatch"
     assert not report.qualified_null_eligible
     omitted = [f for f in report.findings if f.code == "omitted_source"]
@@ -516,7 +828,7 @@ def test_reconciler_compares_multisets_not_sets_and_per_cone_not_globally():
     recon = Recon()
     a, b = source_ids_for("cone_00")[:2]
     recon.resubmit(0, [a, a, b])
-    recon.verifier["cones"][0].update(count_star=3, precut_source_ids=[a, b, b])
+    recon.requery(0, [a, b, b])
     report = recon.run()
     assert report.classification == "multiset_mismatch"
     assert {"omitted_source", "unexpected_source"} <= set(report.codes())
@@ -534,24 +846,77 @@ def test_reconciler_compares_multisets_not_sets_and_per_cone_not_globally():
     ]
 
 
+# ------------------------------------------ transport: QUERY_STATUS (ruling v0.3.0-P4)
+OK_BOTH = {"query_status_leading": "OK", "query_status_trailing": "OK"}
+OK_LEADING = {"query_status_leading": "OK", "query_status_trailing": None}
+OK_TRAILING = {"query_status_leading": None, "query_status_trailing": "OK"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        OK_LEADING,  # what a complete TAP reply looks like: no trailing status at all
+        OK_BOTH,
+        OK_TRAILING,
+        {"maxrec": 6},  # COUNT(*) + 1: the smallest cap that proves there was no overflow
+        {"maxrec": 2000},
+        {"maxrec": None},
+    ],
+    ids=lambda v: str(v)[:60],
+)
+def test_transport_passes_with_one_explicit_ok_and_a_provably_untruncated_reply(change):
+    recon = Recon()
+    for side in (recon.submitted, recon.verifier):
+        side["cones"][1].update(change)
+    report = recon.run()
+    assert report.findings == () and report.classification == "qualified"
+    assert report.submitted_transport_complete and report.verifier_transport_complete
+
+
 @pytest.mark.parametrize(
     ("change", "expected_code"),
     [
+        # (a) at least one explicit OK.
+        (
+            {"query_status_leading": None, "query_status_trailing": None},
+            "submitted_missing_query_status",
+        ),
+        # (b) every status present, before or after the table, must be OK.
         ({"query_status_trailing": "OVERFLOW"}, "submitted_overflow"),
         ({"query_status_leading": "OVERFLOW"}, "submitted_overflow"),
-        ({"query_status_trailing": None}, "submitted_missing_query_status"),
-        ({"query_status_leading": None}, "submitted_missing_query_status"),
+        (
+            {"query_status_leading": "OVERFLOW", "query_status_trailing": None},
+            "submitted_overflow",
+        ),
+        (
+            {"query_status_leading": None, "query_status_trailing": "OVERFLOW"},
+            "submitted_overflow",
+        ),
         ({"query_status_trailing": "ERROR"}, "submitted_query_error"),
         ({"query_status_leading": "ERROR"}, "submitted_query_error"),
+        (
+            {"query_status_leading": "ERROR", "query_status_trailing": "OK"},
+            "submitted_query_error",
+        ),
         ({"query_status_trailing": "ok"}, "submitted_query_error"),
+        ({"query_status_leading": "Ok"}, "submitted_query_error"),
+        ({"query_status_trailing": "OK "}, "submitted_query_error"),
+        ({"query_status_trailing": "PARTIAL"}, "submitted_query_error"),
+        ({"query_status_leading": "overflow"}, "submitted_query_error"),
+        # (c) the VOTable stream closed cleanly.
+        ({"votable_complete": False}, "submitted_votable_incomplete"),
+        # (d) declared rows == COUNT(*) == decoded rows, and MAXREC >= COUNT(*) + 1 or unset.
         ({"count_star": 6}, "submitted_row_count_mismatch"),
         ({"count_star": 4}, "submitted_row_count_mismatch"),
+        ({"declared_row_count": 6}, "submitted_row_count_mismatch"),
+        ({"declared_row_count": 4}, "submitted_row_count_mismatch"),
+        ({"count_star": 6, "declared_row_count": 6}, "submitted_row_count_mismatch"),
+        ({"maxrec": 5}, "submitted_maxrec_too_small"),  # exactly full: overflow is undecidable
+        ({"maxrec": 1}, "submitted_maxrec_too_small"),
     ],
-    ids=lambda v: str(v)[:44],
+    ids=lambda v: str(v)[:60],
 )
-def test_reconciler_fails_closed_on_overflow_missing_status_and_truncated_rows(
-    change, expected_code
-):
+def test_transport_fails_closed_on_every_incomplete_or_unprovable_reply(change, expected_code):
     recon = Recon()
     recon.submitted["cones"][1].update(change)
     report = recon.run()
@@ -559,20 +924,63 @@ def test_reconciler_fails_closed_on_overflow_missing_status_and_truncated_rows(
     assert report.classification == "technical_failure"
     assert not report.submitted_transport_complete and not report.qualified_null_eligible
     assert [f.cone_id for f in report.findings if f.code == expected_code] == ["cone_01"]
+    with pytest.raises(ReconciliationError, match="technical_failure"):
+        require_qualified_null(report)
 
 
-def test_reconciler_requires_the_status_keys_to_be_present_at_all():
-    doc = Recon().submitted
-    del doc["cones"][0]["query_status_trailing"]
-    with pytest.raises(ValidationError, match="query_status_trailing"):
-        ArchivalSubmission.model_validate_json(dumps(doc))
+def test_a_single_ok_never_outvotes_a_bad_status_elsewhere_in_the_reply():
+    """The relaxed rule drops the demand for two OKs; it does not tolerate one bad status."""
+    recon = Recon()
+    recon.submitted["cones"][0].update(query_status_leading="OK", query_status_trailing="OVERFLOW")
+    recon.submitted["cones"][2].update(query_status_leading="OVERFLOW", query_status_trailing="OK")
+    report = recon.run()
+    assert [(f.code, f.cone_id) for f in report.findings] == [
+        ("submitted_overflow", "cone_00"),
+        ("submitted_overflow", "cone_02"),
+    ]
+    assert "trailing" in report.findings[0].detail and "leading" in report.findings[1].detail
+
+
+def test_reconciler_requires_the_transport_keys_to_be_present_at_all():
+    for key in (
+        "query_status_leading",
+        "query_status_trailing",
+        "votable_complete",
+        "declared_row_count",
+        "maxrec",
+        "count_star",
+    ):
+        doc = Recon().submitted
+        del doc["cones"][0][key]
+        with pytest.raises(ValidationError, match=key):
+            ArchivalSubmission.model_validate_json(dumps(doc))
+    for field, value in (
+        ("votable_complete", 1),
+        ("votable_complete", "true"),
+        ("maxrec", 0),
+        ("maxrec", -1),
+        ("maxrec", "2000"),
+        ("declared_row_count", -1),
+        ("declared_row_count", 5.0),
+    ):
+        doc = Recon().submitted
+        doc["cones"][0][field] = value
+        with pytest.raises(ValidationError):
+            ArchivalSubmission.model_validate_json(dumps(doc))
 
 
 def test_reconciler_flags_an_incomplete_verifier_requery_as_audit_incomplete():
     for change, expected_code in (
         ({"query_status_trailing": "OVERFLOW"}, "verifier_overflow"),
-        ({"query_status_trailing": None}, "verifier_missing_query_status"),
+        (
+            {"query_status_leading": None, "query_status_trailing": None},
+            "verifier_missing_query_status",
+        ),
+        ({"query_status_leading": "ERROR"}, "verifier_query_error"),
+        ({"votable_complete": False}, "verifier_votable_incomplete"),
         ({"count_star": 9}, "verifier_row_count_mismatch"),
+        ({"declared_row_count": 9}, "verifier_row_count_mismatch"),
+        ({"maxrec": 5}, "verifier_maxrec_too_small"),
     ):
         recon = Recon()
         recon.verifier["cones"][0].update(change)
@@ -589,7 +997,7 @@ def test_reconciler_flags_an_incomplete_verifier_requery_as_audit_incomplete():
 def test_reconciler_requires_a_receipt_for_every_assigned_cone_including_empty_ones():
     recon = Recon()
     recon.resubmit(1, [])
-    recon.verifier["cones"][1].update(count_star=0, precut_source_ids=[])
+    recon.requery(1, [])
     assert recon.run().classification == "qualified"  # an empty field is a result, with a receipt
     recon = Recon()
     recon.submitted["cones"].pop(1)
@@ -638,6 +1046,217 @@ def test_precut_multiset_digest_ignores_order_and_preserves_duplicates():
         + b"".join(len(i).to_bytes(4, "big") + i for i in (b"4", b"30", b"200"))
     ).hexdigest()
     assert base == by_hand
+
+
+# ----------------------- join multiplicity and science values (ruling v0.3.0-P5)
+def _frame(raw: bytes) -> bytes:
+    return len(raw).to_bytes(4, "big") + raw
+
+
+def test_science_multiset_digest_is_canonical_and_binds_every_field():
+    columns = ["g", "plx"]
+    rows = [("30", ["1.5", None]), ("4", ["2.5", "7"]), ("30", ["1.5", "9"])]
+    base = science_multiset_sha256("cone_00", columns, rows)
+    assert science_multiset_sha256("cone_00", columns, rows[::-1]) == base  # order-free
+    assert science_multiset_sha256("cone_00", columns, [rows[1], rows[2], rows[0]]) == base
+    changed = [
+        ("cone_01", columns, rows),
+        ("cone_00", ["g", "pm"], rows),
+        ("cone_00", columns[::-1], rows),
+        ("cone_00", columns, rows[:2]),  # a dropped row
+        ("cone_00", columns, [*rows, rows[0]]),  # a duplicated row: duplicates are preserved
+        ("cone_00", columns, [("30", ["1.50", None]), *rows[1:]]),  # exact archive text
+        ("cone_00", columns, [("30", [None, "1.5"]), *rows[1:]]),  # a value moved between cells
+        ("cone_00", columns, [("30", ["1.5", "0"]), *rows[1:]]),  # an empty cell filled in
+        ("cone_00", columns, [("31", ["1.5", None]), *rows[1:]]),  # same values, other source
+        ("cone_00", columns, [("30", ["2.5", "7"]), ("4", ["1.5", None]), rows[2]]),  # swapped
+    ]
+    digests = {science_multiset_sha256(*args) for args in changed}
+    assert len(digests) == len(changed) and base not in digests
+    # The documented preimage, written out by hand. Rows sort by numeric id, then by cells.
+    tag = b"fermi-desk/v0.3/p0/science-multiset"
+    by_hand = hashlib.sha256(
+        _frame(tag)
+        + _frame(b"cone_00")
+        + (2).to_bytes(4, "big")
+        + _frame(b"g")
+        + _frame(b"plx")
+        + (3).to_bytes(4, "big")
+        + (_frame(b"4") + b"\x01" + _frame(b"2.5") + b"\x01" + _frame(b"7"))
+        + (_frame(b"30") + b"\x01" + _frame(b"1.5") + b"\x00")
+        + (_frame(b"30") + b"\x01" + _frame(b"1.5") + b"\x01" + _frame(b"9"))
+    ).hexdigest()
+    assert base == by_hand
+    # No science columns at all still binds cone, membership and multiplicity.
+    assert science_multiset_sha256("cone_00", [], [("4", []), ("4", [])]) != (
+        science_multiset_sha256("cone_00", [], [("4", [])])
+    )
+    with pytest.raises(ReconciliationError, match=r"1 science value\(s\) for 2 column"):
+        science_multiset_sha256("cone_00", columns, [("4", ["1"])])
+
+
+def test_reconciler_catches_tampered_science_values_on_identical_source_ids():
+    """Same ids, same row counts, same membership digest: only the science values differ."""
+    recon = Recon()
+    honest = copy.deepcopy(recon.submitted["cones"][1])
+    victim = recon.submitted["cones"][1]["precut_rows"][2]
+    assert victim["science_values"][0] != "9.9999"
+    victim["science_values"][0] = "9.9999"  # a reported magnitude, edited
+    # Left as it is, the receipt contradicts its own declared digest.
+    assert [f.code for f in recon.check_alone()] == ["submitted_science_digest_mismatch"]
+    # Re-sealed, as a contributor rewriting their own submission would, it is self-consistent,
+    seal_receipt(recon.submitted["cones"][1])
+    tampered = recon.submitted["cones"][1]
+    assert recon.check_alone() == ()
+    assert tampered["precut_multiset_sha256"] == honest["precut_multiset_sha256"]
+    assert tampered["join_multiplicity"] == honest["join_multiplicity"]
+    assert tampered["count_star"] == honest["count_star"]
+    assert tampered["science_multiset_sha256"] != honest["science_multiset_sha256"]
+    # and only the independent complete re-query exposes it.
+    report = recon.run()
+    assert report.codes() == ("science_value_mismatch",)
+    assert report.findings[0].cone_id == "cone_01"
+    assert victim["source_id"] in report.findings[0].detail
+    assert report.multiset_reconciled and not report.science_values_reconciled
+    assert report.classification == "multiset_mismatch" and not report.qualified_null_eligible
+    with pytest.raises(ReconciliationError, match="multiset_mismatch"):
+        require_qualified_null(report)
+
+
+@pytest.mark.parametrize(
+    ("row", "column", "value"),
+    [
+        (0, 0, None),  # a value blanked
+        (3, 1, "1.234"),  # an empty cell filled in (row 3 of cone_00 has no parallax)
+        (1, 1, "0"),
+        (2, 0, "1E1"),
+    ],
+)
+def test_science_reconciliation_is_exact_per_cell(row, column, value):
+    recon = Recon()
+    cells = recon.submitted["cones"][0]["precut_rows"][row]["science_values"]
+    assert cells[column] != value
+    cells[column] = value
+    seal_receipt(recon.submitted["cones"][0])
+    report = recon.run()
+    assert report.codes() == ("science_value_mismatch",)
+    assert recon.submitted["cones"][0]["precut_rows"][row]["source_id"] in report.findings[0].detail
+
+
+def test_science_reconciliation_compares_archive_text_not_parsed_numbers():
+    """``12.5`` and ``12.50`` are the same number and different cells: a respelling is a
+    difference the verifier must explain, never something the reconciler normalises away."""
+    recon = Recon()
+    cells = recon.submitted["cones"][2]["precut_rows"][0]["science_values"]
+    cells[0] = cells[0] + "0"
+    seal_receipt(recon.submitted["cones"][2])
+    assert recon.run().codes() == ("science_value_mismatch",)
+
+
+def test_science_values_belong_to_their_source_and_row_order_is_irrelevant():
+    # Swapping the cells of two sources keeps the cone's bag of values and breaks both rows.
+    recon = Recon()
+    rows = recon.submitted["cones"][0]["precut_rows"]
+    assert rows[0]["science_values"] != rows[1]["science_values"]
+    rows[0]["science_values"], rows[1]["science_values"] = (
+        rows[1]["science_values"],
+        rows[0]["science_values"],
+    )
+    seal_receipt(recon.submitted["cones"][0])
+    report = recon.run()
+    assert report.codes() == ("science_value_mismatch",)
+    assert rows[0]["source_id"] in report.findings[0].detail
+    assert rows[1]["source_id"] in report.findings[0].detail
+    assert "2 source id(s)" in report.findings[0].detail
+    # The archive may return the same rows in another order: that is not a difference.
+    recon = Recon()
+    for cone in recon.verifier["cones"]:
+        cone["precut_rows"].reverse()
+    assert recon.run().findings == ()
+
+
+def test_science_columns_must_agree_before_values_are_compared():
+    for columns in (SCIENCE_COLUMNS[::-1], ["phot_g_mean_mag", "ruwe"]):
+        recon = Recon()
+        recon.verifier["science_columns"] = columns
+        report = recon.run()
+        assert report.codes() == ("science_columns_mismatch",)
+        assert report.findings[0].cone_id is None
+        assert not report.science_values_reconciled
+        assert report.classification == "multiset_mismatch"
+
+
+def test_reconciler_catches_dropped_and_duplicated_join_rows():
+    a, b, c = source_ids_for("cone_00")[:3]
+    # The archive join returns two rows for `a`; the submission keeps one. Nothing is wrong
+    # with the submission on its own, and the set of source ids is unchanged.
+    recon = Recon()
+    recon.requery(0, [a, a, b, c])
+    recon.resubmit(0, [a, b, c])
+    assert recon.check_alone() == ()
+    report = recon.run()
+    assert {"join_multiplicity_mismatch", "omitted_source"} <= set(report.codes())
+    finding = next(f for f in report.findings if f.code == "join_multiplicity_mismatch")
+    assert finding.cone_id == "cone_00" and f"{a} (submitted 1, archive 2)" in finding.detail
+    assert report.classification == "multiset_mismatch" and not report.multiset_reconciled
+    # A duplicated join row is caught the same way, in the other direction.
+    recon = Recon()
+    recon.requery(0, [a, b, c])
+    recon.resubmit(0, [a, a, b, c])
+    report = recon.run()
+    assert {"join_multiplicity_mismatch", "unexpected_source"} <= set(report.codes())
+    finding = next(f for f in report.findings if f.code == "join_multiplicity_mismatch")
+    assert f"{a} (submitted 2, archive 1)" in finding.detail
+    # One duplicate moved from `a` to `b`: COUNT(*) agrees, the id sets agree, and even the
+    # two declared multiplicity histograms agree. The per-source counts do not.
+    recon = Recon()
+    recon.requery(0, [a, a, b, c])
+    recon.resubmit(0, [a, b, b, c])
+    assert recon.submitted["cones"][0]["join_multiplicity"] == {"1": 2, "2": 1}
+    assert join_multiplicity([a, a, b, c]) == {"1": 2, "2": 1}
+    report = recon.run()
+    assert "count_star_mismatch" not in report.codes()
+    finding = next(f for f in report.findings if f.code == "join_multiplicity_mismatch")
+    assert f"{a} (submitted 1, archive 2)" in finding.detail
+    assert f"{b} (submitted 2, archive 1)" in finding.detail
+    assert report.classification == "multiset_mismatch"
+    # Identical multiplicities on both sides reconcile.
+    recon = Recon()
+    recon.requery(0, [a, a, b, c])
+    recon.resubmit(0, [a, a, b, c])
+    assert recon.run().findings == ()
+
+
+def test_declared_join_multiplicity_and_distinct_count_must_match_the_rows():
+    a, b = source_ids_for("cone_00")[:2]
+    assert join_multiplicity([]) == {}
+    assert join_multiplicity([a, a, a, b]) == {"1": 1, "3": 1}
+
+    def recon_with(**change) -> Recon:
+        recon = Recon()
+        recon.resubmit(0, [a, a, a, b])
+        recon.submitted["cones"][0].update(change)
+        return recon
+
+    receipt = recon_with().submitted["cones"][0]
+    assert receipt["n_distinct_sources"] == 2 and receipt["join_multiplicity"] == {"1": 1, "3": 1}
+    assert recon_with().check_alone() == ()
+    for change in (
+        {"n_distinct_sources": 4},
+        {"n_distinct_sources": 1},
+        {"join_multiplicity": {"1": 4}},
+        {"join_multiplicity": {"1": 2}},
+        {"join_multiplicity": {}},
+        {"join_multiplicity": {"1": 1, "2": 1, "3": 1}},
+    ):
+        codes = [f.code for f in recon_with(**change).check_alone()]
+        assert codes == ["submitted_join_multiplicity_mismatch"], change
+        assert recon_with(**change).run().classification == "technical_failure"
+    for bad in ({"0": 1}, {"01": 1}, {"-1": 1}, {"1.0": 1}, {"x": 1}, {"100000": 1}, {"1": 0}):
+        with pytest.raises(ValidationError):
+            ArchivalSubmission.model_validate_json(
+                dumps(recon_with(join_multiplicity=bad).submitted)
+            )
 
 
 # -------------------------------------------------------- qualified-null control criteria
@@ -886,7 +1505,24 @@ def test_artifact_only_passes_a_valid_bundle_and_writes_nothing(tier, tmp_path, 
     assert {s["status"] for s in doc["stages"]} == {"pass"}
     n_files = 5 if tier == "1_archival" else 4
     assert doc["n_files"] == doc["n_consumed"] == n_files == len(bundle.files)
-    assert doc["tier"] == tier and doc["outcome"] == "qualified_null" and doc["closes_job"] is True
+    # Ruling v0.3.0-P6: a contributor declares no audit credit, and only a Tier-0 offline
+    # replay may close a job from a contributor submission.
+    evidence = "archive_audited(0/4)" if tier == "1_archival" else "offline_replayed"
+    assert doc["tier"] == tier and doc["closes_job"] is (tier == "0_compute")
+    assert (
+        doc["execution_status"],
+        doc["scientific_outcome"],
+        doc["evidence_status"],
+        doc["supersession"],
+    ) == ("completed", "qualified_null", evidence, "active")
+    assert "outcome" not in doc
+    assert doc["spec_sha256"] == sha256_hex(bundle.files[f"{bundle.root}/mission_spec.json"])
+    if tier == "1_archival":
+        assignment_raw = bundle.files[f"{bundle.root}/witnessed_assignment.json"]
+        assert doc["assignment_sha256"] == sha256_hex(assignment_raw)
+        assert doc["assignment_id"] == "draw-1" != doc["attempt_id"] == "1"
+    else:
+        assert doc["assignment_sha256"] is None and doc["assignment_id"] is None
     assert doc["qualified_null_controls_passed"] is True
     assert doc["json_guard_policy_sha256"] == P0_JSON_GUARD_POLICY.policy_sha256
     assert doc["protocol_version"] == "fermi-desk/v0.3/p0"
@@ -1376,29 +2012,92 @@ def test_artifact_only_rejects_a_receipt_set_that_does_not_cover_the_drawn_cones
         (lambda r: r[0].update(adql=r[0]["adql"] + " "), "submitted_adql_mismatch"),
         (lambda r: r[0].update(n_after_cuts=0), "submitted_cut_accounting_mismatch"),
         (lambda r: r[0].update(exclusion_counts={"other_cut": 1}), "submitted_unknown_cut"),
+        (
+            lambda r: r[0].update(science_multiset_sha256="00" * 32),
+            "submitted_science_digest_mismatch",
+        ),
+        (
+            lambda r: r[0]["precut_rows"][0]["science_values"].__setitem__(0, "9.9999"),
+            "submitted_science_digest_mismatch",
+        ),
+        (
+            lambda r: r[0].update(n_distinct_sources=r[0]["n_distinct_sources"] + 1),
+            "submitted_join_multiplicity_mismatch",
+        ),
+        (
+            lambda r: r[0].update(join_multiplicity={"2": 1}),
+            "submitted_join_multiplicity_mismatch",
+        ),
     ],
-    ids=["digest", "adql", "cut_accounting", "unknown_cut"],
+    ids=[
+        "digest",
+        "adql",
+        "cut_accounting",
+        "unknown_cut",
+        "science_digest",
+        "science_value",
+        "distinct_count",
+        "join_multiplicity",
+    ],
 )
 def test_artifact_only_rejects_internally_inconsistent_receipts_whatever_the_outcome(
     edit, code, tmp_path
 ):
-    for i, outcome in enumerate(("qualified_null", "technical_failure")):
+    claims = (
+        ("completed", "qualified_null", True),
+        ("technical_failure", "not_applicable", False),
+    )
+    for i, (execution_status, scientific_outcome, claimed) in enumerate(claims):
         bundle = Bundle("1_archival")
         bundle.receipt_edit = edit
-        bundle.outcome = outcome
-        bundle.controls_passed = outcome == "qualified_null"
-        bundle.closes_job = outcome == "qualified_null"
+        bundle.status(execution_status, scientific_outcome, controls_passed=claimed)
         directory = tmp_path / str(i)
         directory.mkdir()
         _fails(directory, bundle.build(), "archival", code)
 
 
+def test_artifact_only_does_not_bind_the_assignment_id_to_the_attempt_id(tmp_path):
+    """Ruling v0.3.0-P3: a reassigned operator files a new attempt against the same draw."""
+    first = Bundle("1_archival", attempt_id="1").build()
+    second = Bundle("1_archival", attempt_id="2")
+    second.record_id = "rec-0002"
+    second.build()
+    name = "witnessed_assignment.json"
+    # The assignment document is byte-identical: same assignment_id, seed, cones and digest.
+    assert first.files[f"{first.root}/{name}"] == second.files[f"{second.root}/{name}"]
+    assert first.assignment["assignment_id"] == second.assignment["assignment_id"] == "draw-1"
+    assert "attempt_id" not in first.assignment
+    for i, bundle in enumerate((first, second)):
+        directory = tmp_path / str(i)
+        directory.mkdir()
+        bundle.write(directory)
+        exit_code, doc = _cli_json(directory)
+        assert exit_code == 0, doc["errors"]
+        assert (doc["attempt_id"], doc["assignment_id"]) == (bundle.attempt_id, "draw-1")
+        assert doc["assignment_sha256"] == sha256_hex(first.files[f"{first.root}/{name}"])
+    # A different assignment_id is a different draw: another seed, so other cones.
+    other = Bundle("1_archival", assignment_id="draw-2").build()
+    assert other.assignment["derived_seed_sha256"] != first.assignment["derived_seed_sha256"]
+    # Relabelling the draw after the fact breaks the witnessed seed.
+    relabelled = Bundle("1_archival")
+    relabelled.assignment_edit = lambda a: a.update(assignment_id="draw-2")
+    directory = tmp_path / "relabelled"
+    directory.mkdir()
+    _fails(directory, relabelled.build(), "witness", "WitnessVerificationError")
+
+
 # ------------------------------------------- qualified-null enforcement inside the CLI
 TRUNCATIONS = {
     "overflow": lambda r: r[0].update(query_status_trailing="OVERFLOW"),
-    "missing_trailing_status": lambda r: r[0].update(query_status_trailing=None),
+    "no_query_status": lambda r: r[0].update(query_status_leading=None),
     "error_status": lambda r: r[0].update(query_status_leading="ERROR"),
+    "late_error_after_ok": lambda r: r[0].update(query_status_trailing="ERROR"),
+    "votable_cut_off": lambda r: r[0].update(votable_complete=False),
     "short_rows": lambda r: r[0].update(count_star=r[0]["count_star"] + 3),
+    "declared_rows_differ": lambda r: r[0].update(
+        declared_row_count=r[0]["declared_row_count"] + 1
+    ),
+    "maxrec_exactly_full": lambda r: r[0].update(maxrec=r[0]["count_star"]),
     "missing_cone": lambda r: r.pop(),
 }
 
@@ -1415,13 +2114,14 @@ def test_artifact_only_never_lets_a_truncated_run_be_a_qualified_null(name, tmp_
     # The same run reported honestly is admissible, visible, and closes nothing.
     honest = Bundle("1_archival")
     honest.receipt_edit = TRUNCATIONS[name]
-    honest.outcome, honest.controls_passed, honest.closes_job = "technical_failure", False, False
+    honest.status("technical_failure", "not_applicable")
     directory = tmp_path / "honest"
     directory.mkdir()
     honest.build().write(directory)
     exit_code, doc = _cli_json(directory)
     assert exit_code == 0, doc["errors"]
-    assert doc["outcome"] == "technical_failure" and doc["closes_job"] is False
+    assert doc["execution_status"] == "technical_failure" and doc["closes_job"] is False
+    assert doc["scientific_outcome"] == "not_applicable"
     assert doc["qualified_null_controls_passed"] is False
     assert doc["control_classification"] == "technical_failure"
     archival = next(s for s in doc["stages"] if s["stage"] == "archival")
@@ -1457,40 +2157,161 @@ def test_artifact_only_enforces_the_qualified_null_controls(name, tier, tmp_path
     _fails(directory, contradictory.build(), "ledger", "ClosingRuleError")
 
     # The honest, non-closing record of the same run passes and stays visible.
-    for i, outcome in enumerate((classification, "inconclusive")):
+    honest_statuses = (
+        ("completed", "underpowered")
+        if classification == "underpowered"
+        else ("technical_failure", "not_applicable"),
+        ("completed", "inconclusive"),
+    )
+    for i, (execution_status, scientific_outcome) in enumerate(honest_statuses):
         honest = Bundle(tier)
         honest.controls = controls_doc(**change)
-        honest.outcome, honest.controls_passed, honest.closes_job = outcome, False, False
+        honest.status(execution_status, scientific_outcome)
         directory = tmp_path / f"honest_{i}"
         directory.mkdir()
         honest.build().write(directory)
         exit_code, doc = _cli_json(directory)
         assert exit_code == 0, doc["errors"]
         assert doc["closes_job"] is False and doc["control_classification"] == classification
+        assert (doc["execution_status"], doc["scientific_outcome"]) == (
+            execution_status,
+            scientific_outcome,
+        )
 
 
-@pytest.mark.parametrize("outcome", [o for o in OUTCOMES if o != "qualified_null"])
-def test_artifact_only_refuses_closes_job_for_every_other_outcome(outcome, tmp_path):
+@pytest.mark.parametrize(
+    ("execution_status", "scientific_outcome"),
+    [
+        (e, o)
+        for e in EXECUTION_STATUSES
+        for o in SCIENTIFIC_OUTCOMES
+        if (e, o) != ("completed", "qualified_null")
+    ],
+)
+def test_artifact_only_refuses_closes_job_for_every_other_status(
+    execution_status, scientific_outcome
+):
     bundle = Bundle("0_compute")
-    bundle.outcome = outcome
-    bundle.closes_job = True
+    bundle.status(execution_status, scientific_outcome, controls_passed=True, closes_job=True)
+    verdict = _memory(bundle.build().files)
+    assert not verdict.ok
+    assert [(e.stage, e.code) for e in verdict.errors] == [("ledger", "ClosingRuleError")]
+
+
+def test_artifact_only_refuses_a_closing_record_that_is_already_superseded(tmp_path):
+    bundle = Bundle("0_compute")
+    bundle.supersession = "superseded_by:rec-0002"
     _fails(tmp_path, bundle.build(), "ledger", "ClosingRuleError")
+
+
+def test_artifact_only_refuses_a_finding_from_a_run_that_did_not_complete(tmp_path):
+    for i, (execution_status, scientific_outcome) in enumerate(
+        (e, o) for e in UNFINISHED for o in FINDINGS
+    ):
+        bundle = Bundle("0_compute")
+        bundle.status(
+            execution_status, scientific_outcome, controls_passed=scientific_outcome in QUALIFIED
+        )
+        directory = tmp_path / str(i)
+        directory.mkdir()
+        doc = _fails(directory, bundle.build(), "ledger", "ClosingRuleError")
+        assert "did not complete" in doc["errors"][0]["detail"]
 
 
 def test_artifact_only_refuses_to_understate_passing_controls(tmp_path):
     """The flag is a mechanical fact in both directions, not a free declaration."""
     bundle = Bundle("0_compute")
-    bundle.outcome, bundle.controls_passed, bundle.closes_job = "inconclusive", False, False
+    bundle.status("completed", "inconclusive")
     _fails(tmp_path, bundle.build(), "controls", "controls_flag_mismatch")
 
 
 def test_qualified_failed_screen_is_admissible_but_never_closes(tmp_path):
     bundle = Bundle("1_archival")
-    bundle.outcome, bundle.closes_job = "qualified_failed_screen", False
+    bundle.status("completed", "qualified_failed_screen", controls_passed=True)
     bundle.build().write(tmp_path)
     exit_code, doc = _cli_json(tmp_path)
     assert exit_code == 0, doc["errors"]
-    assert doc["outcome"] == "qualified_failed_screen" and doc["closes_job"] is False
+    assert doc["scientific_outcome"] == "qualified_failed_screen" and doc["closes_job"] is False
+
+
+def test_the_four_status_fields_are_carried_into_the_verdict_independently(tmp_path):
+    bundle = Bundle("1_archival")
+    bundle.status("audit_pending", "qualified_null", controls_passed=True)
+    bundle.build().write(tmp_path)
+    exit_code, doc = _cli_json(tmp_path)
+    assert exit_code == 0, doc["errors"]
+    assert (
+        doc["execution_status"],
+        doc["scientific_outcome"],
+        doc["evidence_status"],
+        doc["supersession"],
+        doc["closes_job"],
+    ) == ("audit_pending", "qualified_null", "archive_audited(0/4)", "active", False)
+
+
+# ---------------- contributor vs. verifier ledger authority (ruling v0.3.0-P6)
+@pytest.mark.parametrize("name", sorted(AUTHORITY_VIOLATIONS))
+def test_contributor_envelopes_cannot_exceed_their_ledger_authority(name, tmp_path):
+    """validate_envelope and `validate --artifact-only` both refuse, with one typed code."""
+    code = AUTHORITY_VIOLATIONS[name][2]
+    bundle = authority_bundle(name)
+    ledger_path = f"ledger/{bundle.record_id}.json"
+    # The record is a perfectly valid LedgerRecord: the schema is not what refuses it.
+    assert LedgerRecord.model_validate_json(bundle.files[ledger_path])
+    verdict = _memory(bundle.files)
+    assert not verdict.ok
+    assert [(e.stage, e.code, e.path) for e in verdict.errors] == [("controls", code, ledger_path)]
+    doc = _fails(tmp_path, bundle, "controls", code)
+    assert [e["code"] for e in doc["errors"]] == [code]
+    # Everything before the authority check passed: the envelope is otherwise sound.
+    statuses = {s["stage"]: s["status"] for s in doc["stages"]}
+    assert all(statuses[stage] == "pass" for stage in STAGES[: STAGES.index("controls")])
+
+
+def test_contributor_authority_ceilings_are_exact_and_reported_together(tmp_path):
+    # The Tier-1 ceiling follows the verified draw: K is the number of cones drawn.
+    for max_cones in (1, 2, 6):
+        bundle = Bundle("1_archival")
+        bundle.spec["max_cones"] = max_cones
+        bundle.build()
+        ledger = json.loads(bundle.files[f"ledger/{bundle.record_id}.json"])
+        assert ledger["evidence_status"] == f"archive_audited(0/{max_cones})"
+        assert _memory(bundle.files).ok
+        wrong = Bundle("1_archival")
+        wrong.spec["max_cones"] = max_cones
+        wrong.evidence_status = "archive_audited(0/4)"
+        assert _error_codes(_memory(wrong.build().files)) == {"forged_evidence_status"}
+    # Several overreaches in one record are all named.
+    greedy = Bundle("1_archival")
+    greedy.evidence_status = "independent_confirmation"
+    greedy.closes_job = True
+    verdict = _memory(greedy.build().files)
+    assert [(e.stage, e.code) for e in verdict.errors] == [
+        ("controls", "forged_evidence_status"),
+        ("controls", "tier1_premature_close"),
+    ]
+    assert "archive_audited(0/4)" in verdict.errors[0].detail
+    # A Tier-0 offline replay with passing controls may still close its job.
+    closing = Bundle("0_compute").build()
+    ledger = json.loads(closing.files[f"ledger/{closing.record_id}.json"])
+    assert (ledger["evidence_status"], ledger["closes_job"]) == ("offline_replayed", True)
+    assert _memory(closing.files).ok
+    # An honest non-closing Tier-1 failure is still admissible under the same ceiling.
+    failed = Bundle("1_archival")
+    failed.receipt_edit = lambda receipts: receipts[0].update(votable_complete=False)
+    failed.status("technical_failure", "not_applicable")
+    assert _memory(failed.build().files).ok
+
+
+def test_verifier_and_materialized_ledger_records_keep_the_full_vocabulary():
+    """The ceilings bind contributor envelopes only: the schema still admits verifier records."""
+    audited = _ledger(evidence_status="archive_audited(8/8)", closes_job=True)
+    assert audited.evidence_status == "archive_audited(8/8)" and audited.closes_job is True
+    for value in ("independent_confirmation", "independently_retrieved", "archive_drift"):
+        assert _ledger(evidence_status=value).evidence_status == value
+    assert _ledger(evidence_status="archive_audited(3/8)", closes_job=False)
+    for value in ("superseded_by:rec-0002", "corrected_by:rec-0002"):
+        assert _ledger(supersession=value, closes_job=False).supersession == value
 
 
 # --------------------------------------------- default `validate` is unchanged (v0.2.3)

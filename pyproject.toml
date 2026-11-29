@@ -9,7 +9,10 @@ version = "0.2.3"
 description = "Executable empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk for the Fermi paradox."
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.11"
+# Upper bound: pyblst==0.3.15 (the drand BLS verifier, a runtime dependency) ships
+# prebuilt Windows and macOS wheels through CPython 3.13 only. Raise the bound together
+# with that pin, never ahead of it.
+requires-python = ">=3.11,<3.14"
 authors = [
     { name = "zekusmaximus" },
 ]
@@ -28,11 +31,15 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Astronomy",
 ]
 
 dependencies = [
     "astropy>=6.1",
+    # Ed25519 for signed intake receipts (v0.3.0b). numpy / scipy / astropy have no
+    # signature primitive; installed from prebuilt abi3 wheels, never built from source.
+    "cryptography==50.0.2",
     "fastapi>=0.165.0",
     "numpy>=1.26",
     "pandas>=2.2",

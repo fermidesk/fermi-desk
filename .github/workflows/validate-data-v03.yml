@@ -1,0 +1,106 @@
+# Owner-dispatched Data-Lane validation (docs/V0_3_SPEC.md Section 4.2; SPEC.md Section 4.6).
+#
+# Trust boundary. This workflow runs only from the default branch, only when an
+# allowlisted maintainer sends a `repository_dispatch` event of type `validate-data-v03`
+# carrying a pull request number. It holds a read-only token and no secret. It never
+# checks out, fetches or executes anything from a fork: the pull request is read as
+# immutable Git trees and blobs through the Git Database API by code checked out from
+# `main`. It has no write access to `main`; its only output is an unsigned receipt
+# artifact, which the owner re-verifies and signs locally before any import.
+#
+# Dispatch:  gh api repos/OWNER/REPO/dispatches -f event_type=validate-data-v03 \
+#              -F 'client_payload[pr_number]=NUMBER'
+#
+# Required repository variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   INTAKE_DISPATCH_SENDER_LOGIN   login of the one account allowed to dispatch
+#   INTAKE_DISPATCH_SENDER_ID      that account's numeric GitHub user id
+# If either is unset the run fails closed.
+#
+# Event data is passed to scripts through environment variables only. No workflow
+# expression appears inside a `run:` script.
+name: validate-data-v03
+
+on:
+  repository_dispatch:
+    types: [validate-data-v03]
+
+permissions: {}
+
+concurrency:
+  group: validate-data-v03
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate a Data-Lane pull request by Git tree and blob OIDs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check the dispatch sender and the pull request number
+        id: inputs
+        shell: bash
+        env:
+          ALLOWED_SENDER_LOGIN: ${{ vars.INTAKE_DISPATCH_SENDER_LOGIN }}
+          ALLOWED_SENDER_ID: ${{ vars.INTAKE_DISPATCH_SENDER_ID }}
+          SENDER_LOGIN: ${{ github.event.sender.login }}
+          SENDER_ID: ${{ github.event.sender.id }}
+          PR_NUMBER_RAW: ${{ github.event.client_payload.pr_number }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${ALLOWED_SENDER_LOGIN}" || ! "${ALLOWED_SENDER_ID}" =~ ^[1-9][0-9]{0,18}$ ]]; then
+            echo "::error::Repository variables INTAKE_DISPATCH_SENDER_LOGIN and INTAKE_DISPATCH_SENDER_ID must be set."
+            exit 1
+          fi
+          if [[ "${SENDER_LOGIN}" != "${ALLOWED_SENDER_LOGIN}" || "${SENDER_ID}" != "${ALLOWED_SENDER_ID}" ]]; then
+            echo "::error::The dispatch sender is not the allowlisted maintainer."
+            exit 1
+          fi
+          if [[ ! "${PR_NUMBER_RAW}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::client_payload.pr_number must be a positive integer of at most 9 digits."
+            exit 1
+          fi
+          echo "pr_number=${PR_NUMBER_RAW}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out main at the dispatched commit (B)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.10.6"
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Install the locked environment (prebuilt wheels, no dev dependencies)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --locked --no-dev --no-build-package cryptography --no-build-package cffi --no-build-package pyblst
+
+      - name: Verify the pull request (no fork checkout, no fork code)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          FERMI_DESK_PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/intake-receipt"
+          uv run --no-sync fermi-desk intake verify-tree --receipt-out "${RUNNER_TEMP}/intake-receipt/receipt.json"
+
+      - name: Upload the verification receipt
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: intake-receipt
+          path: ${{ runner.temp }}/intake-receipt/receipt.json
+          if-no-files-found: warn
+          retention-days: 30

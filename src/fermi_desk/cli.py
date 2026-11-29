@@ -39,6 +39,15 @@ queue_app = typer.Typer(add_completion=False, no_args_is_help=True, help="BOED j
 adversary_app = typer.Typer(add_completion=False, no_args_is_help=True, help="Adversary runner.")
 app.add_typer(queue_app, name="queue")
 app.add_typer(adversary_app, name="adversary")
+# v0.3 P0-B. Only the command group is declared here: every intake module (and the
+# `cryptography` package behind receipt signatures) is imported inside the commands, so
+# CLI start-up and `fermi-desk validate` load exactly what they did before.
+intake_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="v0.3 Data-Lane intake: immutable Git tree gate and exact-tree import.",
+)
+app.add_typer(intake_app, name="intake")
 console = Console(width=150)
 
 Root = Annotated[
@@ -1838,6 +1847,360 @@ def _summarise_job(job_id: str, res: dict) -> None:
         console.print(t)
     else:
         console.print(escape(f"  results keys: {sorted(res)}"))
+
+
+# --------------------------------------------------------------- intake (v0.3 P0-B)
+def _intake_fail(exc: Exception, code: int = 1) -> None:
+    console.print(f"[red]ERROR[/] {type(exc).__name__}: {escape(str(exc))}")
+    raise typer.Exit(code=code)
+
+
+def _read_key_file(path: Path, what: str) -> bytes:
+    from fermi_desk.intake.receipt import parse_key_hex
+
+    try:
+        text = path.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise typer.BadParameter(f"cannot read the {what} file {path}: {exc}") from exc
+    return parse_key_hex(text, what)
+
+
+def _strict_positive_int(text: str, option: str, max_digits: int) -> int:
+    import re
+
+    if re.fullmatch(rf"[1-9][0-9]{{0,{max_digits - 1}}}", text) is None:
+        raise typer.BadParameter(
+            f"{option} must be a positive decimal integer of at most {max_digits} digits"
+        )
+    return int(text)
+
+
+def _empty_directory(path: Path, option: str) -> None:
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise typer.BadParameter(f"{option} must be an empty or missing directory")
+
+
+@intake_app.command("verify-tree")
+def intake_verify_tree(
+    repo: Annotated[
+        str,
+        typer.Option("--repo", envvar="GITHUB_REPOSITORY", help="Upstream repository, owner/name."),
+    ],
+    repo_id: Annotated[
+        str,
+        typer.Option(
+            "--repo-id",
+            envvar="GITHUB_REPOSITORY_ID",
+            help="Numeric id the upstream repository must have.",
+        ),
+    ],
+    pr: Annotated[
+        str,
+        typer.Option(
+            "--pr",
+            envvar="FERMI_DESK_PR_NUMBER",
+            help="Pull request number: 1-9 decimal digits, no sign, space or leading zero.",
+        ),
+    ],
+    base_sha: Annotated[
+        str,
+        typer.Option(
+            "--base-sha",
+            envvar="GITHUB_SHA",
+            help="B: the 40-hex commit of main being validated from.",
+        ),
+    ],
+    head_sha: Annotated[
+        str | None,
+        typer.Option("--head-sha", help="Require the pull request head to be exactly this commit."),
+    ] = None,
+    api_url: Annotated[
+        str, typer.Option("--api-url", envvar="GITHUB_API_URL", help="GitHub REST API base URL.")
+    ] = "https://api.github.com",
+    token_env: Annotated[
+        str,
+        typer.Option(
+            "--token-env",
+            help="Name of the environment variable holding a read-only token (never the token).",
+        ),
+    ] = "GITHUB_TOKEN",
+    registry_root: Annotated[
+        str,
+        typer.Option(
+            "--registry-root",
+            help="Directory on main holding <job_id>/spec.json and <job_id>/assignment.json.",
+        ),
+    ] = "data/missions",
+    receipt_out: Annotated[
+        Path | None,
+        typer.Option("--receipt-out", help="Write the receipt (canonical JSON) to this file."),
+    ] = None,
+    blobs_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--blobs-out",
+            help="On acceptance, write the verified blobs under this empty directory.",
+        ),
+    ] = None,
+    signing_key_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--signing-key-file",
+            help="Ed25519 private seed (64 hex characters). With it, the output is a signed "
+            "receipt bundle; without it, an unsigned receipt.",
+        ),
+    ] = None,
+    event_name: Annotated[
+        str, typer.Option("--event-name", envvar="GITHUB_EVENT_NAME")
+    ] = "local_owner",
+    workflow_path: Annotated[
+        str | None, typer.Option("--workflow-path", envvar="GITHUB_WORKFLOW_REF")
+    ] = None,
+    workflow_run_id: Annotated[
+        int | None, typer.Option("--workflow-run-id", envvar="GITHUB_RUN_ID", min=1)
+    ] = None,
+    workflow_run_attempt: Annotated[
+        int | None, typer.Option("--workflow-run-attempt", envvar="GITHUB_RUN_ATTEMPT", min=1)
+    ] = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print the receipt document instead of the tables.")
+    ] = False,
+) -> None:
+    """Verify a Data-Lane pull request by immutable Git tree and blob OIDs (no fork checkout).
+
+    Reads only the GitHub Git Database API. Exits 0 on acceptance, 1 on a refusal (the
+    receipt records why), 2 on a usage or transport-setup error.
+    """
+    import os
+
+    from fermi_desk.errors import IntakeError
+    from fermi_desk.intake.git_gate import (
+        GitGatePolicy,
+        GitHubRestTransport,
+        verify_pull_request_tree,
+    )
+    from fermi_desk.intake.receipt import build_receipt, sign_receipt
+
+    # Taken as text and matched exactly: the option parser alone would also accept
+    # spellings such as "7.0", " 7" or "+7" for the integer 7.
+    pr_number = _strict_positive_int(pr, "--pr", 9)
+    upstream_repo_id = _strict_positive_int(repo_id, "--repo-id", 16)
+    if blobs_out is not None:
+        _empty_directory(blobs_out, "--blobs-out")
+    owner, _, name = repo.partition("/")
+    try:
+        transport = GitHubRestTransport(api_url=api_url, token=os.environ.get(token_env) or None)
+        result = verify_pull_request_tree(
+            transport,
+            owner=owner,
+            repo=name,
+            expected_upstream_repo_id=upstream_repo_id,
+            pr_number=pr_number,
+            base_commit_sha=base_sha,
+            expected_head_sha=head_sha,
+            policy=GitGatePolicy(registry_root=registry_root),
+        )
+        receipt = build_receipt(
+            result,
+            event_name=event_name,
+            workflow_path=workflow_path,
+            workflow_run_id=workflow_run_id,
+            workflow_run_attempt=workflow_run_attempt,
+        )
+        if signing_key_file is None:
+            document = receipt.canonical_bytes()
+        else:
+            seed = _read_key_file(signing_key_file, "signing key")
+            document = sign_receipt(receipt, seed).canonical_bytes()
+    except IntakeError as exc:
+        _intake_fail(exc, code=2)
+    if receipt_out is not None:
+        receipt_out.parent.mkdir(parents=True, exist_ok=True)
+        receipt_out.write_bytes(document)
+    if blobs_out is not None and result.accepted:
+        for blob in result.admitted:
+            target = blobs_out.joinpath(*blob.path.split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob.data)
+    if json_out:
+        typer.echo(document.decode("ascii"))
+    else:
+        stages = _table("fermi-desk intake verify-tree", ("stage", "status", "detail"))
+        colours = {
+            "pass": "[green]PASS[/]",
+            "fail": "[red]FAIL[/]",
+            "skipped": "[yellow]SKIPPED[/]",
+        }
+        for s in result.stages:
+            stages.add_row(s.stage, colours[s.status], escape(s.detail))
+        console.print(stages)
+        if result.admitted:
+            files = _table("admitted blobs", ("path", "bytes", "git blob oid", "sha256"))
+            for blob in result.admitted:
+                files.add_row(
+                    escape(blob.path),
+                    str(blob.size_bytes),
+                    blob.git_blob_oid[:12],
+                    blob.raw_sha256[:16],
+                )
+            console.print(files)
+        for e in result.errors:
+            where = f" {escape(e.path)}" if e.path else ""
+            stage = escape(f"[{e.stage}]")  # literal brackets, not rich markup
+            console.print(f"[red]ERROR[/] {stage} {e.code}{where}: {escape(e.detail)}")
+        console.print(
+            f"intake verdict: {'ACCEPTED' if result.accepted else 'REFUSED'} "
+            f"(PR #{result.pr_number}, base {result.base_commit_sha[:12]}, "
+            f"head {(result.head_commit_sha or '-')[:12]}, "
+            f"head tree {(result.head_tree_oid or '-')[:12]}, "
+            f"receipt_sha256={receipt.sha256()}, "
+            f"{'signed' if signing_key_file is not None else 'unsigned'})"
+        )
+    if not result.accepted:
+        raise typer.Exit(code=1)
+
+
+@intake_app.command("import-receipt")
+def intake_import_receipt(
+    receipt: Annotated[Path, typer.Option("--receipt", help="Signed receipt bundle (JSON).")],
+    trust_root: Annotated[
+        Path,
+        typer.Option(
+            "--trust-root",
+            help="File holding the Ed25519 trust-root public key (64 hex characters). The key "
+            "is never taken from the receipt.",
+        ),
+    ],
+    remote: Annotated[
+        str, typer.Option("--remote", help="Upstream repository URL or path (fetch and push).")
+    ],
+    author_name: Annotated[str, typer.Option("--author-name", help="Import commit identity.")],
+    author_email: Annotated[str, typer.Option("--author-email", help="Import commit identity.")],
+    blobs_dir: Annotated[
+        Path | None,
+        typer.Option("--blobs-dir", help="Directory written by `intake verify-tree --blobs-out`."),
+    ] = None,
+    fetch_blobs: Annotated[
+        bool,
+        typer.Option(
+            "--fetch-blobs",
+            help="Fetch the admitted blobs by OID from the receipt's upstream repository.",
+        ),
+    ] = False,
+    api_url: Annotated[
+        str, typer.Option("--api-url", envvar="GITHUB_API_URL", help="For --fetch-blobs.")
+    ] = "https://api.github.com",
+    token_env: Annotated[str, typer.Option("--token-env", help="For --fetch-blobs.")] = (
+        "GITHUB_TOKEN"
+    ),
+    push: Annotated[
+        bool,
+        typer.Option(
+            "--push/--dry-run",
+            help="Publish with a non-force push to refs/heads/main. Default: dry run.",
+        ),
+    ] = False,
+    commit_date: Annotated[
+        str | None,
+        typer.Option("--commit-date", help="Fixed UTC commit time, YYYY-MM-DDTHH:MM:SSZ."),
+    ] = None,
+    work_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--work-dir", help="Keep the private bare repository in this empty directory."
+        ),
+    ] = None,
+    credential_helper: Annotated[
+        str | None,
+        typer.Option(
+            "--credential-helper",
+            help="Git credential helper for the fetch and push only (ambient Git configuration "
+            "is switched off).",
+        ),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+) -> None:
+    """Import a signed, accepted receipt as one single-parent commit with the exact tree.
+
+    Runs in a private bare repository with ambient Git configuration, hooks, filters and
+    line-ending conversion disabled. Exits 1 (and publishes nothing) on any failure,
+    including a base that has moved since the receipt was signed.
+    """
+    import dataclasses
+    import os
+
+    from fermi_desk.errors import IntakeError
+    from fermi_desk.intake.git_gate import ACCEPT_RAW, GitHubRestTransport, GitRequest
+    from fermi_desk.intake.importer import GitIdentity, import_signed_receipt
+    from fermi_desk.intake.receipt import key_id, verify_signed_receipt
+
+    if (blobs_dir is None) == (not fetch_blobs):
+        raise typer.BadParameter("give exactly one of --blobs-dir and --fetch-blobs")
+    try:
+        public_key = _read_key_file(trust_root, "trust-root public key")
+        bundle_bytes = receipt.read_bytes()
+        # The signature is checked before anything the receipt names is read or fetched.
+        verified = verify_signed_receipt(bundle_bytes, public_key)
+        if blobs_dir is not None:
+            blobs = {
+                entry.path: blobs_dir.joinpath(*entry.path.split("/")).read_bytes()
+                for entry in verified.admitted_inventory
+            }
+        else:
+            transport = GitHubRestTransport(
+                api_url=api_url, token=os.environ.get(token_env) or None
+            )
+            blobs = {
+                entry.path: transport.fetch(
+                    GitRequest(
+                        f"/repos/{verified.upstream_owner_repo}/git/blobs/{entry.git_blob_oid}",
+                        accept=ACCEPT_RAW,
+                    ),
+                    max_bytes=entry.size_bytes,
+                )
+                for entry in verified.admitted_inventory
+            }
+        result = import_signed_receipt(
+            bundle_bytes,
+            trusted_public_key=public_key,
+            blobs=blobs,
+            remote=remote,
+            identity=GitIdentity(author_name, author_email),
+            dry_run=not push,
+            commit_date=commit_date,
+            work_dir=work_dir,
+            credential_helper=credential_helper,
+        )
+    except (IntakeError, OSError) as exc:
+        _intake_fail(exc)
+    if json_out:
+        doc = {
+            **dataclasses.asdict(result),
+            "trust_root_key_id": key_id(public_key),
+        }
+        typer.echo(json.dumps(doc, indent=2, sort_keys=True))
+        return
+    table = _table("fermi-desk intake import-receipt", ("field", "value"))
+    for label, value in (
+        ("import commit (I)", result.import_commit),
+        ("tree (T = head tree)", result.tree),
+        ("sole parent (B)", result.base_commit),
+        ("source head (H, not imported)", result.source_head),
+        ("record", result.record_id),
+        ("receipt sha256", result.receipt_sha256),
+        ("trust root key id", key_id(public_key)),
+        ("remote", result.remote),
+        ("kept repository", result.repository or "-"),
+    ):
+        table.add_row(label, escape(value))
+    console.print(table)
+    if result.published:
+        console.print(f"[green]PUBLISHED[/] {result.target_ref} -> {result.import_commit}")
+    else:
+        console.print(
+            "[yellow]DRY RUN[/] nothing was published; re-run with --push to publish "
+            f"{result.import_commit[:12]} to {result.target_ref}"
+        )
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
-"""Offline builders shared by the v0.3.0a intake tests (not a test module).
+"""Offline builders shared by the v0.3 intake tests (not a test module).
 
-Everything here is synthetic: the mission specs, cones, source ids and control counts are
-made up for the tests (``synthetic_proxy`` in the sense of AGENTS.md law 1). The only real
-data are the two historical drand quicknet pulses (rounds 1 and 42), which are public
-beacon outputs pinned as golden vectors.
+Everything here is synthetic: the mission specs, cones, source ids, science values and
+control counts are made up for the tests (``synthetic_proxy`` in the sense of AGENTS.md
+law 1). The only real data are the two historical drand quicknet pulses (rounds 1 and 42),
+which are public beacon outputs pinned as golden vectors.
 """
 
 from __future__ import annotations
@@ -13,7 +13,12 @@ import json
 from pathlib import Path
 
 from fermi_desk.intake.drand import QUICKNET_PROFILE, DrandPulse
-from fermi_desk.intake.reconcile import precut_multiset_sha256, render_adql
+from fermi_desk.intake.reconcile import (
+    join_multiplicity,
+    precut_multiset_sha256,
+    render_adql,
+    science_multiset_sha256,
+)
 from fermi_desk.intake.schemas import Phase0MissionSpec
 from fermi_desk.intake.witness import build_witnessed_assignment
 
@@ -41,9 +46,21 @@ LOCKED_SIGMA_SYS_SHA256 = "2da2a234ee0ccb07fb571431f5f178e362ff4d9d4f96d4ee878b9
 CODE_SHA = "ae46fcd0" + "0" * 32
 HEAD_SHA = "1234567890abcdef1234567890abcdef12345678"
 
+SCIENCE_COLUMNS = ["phot_g_mean_mag", "parallax"]
+GAIA_DR3_TABLE = {
+    "service_id": "gaia_tap",
+    "table_name": "gaiadr3.gaia_source",
+    "release_tag": "gaiadr3",
+}
+ALLWISE_TABLE = {
+    "service_id": "irsa_tap",
+    "table_name": "allwise_p3as_psd",
+    "release_tag": "allwise_p3as",
+}
 ADQL_TEMPLATE = (
-    "SELECT source_id FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), "
-    "CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg})) ORDER BY source_id"
+    "SELECT source_id, phot_g_mean_mag, parallax FROM gaiadr3.gaia_source WHERE 1 = "
+    "CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg})) "
+    "ORDER BY source_id"
 )
 
 
@@ -86,7 +103,7 @@ def spec_doc(tier: str = "1_archival", **overrides) -> dict:
         ),
         "coordinate_frame": "icrs" if archival else None,
         "epoch": "J2016.0" if archival else None,
-        "pinned_tables": ["gaiadr3.gaia_source"] if archival else [],
+        "pinned_tables": [dict(GAIA_DR3_TABLE)] if archival else [],
         "adql_template": ADQL_TEMPLATE if archival else None,
         "cuts": [{"cut_id": "ruwe_cut", "expression": "ruwe < 1.4"}],
         "frozen_calibration_floors": [
@@ -137,34 +154,82 @@ def source_ids_for(cone_id: str, n: int = 5) -> list[str]:
     return [str(base + k) for k in range(n)]
 
 
+def science_values_for(source_id: str) -> list[str | None]:
+    """Synthetic science cells for one source: a made-up G magnitude and parallax.
+
+    A pure function of the id, so two independently built rows for one source agree. Every
+    seventh source has an empty parallax cell, as a two-parameter Gaia solution has.
+    """
+    n = int(source_id)
+    parallax = None if n % 7 == 0 else f"{1 + (n % 400) / 100:.3f}"
+    return [f"{12 + (n % 900) / 100:.4f}", parallax]
+
+
+def rows_for(source_ids: list[str]) -> list[dict]:
+    return [{"source_id": i, "science_values": science_values_for(i)} for i in source_ids]
+
+
+def seal_receipt(receipt: dict, columns: list[str] | None = None) -> dict:
+    """Recompute every derived field of a cone receipt from its ``precut_rows``.
+
+    Used to build a receipt that is fully self-consistent for whatever rows it holds, the
+    way a contributor rewriting their own submission would.
+    """
+    columns = SCIENCE_COLUMNS if columns is None else columns
+    rows = receipt["precut_rows"]
+    ids = [row["source_id"] for row in rows]
+    receipt.update(
+        count_star=len(rows),
+        declared_row_count=len(rows),
+        precut_multiset_sha256=precut_multiset_sha256(receipt["cone_id"], ids),
+        science_multiset_sha256=science_multiset_sha256(
+            receipt["cone_id"], columns, [(r["source_id"], r["science_values"]) for r in rows]
+        ),
+        n_distinct_sources=len(set(ids)),
+        join_multiplicity=join_multiplicity(ids),
+        exclusion_counts={"ruwe_cut": 1} if rows else {},
+        n_after_cuts=len(rows) - 1 if rows else 0,
+    )
+    return receipt
+
+
 def cone_receipt(
     spec: Phase0MissionSpec, cone_id: str, source_ids: list[str] | None = None
 ) -> dict:
     ids = source_ids_for(cone_id) if source_ids is None else source_ids
     cone = {c.cone_id: c for c in spec.pool()}[cone_id]
-    return {
-        "cone_id": cone_id,
-        "adql": render_adql(spec.adql_template, cone),
-        "count_star": len(ids),
-        "query_status_leading": "OK",
-        "query_status_trailing": "OK",
-        "raw_response_sha256": sha256_hex(("raw:" + cone_id).encode()),
-        "precut_source_ids": ids,
-        "precut_multiset_sha256": precut_multiset_sha256(cone_id, ids),
-        "exclusion_counts": {"ruwe_cut": 1} if ids else {},
-        "n_after_cuts": len(ids) - 1 if ids else 0,
-    }
+    return seal_receipt(
+        {
+            "cone_id": cone_id,
+            "adql": render_adql(spec.adql_template, cone),
+            "maxrec": None,
+            "votable_complete": True,
+            "query_status_leading": "OK",
+            # A complete TAP reply carries no trailing status; one appears only on overflow
+            # or a late error.
+            "query_status_trailing": None,
+            "raw_response_sha256": sha256_hex(("raw:" + cone_id).encode()),
+            "precut_rows": rows_for(ids),
+        }
+    )
 
 
 def verifier_cone(receipt: dict) -> dict:
     keys = (
         "cone_id",
         "count_star",
+        "declared_row_count",
+        "maxrec",
+        "votable_complete",
         "query_status_leading",
         "query_status_trailing",
-        "precut_source_ids",
     )
-    return {k: (list(receipt[k]) if isinstance(receipt[k], list) else receipt[k]) for k in keys}
+    cone = {k: receipt[k] for k in keys}
+    cone["precut_rows"] = [
+        {"source_id": r["source_id"], "science_values": list(r["science_values"])}
+        for r in receipt["precut_rows"]
+    ]
+    return cone
 
 
 class Bundle:
@@ -172,17 +237,30 @@ class Bundle:
 
     ``build()`` (re)derives every digest so that a test can edit a document and still get
     a self-consistent envelope, or edit raw bytes afterwards to break one deliberately.
+
+    ``attempt_id`` is the operator's run (path, manifest, ledger); ``assignment_id`` is the
+    sky draw bound into the seed (ruling v0.3.0-P3). They are set independently.
     """
 
-    def __init__(self, tier: str = "1_archival", attempt_id: str = "1") -> None:
+    def __init__(
+        self, tier: str = "1_archival", attempt_id: str = "1", assignment_id: str = "draw-1"
+    ) -> None:
         self.tier = tier
         self.attempt_id = attempt_id
+        self.assignment_id = assignment_id
         self.record_id = "rec-0001"
         self.spec = spec_doc(tier)
         self.controls = controls_doc()
-        self.outcome = "qualified_null"
+        self.execution_status = "completed"
+        self.scientific_outcome = "qualified_null"
+        # Ruling v0.3.0-P6: a contributor declares no audit credit. ``None`` means the one
+        # value a contributor submission may carry for its tier: ``offline_replayed``
+        # (Tier-0) or ``archive_audited(0/K)`` with K the number of drawn cones (Tier-1).
+        self.evidence_status: str | None = None
+        self.supersession = "active"
         self.controls_passed = True
-        self.closes_job = True
+        # Only a Tier-0 offline replay can close a job from a contributor PR (v0.3.0-P6).
+        self.closes_job = tier == "0_compute"
         self.frozen_at_utc: str | None = None
         self.server_created_at_utc = CREATED_AT_FOR_ROUND_42
         self.pulse = PULSE_42
@@ -203,6 +281,27 @@ class Bundle:
     def root(self) -> str:
         return f"artifacts/{self.job_id}/{self.attempt_id}"
 
+    def contributor_evidence_status(self) -> str:
+        """The evidence label a contributor submission of this tier must carry."""
+        if self.tier != "1_archival":
+            return "offline_replayed"
+        return f"archive_audited(0/{len(self.assignment['assigned_cones'])})"
+
+    def status(
+        self,
+        execution_status: str,
+        scientific_outcome: str,
+        *,
+        controls_passed: bool = False,
+        closes_job: bool = False,
+    ) -> Bundle:
+        """Set the ledger's orthogonal status fields in one call."""
+        self.execution_status = execution_status
+        self.scientific_outcome = scientific_outcome
+        self.controls_passed = controls_passed
+        self.closes_job = closes_job
+        return self
+
     def build(self) -> Bundle:
         root = self.root
         spec_raw = dumps(self.spec)
@@ -214,7 +313,7 @@ class Bundle:
             assignment = build_witnessed_assignment(
                 spec=spec,
                 spec_bytes=spec_raw,
-                attempt_id=self.attempt_id,
+                assignment_id=self.assignment_id,
                 upstream_repo_id=987654321,
                 workflow_run_id=12345678901,
                 head_sha=HEAD_SHA,
@@ -235,6 +334,7 @@ class Bundle:
                 "protocol_version": "fermi-desk/v0.3/p0",
                 "job_id": self.job_id,
                 "attempt_id": self.attempt_id,
+                "science_columns": list(SCIENCE_COLUMNS),
                 "cones": receipts,
                 "control_summary": self.controls,
             }
@@ -286,7 +386,12 @@ class Bundle:
             "code_git_sha": CODE_SHA,
             "spec_sha256": sha256_hex(spec_raw),
             "assignment_sha256": assignment_sha256,
-            "outcome": self.outcome,
+            "execution_status": self.execution_status,
+            "scientific_outcome": self.scientific_outcome,
+            "evidence_status": self.contributor_evidence_status()
+            if self.evidence_status is None
+            else self.evidence_status,
+            "supersession": self.supersession,
             "qualified_null_controls_passed": self.controls_passed,
             "closes_job": self.closes_job,
             "artifact_inventory": [
@@ -309,3 +414,112 @@ class Bundle:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw)
         return directory
+
+
+# ---------------- contributor vs. verifier ledger authority (ruling v0.3.0-P6)
+# (tier, {Bundle attribute: value}, expected code). Every case is otherwise a valid,
+# fully self-consistent contributor envelope: only the ledger's own claim is too much.
+AUTHORITY_VIOLATIONS = {
+    # Tier-1: the only admissible label is archive_audited(0/K), K = 4 drawn cones.
+    "t1_independent_confirmation": (
+        "1_archival",
+        {"evidence_status": "independent_confirmation"},
+        "forged_evidence_status",
+    ),
+    "t1_independently_retrieved": (
+        "1_archival",
+        {"evidence_status": "independently_retrieved"},
+        "forged_evidence_status",
+    ),
+    "t1_archive_drift": (
+        "1_archival",
+        {"evidence_status": "archive_drift"},
+        "forged_evidence_status",
+    ),
+    "t1_offline_replayed": (
+        "1_archival",
+        {"evidence_status": "offline_replayed"},
+        "forged_evidence_status",
+    ),
+    "t1_self_audit_1_of_4": (
+        "1_archival",
+        {"evidence_status": "archive_audited(1/4)"},
+        "forged_evidence_status",
+    ),
+    "t1_self_audit_4_of_4": (
+        "1_archival",
+        {"evidence_status": "archive_audited(4/4)"},
+        "forged_evidence_status",
+    ),
+    "t1_wrong_k_3": (
+        "1_archival",
+        {"evidence_status": "archive_audited(0/3)"},
+        "forged_evidence_status",
+    ),
+    "t1_wrong_k_5": (
+        "1_archival",
+        {"evidence_status": "archive_audited(0/5)"},
+        "forged_evidence_status",
+    ),
+    "t1_wrong_k_8": (
+        "1_archival",
+        {"evidence_status": "archive_audited(0/8)"},
+        "forged_evidence_status",
+    ),
+    "t1_closes_job": ("1_archival", {"closes_job": True}, "tier1_premature_close"),
+    "t1_superseded": (
+        "1_archival",
+        {"supersession": "superseded_by:rec-0002"},
+        "non_active_supersession",
+    ),
+    "t1_corrected": (
+        "1_archival",
+        {"supersession": "corrected_by:rec-0002"},
+        "non_active_supersession",
+    ),
+    # Tier-0: the only admissible label is offline_replayed.
+    "t0_independent_confirmation": (
+        "0_compute",
+        {"evidence_status": "independent_confirmation"},
+        "forged_evidence_status",
+    ),
+    "t0_independently_retrieved": (
+        "0_compute",
+        {"evidence_status": "independently_retrieved"},
+        "forged_evidence_status",
+    ),
+    "t0_archive_drift": (
+        "0_compute",
+        {"evidence_status": "archive_drift"},
+        "forged_evidence_status",
+    ),
+    "t0_archive_audited_0_of_1": (
+        "0_compute",
+        {"evidence_status": "archive_audited(0/1)"},
+        "forged_evidence_status",
+    ),
+    "t0_archive_audited_1_of_1": (
+        "0_compute",
+        {"evidence_status": "archive_audited(1/1)"},
+        "forged_evidence_status",
+    ),
+    # A superseded record can never close (schema rule), so these do not claim to.
+    "t0_superseded": (
+        "0_compute",
+        {"supersession": "superseded_by:rec-0002", "closes_job": False},
+        "non_active_supersession",
+    ),
+    "t0_corrected": (
+        "0_compute",
+        {"supersession": "corrected_by:rec-0002", "closes_job": False},
+        "non_active_supersession",
+    ),
+}
+
+
+def authority_bundle(name: str) -> Bundle:
+    tier, changes, _ = AUTHORITY_VIOLATIONS[name]
+    bundle = Bundle(tier)
+    for attribute, value in changes.items():
+        setattr(bundle, attribute, value)
+    return bundle.build()

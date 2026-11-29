@@ -656,7 +656,7 @@ def test_backdated_or_cherry_picked_round_is_rejected_even_with_a_valid_signatur
         "derived_seed_sha256": "00" * 32,
         "pool_sha256": "00" * 32,
         "assigned_cones": list(reversed(good.assigned_cones)),
-        "attempt_id": "2",
+        "assignment_id": "draw-2",
         "job_id": "another_job",
     }
     for field, value in tampered.items():
@@ -698,7 +698,7 @@ def test_seed_framing_is_unambiguous_and_every_field_matters():
     base = dict(
         protocol_version="fermi-desk/v0.3/p0",
         job_id="fixture",
-        attempt_id="1",
+        assignment_id="1",
         freeze_sha256=bytes(32),
         chain_hash=QUICKNET_CHAIN_HASH_BYTES,
         round=42,
@@ -709,7 +709,7 @@ def test_seed_framing_is_unambiguous_and_every_field_matters():
     changed = dict(
         protocol_version="fermi-desk/v0.3/p1",
         job_id="fixturf",
-        attempt_id="2",
+        assignment_id="2",
         freeze_sha256=bytes(31) + b"\x01",
         chain_hash=bytes(32),
         round=43,
@@ -720,8 +720,8 @@ def test_seed_framing_is_unambiguous_and_every_field_matters():
         seeds.add(derive_assignment_seed(**{**base, field: value}))
     assert len(seeds) == 8
     # Without length prefixes these two would hash the same concatenated bytes.
-    assert derive_assignment_seed(**{**base, "job_id": "ab", "attempt_id": "c"}) != (
-        derive_assignment_seed(**{**base, "job_id": "a", "attempt_id": "bc"})
+    assert derive_assignment_seed(**{**base, "job_id": "ab", "assignment_id": "c"}) != (
+        derive_assignment_seed(**{**base, "job_id": "a", "assignment_id": "bc"})
     )
     assert frame_fields([b"ab", b"c"]) != frame_fields([b"a", b"bc"])
     assert frame_fields([b"", b"x"]) == b"\x00\x00\x00\x00\x00\x00\x00\x01x"
@@ -734,8 +734,8 @@ def test_seed_framing_is_unambiguous_and_every_field_matters():
         ("protocol_version", "has space"),
         ("job_id", "naïve"),
         ("job_id", b"fixture"),
-        ("attempt_id", 1),
-        ("attempt_id", "x" * 129),
+        ("assignment_id", 1),
+        ("assignment_id", "x" * 129),
         ("freeze_sha256", bytes(31)),
         ("freeze_sha256", "00" * 32),
         ("chain_hash", bytearray(32)),
@@ -750,7 +750,7 @@ def test_seed_inputs_are_strict(field, value):
     base = dict(
         protocol_version="fermi-desk/v0.3/p0",
         job_id="fixture",
-        attempt_id="1",
+        assignment_id="1",
         freeze_sha256=bytes(32),
         chain_hash=QUICKNET_CHAIN_HASH_BYTES,
         round=42,

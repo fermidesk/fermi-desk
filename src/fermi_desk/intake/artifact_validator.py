@@ -20,12 +20,29 @@ passed and every file was consumed by a typed validator:
 7. ``bindings``    ids, lane, tier and the spec / assignment digests agree
 8. ``witness``     (Tier-1) drand pulse, witness round, seed and cone draw are reproduced
 9. ``archival``    (Tier-1) receipts cover the drawn cones and are internally consistent
-10. ``controls``   the qualified-null flag equals the mechanical control verdict
+10. ``controls``   the ledger's claims stay within a contributor's authority (ruling
+                   v0.3.0-P6) and the qualified-null flag equals the mechanical verdict
 11. ``consumption`` no file is left unconsumed
 
-The core (``validate_envelope``) works on an abstract inventory plus a blob reader, so the
-same gate can sit behind a Git tree walker (v0.3.0b). ``validate_artifact_dir`` is the
-directory adapter.
+Contributor authority (ruling v0.3.0-P6). Everything this validator sees is a *contributor*
+submission, so the ledger record in it may claim only what a contributor can know:
+
+- ``evidence_status`` is exactly ``offline_replayed`` (Tier-0) or exactly
+  ``archive_audited(0/K)`` with ``K`` the number of drawn cones (Tier-1). Audit and
+  confirmation credit is granted later by a verifier's record, never self-declared;
+- a Tier-1 record has ``closes_job=false``: an unaudited archival run closes nothing;
+- ``supersession`` is ``active``: an append-only record cannot arrive already superseded.
+
+``LedgerRecord`` itself still admits every Section 5.3 value, for verifier records and
+materialized boards, which do not pass through this validator.
+
+The core (``validate_envelope``) works on an abstract inventory plus a blob reader.
+``validate_artifact_dir`` is the directory adapter; ``intake.git_gate`` (v0.3.0b) feeds the
+same core from OID-verified Git blobs, and ``intake.importer`` re-runs it before an import.
+
+The envelope carries its own copies of the mission spec and (Tier-1) witnessed assignment.
+This validator proves they are internally consistent; only the Git gate proves they are the
+blobs committed on ``main`` (ruling v0.3.0-P2).
 """
 
 from __future__ import annotations
@@ -61,6 +78,7 @@ from fermi_desk.intake.paths import (
 )
 from fermi_desk.intake.reconcile import check_submission, evaluate_controls
 from fermi_desk.intake.schemas import (
+    ACTIVE_SUPERSESSION,
     PROTOCOL_VERSION,
     QUALIFIED_OUTCOMES,
     ArchivalSubmission,
@@ -105,7 +123,9 @@ TRANSPORT_CODES = frozenset(
         "submitted_missing_query_status",
         "submitted_overflow",
         "submitted_query_error",
+        "submitted_votable_incomplete",
         "submitted_row_count_mismatch",
+        "submitted_maxrec_too_small",
     }
 )
 _SCAN_ENTRY_CAP = MAX_FILES + MAX_DIRECTORIES + 16
@@ -456,6 +476,43 @@ def _check_declared(run: _Run, declared, on_disk: dict[str, _File], what: str) -
             entry.hash_declared = True
 
 
+def contributor_evidence_ceiling(tier: str, n_assigned_cones: int | None) -> str:
+    """The one ``evidence_status`` a contributor submission may declare (ruling v0.3.0-P6)."""
+    if tier == "1_archival":
+        return f"archive_audited(0/{n_assigned_cones})"
+    return "offline_replayed"
+
+
+def _check_contributor_authority(
+    run: _Run, ledger: LedgerRecord, tier: str, n_assigned_cones: int | None, ledger_path: str
+) -> None:
+    """Ruling v0.3.0-P6: what a contributor's own ledger record may claim, and no more."""
+    ceiling = contributor_evidence_ceiling(tier, n_assigned_cones)
+    if ledger.evidence_status != ceiling:
+        run.bad(
+            "forged_evidence_status",
+            ledger_path,
+            f"a contributor {tier} submission must declare evidence_status '{ceiling}', not "
+            f"'{ledger.evidence_status}': audit and confirmation credit is recorded by a "
+            "verifier, never self-declared",
+        )
+    if tier == "1_archival" and ledger.closes_job:
+        run.bad(
+            "tier1_premature_close",
+            ledger_path,
+            "closes_job=true on an unaudited 1_archival submission: only a verifier-audited "
+            "record may close a Tier-1 job",
+        )
+    if ledger.supersession != ACTIVE_SUPERSESSION:
+        run.bad(
+            "non_active_supersession",
+            ledger_path,
+            f"a newly submitted record must have supersession '{ACTIVE_SUPERSESSION}', not "
+            f"'{ledger.supersession}': an append-only record cannot arrive already superseded "
+            "or corrected",
+        )
+
+
 def validate_envelope(
     entries: Sequence[EnvelopeEntry], read_blob: Callable[[str], bytes], *, root: str = "<memory>"
 ) -> ArtifactVerdict:
@@ -506,7 +563,10 @@ def validate_envelope(
             record_id=ledger.record_id,
             job_id=ledger.job_id,
             attempt_id=ledger.attempt_id,
-            outcome=ledger.outcome,
+            execution_status=ledger.execution_status,
+            scientific_outcome=ledger.scientific_outcome,
+            evidence_status=ledger.evidence_status,
+            supersession=ledger.supersession,
             closes_job=ledger.closes_job,
         )
     if not finish(f"{ledger_path} is a valid ledger record") or ledger is None:
@@ -579,8 +639,15 @@ def validate_envelope(
     payload = documents[payload_role]
     if (payload.job_id, payload.attempt_id) != (job_id, attempt_id):
         run.bad("attempt_path_mismatch", paths[payload_role], "payload job_id / attempt_id")
+    # The digests of the bytes actually read, for the Git gate's base-branch binding. The
+    # assignment_id is the draw's identity and is deliberately not compared with attempt_id.
+    run.summary.update(spec_sha256=spec_sha256, assignment_sha256=None, assignment_id=None)
     if manifest.tier == "1_archival":
         assignment_sha256 = artifact_files[paths["witnessed_assignment"]].sha256
+        run.summary.update(
+            assignment_sha256=assignment_sha256,
+            assignment_id=documents["witnessed_assignment"].assignment_id,
+        )
         if ledger.assignment_sha256 != assignment_sha256:
             run.bad(
                 "assignment_sha256_mismatch",
@@ -597,6 +664,7 @@ def validate_envelope(
 
     # 8-9. witness, archival (Tier-1 only) ---------------------------------------
     archival_findings: tuple = ()
+    n_assigned_cones: int | None = None
     if manifest.tier == "1_archival":
         run.stage = "witness"
         assignment: WitnessedAssignment = documents["witnessed_assignment"]
@@ -606,6 +674,7 @@ def validate_envelope(
             run.bad_exception(paths["witnessed_assignment"], exc)
             finish("")
             return run.verdict()
+        n_assigned_cones = len(draw.cone_ids)  # K of archive_audited(0/K): the verified draw
         finish(
             f"quicknet round {assignment.drand_round} verified; "
             f"{len(draw.cone_ids)} cone(s) reproduced from pool {draw.pool_sha256[:12]}"
@@ -628,6 +697,7 @@ def validate_envelope(
 
     # 10. controls ---------------------------------------------------------------
     run.stage = "controls"
+    _check_contributor_authority(run, ledger, manifest.tier, n_assigned_cones, ledger_path)
     controls = evaluate_controls(
         payload.control_summary,
         rules=spec.recovery_control_rules,
@@ -643,11 +713,12 @@ def validate_envelope(
             f"mechanical verdict is {mechanical_pass}"
             + (f" ({', '.join(sorted(set(reasons)))})" if reasons else ""),
         )
-    if ledger.outcome in QUALIFIED_OUTCOMES and not mechanical_pass:
+    if ledger.scientific_outcome in QUALIFIED_OUTCOMES and not mechanical_pass:
         run.bad(
             "unqualified_outcome",
             ledger_path,
-            f"outcome '{ledger.outcome}' needs passing controls and a complete archive transfer",
+            f"scientific_outcome '{ledger.scientific_outcome}' needs passing controls and a "
+            "complete archive transfer",
         )
     run.summary.update(
         control_classification=controls.classification
@@ -657,7 +728,8 @@ def validate_envelope(
     )
     if not finish(
         f"mechanical control verdict {'passed' if mechanical_pass else 'did not pass'}; "
-        f"outcome '{ledger.outcome}', closes_job={ledger.closes_job}"
+        f"execution_status '{ledger.execution_status}', scientific_outcome "
+        f"'{ledger.scientific_outcome}', closes_job={ledger.closes_job}"
     ):
         return run.verdict()
 

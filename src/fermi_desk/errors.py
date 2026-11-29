@@ -114,3 +114,41 @@ class ClosingRuleError(IntakeSchemaError):
 
 class ReconciliationError(IntakeError):
     """A Tier-1 archival submission failed complete pre-cut multiset reconciliation."""
+
+
+# ------------------------------------------------------------- v0.3 intake (P0-B)
+class GitGateError(IntakeError):
+    """The immutable Git tree/blob gate refused a pull request (or could not verify it).
+
+    ``code`` is a stable machine-readable reason; ``path`` is the repository path the
+    violation is about, when there is one.
+    """
+
+    def __init__(self, code: str, detail: str = "", *, path: str | None = None) -> None:
+        self.code = code
+        self.detail = detail
+        self.path = path
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+class ReceiptError(IntakeError):
+    """An intake verification receipt is malformed, inconsistent, or not an acceptance."""
+
+
+class ReceiptSignatureError(ReceiptError):
+    """A receipt's Ed25519 signature did not verify against the external trust root."""
+
+
+class ExactTreeImportError(IntakeError):
+    """The clean exact-tree importer refused to build or publish the import commit."""
+
+
+class TreeMismatchError(ExactTreeImportError):
+    """The tree rebuilt from the base commit plus the admitted blobs is not the signed tree."""
+
+
+class StaleBaseError(ExactTreeImportError):
+    """``main`` is no longer the base commit the receipt was verified against.
+
+    The submission must be re-validated against the new base; nothing was published.
+    """

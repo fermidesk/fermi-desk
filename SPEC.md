@@ -839,6 +839,133 @@ and every live-fetch / promotion script (`scripts/fetch_wlodarczyk_sroka_288k.py
 `scripts/run_wise_fits_gate2.py`, `scripts/run_wise_control_experiment.py`). A clean-commit
 gate can therefore be passed only by a clean live `.git` tree, never by a declaration.
 
+### 4.6 `v0.3.0` P0 Intake & Witness Contract (v0.3.0a / v0.3.0b; **proposed, pending planning ratification**)
+Implements `docs/V0_3_SPEC.md` Sections 2.2, 4.2 and 5 under `src/fermi_desk/intake/`. None of
+it is loaded by the default CLI path: `fermi-desk validate`, `compare` and `ir-drilldown` and
+their digests are unchanged. Rulings `v0.3.0-P1` to `v0.3.0-P5` below are **proposed**; where
+they differ from the wording of `docs/V0_3_SPEC.md` (noted per ruling) that document has not
+been edited.
+
+**Pinned witness (`intake/drand.py`, `intake/witness.py`).** drand quicknet only: chain hash
+`52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971`, scheme
+`bls-unchained-g1-rfc9380`, genesis `1692803367`, period 3 s, public key pinned in code. The
+witness round is the first round at least 1800 s after the GitHub server timestamp of the
+trusted upstream push; no contributor-declared time enters the computation. The pulse's BLS
+signature is verified for exactly that round and the randomness is `SHA-256(signature)`.
+
+**7-field seed framing (`intake/sampler.py`).** With `frame(f1..fn) = u32be(len(f1)) || f1 ||
+...`:
+
+```text
+seed = SHA-256(frame(protocol_version, job_id, assignment_id,   # ASCII
+                     freeze_sha256, chain_hash,                 # 32 raw bytes each
+                     u64be(round), verified_randomness))        # 8 bytes, 32 raw bytes
+```
+
+Golden vector (`fermi-desk/v0.3/p0`, `fixture`, `1`, 32 zero bytes, quicknet, round 42):
+`d57eabdbc713c9bd819df562b0ac067869c90d344255e850073415989a324fe6`. Cones are drawn from
+the canonical pool by a partial Fisher-Yates over a SHA-256 word stream (no NumPy generator).
+
+**`JsonGuardPolicy` digest (`intake/json_guard.py`).** Every Data-Lane byte passes the bounded
+streaming pre-parser before any parser. The audited P0 limits (file < 5,000,000 bytes, depth
+16, 128 members per object, 16,384 elements per array, 100,000 values, 4,096-byte strings,
+128-byte keys, 64-byte numbers, |exponent| <= 308, root object) have canonical-JSON SHA-256
+`3e4c6aaaf3657ceab801a37dd6f337290480ff4483878f8a5689de560a321d5f`. Verdicts and receipts
+carry this digest; a receipt made under another digest cannot be imported.
+
+**Proposed rulings.**
+
+- **`v0.3.0-P1` (orthogonal ledger status).** `LedgerRecord` has no `outcome`. It carries
+  `execution_status` (`completed | technical_failure | audit_pending | expired |
+  withdrawn`), `scientific_outcome` (`qualified_null | qualified_failed_screen |
+  positive_candidate | inconclusive | underpowered | not_applicable`), `evidence_status`
+  (`offline_replayed | independently_retrieved | independent_confirmation | archive_drift`
+  or `archive_audited(k/K)` with `0 <= k <= K`, `K >= 1`, canonical decimals) and
+  `supersession` (`active`, `superseded_by:<record_id>` or `corrected_by:<record_id>`, never
+  the record itself). `closes_job=true` requires `completed` **and** `qualified_null`
+  **and** `qualified_null_controls_passed=true` **and** `active`. A `technical_failure`,
+  `expired` or `withdrawn` run may report only `not_applicable`, `inconclusive` or
+  `underpowered`. A qualified outcome requires passing controls, and the controls flag must
+  equal the mechanical verdict in both directions.
+- **`v0.3.0-P2` (base-branch binding).** A Data-Lane submission is accepted only if its
+  `spec_sha256` and, for Tier-1, its `assignment_sha256` are the SHA-256 of the blobs
+  committed on the base commit at `data/missions/<job_id>/spec.json` and
+  `data/missions/<job_id>/assignment.json` (the registry root is configurable). A
+  self-consistent envelope with its own witness therefore cannot fabricate
+  `server_created_at_utc`. No file exists under `data/missions/` yet (P1).
+- **`v0.3.0-P3` (`assignment_id` is not `attempt_id`).** Seed field 3 is `assignment_id`, the
+  identity of one sky draw, carried by `WitnessedAssignment`. `attempt_id` names one
+  operator's run and lives on `ArtifactManifest`, `LedgerRecord`, the result payload and the
+  path `artifacts/<job_id>/<attempt_id>/`. A reassigned operator gets a new `attempt_id` and
+  reuses the same `assignment_id` and `assignment_sha256`. The seed bytes are unchanged.
+  (`docs/V0_3_SPEC.md` Section 5.1 step 4 still writes `attempt_id` in the seed.)
+- **`v0.3.0-P4` (fail-closed `QUERY_STATUS`).** A TAP reply passes transport iff (a) at least
+  one explicit `QUERY_STATUS` `OK` is present, (b) every `QUERY_STATUS` present, before or
+  after the table, is `OK`, (c) the VOTable stream closed cleanly, and (d) declared row
+  count = `COUNT(*)` = decoded rows, with `MAXREC` unset or `>= COUNT(*) + 1`. This drops
+  the v0.3.0a demand for a trailing `OK`, which a complete TAP reply does not carry.
+- **`v0.3.0-P5` (release-qualified tables; science-value multiset).** `pinned_tables` holds
+  typed `PinnedTableRef(service_id, table_name, release_tag)`. The `release_tag` must carry a
+  version digit; `table_name` is `<release_tag>.<table>` (`gaiadr3.gaia_source`) or, on
+  `irsa_tap` only, a flat `<release_tag>_<rest>` (`allwise_p3as_psd`). A bare `gaia_source`
+  is rejected. Each cone receipt lists `precut_rows` (`source_id` plus archive-text science
+  cells, never JSON numbers), a membership digest, a science-value digest over the sorted
+  `(cone_id, source_id, cells)` rows, the distinct-source count and the join-multiplicity
+  histogram. Reconciliation compares membership, per-source row counts and cells, so an
+  equal-count ID swap, a dropped or duplicated join row, and an edited flux on an unchanged
+  source id are each caught. Cells are compared as text: `1.5` and `1.50` differ.
+- **`v0.3.0-P6` (contributor vs. verifier ledger authority).** `LedgerRecord` keeps all four
+  Section 5.3 fields and every value, for verifier records and materialized boards. A
+  *contributor* Data-Lane envelope is admitted only under these ceilings, enforced in the
+  `controls` stage of `validate_envelope` and therefore by `fermi-desk validate
+  --artifact-only`, by the Git gate, and again by the importer:
+  - `evidence_status` is exactly `offline_replayed` for `0_compute`, and exactly
+    `archive_audited(0/K)` for `1_archival`, where `K` is the number of cones in the verified
+    draw. Any other label, `k > 0`, or another `K` is refused (`forged_evidence_status`):
+    audit and confirmation credit is recorded by a verifier, never self-declared.
+  - A `1_archival` contributor record has `closes_job=false` (`tier1_premature_close`): only
+    a verifier-audited record may close a Tier-1 job. A `0_compute` `offline_replayed`
+    qualified null with passing controls may still set `closes_job=true`.
+  - `supersession` is `active` (`non_active_supersession`): an append-only record cannot
+    arrive already superseded or corrected.
+
+  No admission path for verifier-authored records exists yet; they do not pass through
+  `validate_envelope`, and how they reach `main` is a P1 decision.
+
+**Git immutable-tree reconstruction rule (`intake/git_gate.py`).** A pull request is read only
+through the GitHub Git Database API (pull, ref, commits, trees, blobs), by OID. The gate
+walks the subtrees that differ between `B^{tree}` and `H^{tree}`; every difference must be a
+new `100644` blob, or a directory holding one, at `artifacts/<job_id>/<attempt_id>/...` or
+`ledger/<record_id>.json`, with a name safe against every sibling on `B`. Every tree listing
+used is verified by recomputing its SHA-1 tree OID; a truncated recursive listing is
+discarded and re-read non-recursively with the `recursive` parameter omitted. Each blob's
+Git OID is recomputed from its bytes. The root tree is then rebuilt from `B`'s listings plus
+only the admitted blobs, and **the rebuilt root tree OID must equal `H^{tree}`**. Budgets:
+100,000 logical entries (charged per path), 128 tree reads, 8 MiB per tree response, 32 MiB
+of tree traffic, 32 files, 4,999,999 bytes per blob, 12 MiB in total, 4 directory levels.
+
+**Receipt and trust root (`intake/receipt.py`).** A receipt binds the repository ids, PR
+number, `B`, `B^{tree}`, `H`, `H^{tree}`, the admitted inventory and its digest, the logical
+keys, `spec_sha256`, `assignment_sha256`, the JSON policy digest, the workflow run and every
+stage disposition. Canonical bytes are sorted-key, compact JSON. Signatures are Ed25519 over
+a fixed domain tag plus the canonical bytes; the verifying key is supplied by the caller and
+is never read from the receipt bundle.
+
+**Single-parent exact-tree import rule (`intake/importer.py`).** Only a signed, accepted
+receipt can be imported. In a private bare repository with ambient Git configuration, hooks,
+filters, line-ending conversion, LFS, replace refs and submodules disabled, the importer
+re-verifies the signature and every blob, re-runs the envelope validator, builds
+`T = B^{tree} + admitted blobs`, requires `T == H^{tree}`, and creates one commit `I` with
+**sole parent `B` and tree `T`**. `H` and the fork's history are never fetched. `I` is
+published only by a non-force push while `refs/heads/main == B`; otherwise the import fails
+with `StaleBaseError` and the submission is re-validated against the new base.
+
+**Owner-dispatched workflow (`.github/workflows/validate-data-v03.yml`).** Trigger:
+`repository_dispatch` of type `validate-data-v03` only. Permissions: `contents: read`,
+`pull-requests: read`. It checks out `github.sha` with a SHA-pinned action and
+`persist-credentials: false`, runs `fermi-desk intake verify-tree`, and uploads an unsigned
+receipt. It holds no secret and no signing key; the owner signs after re-verifying locally.
+
 ---
 
 ## 5. Three-Vertical Roadmap & Launch Gate

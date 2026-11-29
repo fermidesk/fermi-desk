@@ -6,12 +6,17 @@ Pure and offline. The independent verifier's re-query is passed in as a structur
 
 Three separate questions are answered, and never collapsed into one flag:
 
-- *transport*: did every cone query finish? Each side must show ``QUERY_STATUS`` ``OK``
-  both before and after the table, and ``COUNT(*)`` must equal the number of decoded
-  rows. ``OVERFLOW``, ``ERROR``, a missing status, or a short row count fail closed.
-- *multiset*: is the complete pre-cut multiset of ``(cone_id, source_id)`` identical on
-  both sides? Row counts alone are not compared: an equal-count ID swap or one omitted
-  control star changes the multiset.
+- *transport* (ruling v0.3.0-P4): did every cone query finish? A reply passes iff
+  (a) at least one explicit ``QUERY_STATUS`` ``OK`` is present, (b) every ``QUERY_STATUS``
+  present, before or after the table, is ``OK`` (``OVERFLOW``, ``ERROR`` and unknown
+  values fail), (c) the VOTable stream closed cleanly, and (d) the declared row count,
+  ``COUNT(*)`` and the number of decoded rows are equal, with ``MAXREC`` either unset or
+  at least ``COUNT(*) + 1`` so that a full reply cannot be an undetected overflow.
+- *multiset* (ruling v0.3.0-P5): is the complete pre-cut content identical on both sides?
+  Three things are compared per cone: membership of ``(cone_id, source_id)``, the exact
+  number of rows per source id (a dropped or duplicated join row changes it), and the
+  science values of every row (a changed flux on an unchanged source id changes them).
+  Row counts alone are never compared.
 - *controls*: does the run qualify as sensitive (not all-masked, controls recovered at or
   above the frozen floor, effective sample size at or above the frozen minimum)?
 
@@ -41,6 +46,7 @@ from fermi_desk.intake.schemas import (
 )
 
 PRECUT_DOMAIN_TAG = b"fermi-desk/v0.3/p0/precut-multiset"
+SCIENCE_DOMAIN_TAG = b"fermi-desk/v0.3/p0/science-multiset"
 QUERY_STATUS_OK = "OK"
 MAX_IDS_PER_FINDING = 10
 
@@ -48,6 +54,7 @@ ControlClass = Literal["qualified", "underpowered", "technical_failure"]
 ReconciliationClass = Literal[
     "qualified", "underpowered", "technical_failure", "multiset_mismatch", "audit_incomplete"
 ]
+ScienceRow = tuple[str, Sequence[str | None]]  # (source_id, science values in column order)
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,7 @@ class ReconciliationReport:
     submitted_transport_complete: bool
     verifier_transport_complete: bool
     multiset_reconciled: bool
+    science_values_reconciled: bool
     n_rows_submitted: int
     n_rows_verifier: int
     classification: ReconciliationClass
@@ -154,7 +162,7 @@ def evaluate_controls(
     return ControlVerdict(False, "technical_failure" if broken else "underpowered", tuple(findings))
 
 
-# --------------------------------------------------------------- per-cone checks
+# ------------------------------------------------------------------- digests
 def precut_multiset_sha256(cone_id: str, source_ids: Sequence[str]) -> str:
     """Digest of one cone's complete pre-cut membership multiset (duplicates preserved).
 
@@ -170,6 +178,58 @@ def precut_multiset_sha256(cone_id: str, source_ids: Sequence[str]) -> str:
     return digest.hexdigest()
 
 
+def _encode_science_values(values: Sequence[str | None]) -> bytes:
+    """``0x00`` for an empty cell, ``0x01 || u32be(len) || bytes`` for a value."""
+    out = bytearray()
+    for value in values:
+        if value is None:
+            out += b"\x00"
+        else:
+            out += b"\x01" + frame_fields([value.encode("ascii")])
+    return bytes(out)
+
+
+def science_multiset_sha256(
+    cone_id: str, columns: Sequence[str], rows: Sequence[ScienceRow]
+) -> str:
+    """Digest of one cone's complete pre-cut science-value multiset (duplicates preserved).
+
+    ``SHA-256(frame(tag, cone_id) || u32be(n_columns) || frame(column) ...
+    || u32be(n_rows) || (frame(source_id) || cells) ...)``. Rows are sorted by numeric
+    source id, then by their encoded cells, so the digest does not depend on the order the
+    archive returned them in. Cells are the archive's own text, compared exactly: the two
+    spellings ``1.5`` and ``1.50`` are different values here.
+    """
+    encoded: list[tuple[int, bytes, bytes]] = []
+    for source_id, values in rows:
+        if len(values) != len(columns):
+            raise ReconciliationError(
+                f"cone {cone_id}: a row for source {source_id} has {len(values)} science "
+                f"value(s) for {len(columns)} column(s)"
+            )
+        encoded.append((int(source_id), source_id.encode("ascii"), _encode_science_values(values)))
+    encoded.sort(key=lambda row: (row[0], row[2]))
+    digest = hashlib.sha256()
+    digest.update(frame_fields([SCIENCE_DOMAIN_TAG, cone_id.encode("ascii")]))
+    digest.update(len(columns).to_bytes(4, "big"))
+    digest.update(frame_fields([column.encode("ascii") for column in columns]))
+    digest.update(len(encoded).to_bytes(4, "big"))
+    for _, source_id, cells in encoded:
+        digest.update(frame_fields([source_id]))
+        digest.update(cells)
+    return digest.hexdigest()
+
+
+def join_multiplicity(source_ids: Sequence[str]) -> dict[str, int]:
+    """``{m: number of distinct source ids that appear in exactly m rows}``, keys as decimals."""
+    histogram = Counter(Counter(source_ids).values())
+    return {str(m): histogram[m] for m in sorted(histogram)}
+
+
+def _science_rows(cone) -> list[ScienceRow]:
+    return [(row.source_id, row.science_values) for row in cone.precut_rows]
+
+
 def render_adql(template: str, cone: ConeCandidate) -> str:
     """Substitute a cone's canonical coordinates into the frozen ADQL template."""
     values = (cone.ra_deg, cone.dec_deg, cone.radius_deg)
@@ -179,41 +239,68 @@ def render_adql(template: str, cone: ConeCandidate) -> str:
     return rendered
 
 
+# --------------------------------------------------------------- per-cone checks
 def _transport_findings(side: str, cone) -> list[Finding]:
+    """Ruling v0.3.0-P4: every condition is required; anything unexpected fails closed."""
     findings: list[Finding] = []
-    for label, status in (
-        ("leading", cone.query_status_leading),
-        ("trailing", cone.query_status_trailing),
-    ):
-        if status is None:
-            findings.append(
-                Finding(
-                    f"{side}_missing_query_status",
-                    cone.cone_id,
-                    f"{label} QUERY_STATUS is absent",
-                )
+    present = [
+        (label, status)
+        for label, status in (
+            ("leading", cone.query_status_leading),
+            ("trailing", cone.query_status_trailing),
+        )
+        if status is not None
+    ]
+    if not present:
+        findings.append(
+            Finding(
+                f"{side}_missing_query_status",
+                cone.cone_id,
+                "no QUERY_STATUS is present: an explicit OK is required",
             )
-        elif status != QUERY_STATUS_OK:
+        )
+    for label, status in present:
+        if status != QUERY_STATUS_OK:
             code = "overflow" if status == "OVERFLOW" else "query_error"
             findings.append(
                 Finding(f"{side}_{code}", cone.cone_id, f"{label} QUERY_STATUS is {status!r}")
             )
-    n_rows = len(cone.precut_source_ids)
-    if cone.count_star != n_rows:
+    if not cone.votable_complete:
+        findings.append(
+            Finding(
+                f"{side}_votable_incomplete",
+                cone.cone_id,
+                "the VOTable stream did not close cleanly",
+            )
+        )
+    n_rows = len(cone.precut_rows)
+    if not cone.declared_row_count == cone.count_star == n_rows:
         findings.append(
             Finding(
                 f"{side}_row_count_mismatch",
                 cone.cone_id,
-                f"COUNT(*) = {cone.count_star} but {n_rows} rows were decoded",
+                f"declared row count {cone.declared_row_count}, COUNT(*) {cone.count_star} "
+                f"and {n_rows} decoded rows must be equal",
+            )
+        )
+    if cone.maxrec is not None and cone.maxrec < cone.count_star + 1:
+        findings.append(
+            Finding(
+                f"{side}_maxrec_too_small",
+                cone.cone_id,
+                f"MAXREC {cone.maxrec} < COUNT(*) + 1 = {cone.count_star + 1}: a full reply "
+                "could be an undetected overflow",
             )
         )
     return findings
 
 
-def _receipt_findings(receipt: ConeQueryReceipt, spec: Phase0MissionSpec | None) -> list[Finding]:
+def _receipt_findings(
+    receipt: ConeQueryReceipt, columns: Sequence[str], spec: Phase0MissionSpec | None
+) -> list[Finding]:
     findings: list[Finding] = []
-    digest = precut_multiset_sha256(receipt.cone_id, receipt.precut_source_ids)
-    if digest != receipt.precut_multiset_sha256:
+    source_ids = receipt.source_ids()
+    if precut_multiset_sha256(receipt.cone_id, source_ids) != receipt.precut_multiset_sha256:
         findings.append(
             Finding(
                 "submitted_multiset_digest_mismatch",
@@ -221,14 +308,34 @@ def _receipt_findings(receipt: ConeQueryReceipt, spec: Phase0MissionSpec | None)
                 "precut_multiset_sha256 is not the digest of the listed pre-cut source ids",
             )
         )
+    science = science_multiset_sha256(receipt.cone_id, columns, _science_rows(receipt))
+    if science != receipt.science_multiset_sha256:
+        findings.append(
+            Finding(
+                "submitted_science_digest_mismatch",
+                receipt.cone_id,
+                "science_multiset_sha256 is not the digest of the listed pre-cut rows",
+            )
+        )
+    histogram = join_multiplicity(source_ids)
+    if receipt.n_distinct_sources != len(set(source_ids)) or receipt.join_multiplicity != histogram:
+        findings.append(
+            Finding(
+                "submitted_join_multiplicity_mismatch",
+                receipt.cone_id,
+                f"declared {receipt.n_distinct_sources} distinct source(s) with multiplicity "
+                f"{dict(sorted(receipt.join_multiplicity.items()))}; the rows hold "
+                f"{len(set(source_ids))} with {histogram}",
+            )
+        )
     excluded = sum(receipt.exclusion_counts.values())
-    if excluded + receipt.n_after_cuts != len(receipt.precut_source_ids):
+    if excluded + receipt.n_after_cuts != len(source_ids):
         findings.append(
             Finding(
                 "submitted_cut_accounting_mismatch",
                 receipt.cone_id,
                 f"{excluded} excluded + {receipt.n_after_cuts} kept != "
-                f"{len(receipt.precut_source_ids)} pre-cut rows",
+                f"{len(source_ids)} pre-cut rows",
             )
         )
     if spec is not None:
@@ -279,7 +386,7 @@ def check_submission(
         )
     for receipt in submission.cones:
         findings.extend(_transport_findings("submitted", receipt))
-        findings.extend(_receipt_findings(receipt, spec))
+        findings.extend(_receipt_findings(receipt, submission.science_columns, spec))
     return tuple(findings)
 
 
@@ -291,9 +398,10 @@ def _id_sample(ids: Sequence[str]) -> str:
 
 
 def _multiset_findings(submission: ArchivalSubmission, verifier: VerifierRequery) -> list[Finding]:
+    """Membership and exact per-source row counts, cone by cone."""
     findings: list[Finding] = []
-    submitted = {c.cone_id: Counter(c.precut_source_ids) for c in submission.cones}
-    requeried = {c.cone_id: Counter(c.precut_source_ids) for c in verifier.cones}
+    submitted = {c.cone_id: Counter(c.source_ids()) for c in submission.cones}
+    requeried = {c.cone_id: Counter(c.source_ids()) for c in verifier.cones}
     for cone_id in sorted(set(submitted) & set(requeried)):
         mine, theirs = submitted[cone_id], requeried[cone_id]
         omitted = list((theirs - mine).elements())
@@ -314,6 +422,59 @@ def _multiset_findings(submission: ArchivalSubmission, verifier: VerifierRequery
                     cone_id,
                     f"{len(unexpected)} submitted row(s) absent from the archive re-query: "
                     f"{_id_sample(unexpected)}",
+                )
+            )
+        changed = sorted(
+            (sid for sid in set(mine) & set(theirs) if mine[sid] != theirs[sid]), key=int
+        )
+        if changed:
+            shown = ", ".join(
+                f"{sid} (submitted {mine[sid]}, archive {theirs[sid]})"
+                for sid in changed[:MAX_IDS_PER_FINDING]
+            )
+            more = len(changed) - MAX_IDS_PER_FINDING
+            findings.append(
+                Finding(
+                    "join_multiplicity_mismatch",
+                    cone_id,
+                    f"{len(changed)} source id(s) with a different number of join rows: "
+                    f"{shown}" + (f" (+{more} more)" if more > 0 else ""),
+                )
+            )
+    return findings
+
+
+def _science_findings(submission: ArchivalSubmission, verifier: VerifierRequery) -> list[Finding]:
+    """Science values of every row, for source ids whose row counts already agree."""
+    if submission.science_columns != verifier.science_columns:
+        return [
+            Finding(
+                "science_columns_mismatch",
+                None,
+                f"submitted columns {submission.science_columns} != verifier columns "
+                f"{verifier.science_columns}",
+            )
+        ]
+    findings: list[Finding] = []
+    requeried = {c.cone_id: c for c in verifier.cones}
+    for cone in submission.cones:
+        other = requeried.get(cone.cone_id)
+        if other is None:
+            continue
+        mine = Counter((sid, tuple(values)) for sid, values in _science_rows(cone))
+        theirs = Counter((sid, tuple(values)) for sid, values in _science_rows(other))
+        if mine == theirs:
+            continue
+        mine_ids, their_ids = Counter(cone.source_ids()), Counter(other.source_ids())
+        differing = {sid for sid, _ in (mine - theirs)} | {sid for sid, _ in (theirs - mine)}
+        changed = [sid for sid in differing if mine_ids[sid] == their_ids[sid]]
+        if changed:
+            findings.append(
+                Finding(
+                    "science_value_mismatch",
+                    cone.cone_id,
+                    f"{len(changed)} source id(s) whose science values differ from the "
+                    f"archive re-query: {_id_sample(changed)}",
                 )
             )
     return findings
@@ -350,6 +511,7 @@ def reconcile_archival_submission(
         verifier_findings.extend(_transport_findings("verifier", cone))
 
     multiset_findings = _multiset_findings(submission, verifier)
+    science_findings = _science_findings(submission, verifier)
     count_findings = [
         Finding(
             "count_star_mismatch",
@@ -365,12 +527,13 @@ def reconcile_archival_submission(
     submitted_ok = not submitted_findings
     verifier_ok = not verifier_findings
     multiset_ok = not multiset_findings and not count_findings
+    science_ok = not science_findings
     classification: ReconciliationClass
     if not submitted_ok:
         classification = "technical_failure"
     elif not verifier_ok:
         classification = "audit_incomplete"
-    elif not multiset_ok:
+    elif not (multiset_ok and science_ok):
         classification = "multiset_mismatch"
     else:
         classification = control_verdict.classification
@@ -380,14 +543,16 @@ def reconcile_archival_submission(
             + verifier_findings
             + count_findings
             + multiset_findings
+            + science_findings
             + list(control_verdict.findings)
         ),
         control_verdict=control_verdict,
         submitted_transport_complete=submitted_ok,
         verifier_transport_complete=verifier_ok,
         multiset_reconciled=multiset_ok,
-        n_rows_submitted=sum(len(c.precut_source_ids) for c in submission.cones),
-        n_rows_verifier=sum(len(c.precut_source_ids) for c in verifier.cones),
+        science_values_reconciled=science_ok,
+        n_rows_submitted=sum(len(c.precut_rows) for c in submission.cones),
+        n_rows_verifier=sum(len(c.precut_rows) for c in verifier.cones),
         classification=classification,
     )
 

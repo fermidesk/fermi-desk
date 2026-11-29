@@ -7,7 +7,7 @@ Wire formats (``u32be`` / ``u64be`` are unsigned big-endian integers)::
 
     frame(f1, ..., fn) = u32be(len(f1)) || f1 || ... || u32be(len(fn)) || fn
 
-    seed = SHA-256(frame(protocol_version, job_id, attempt_id,      # ASCII bytes
+    seed = SHA-256(frame(protocol_version, job_id, assignment_id,   # ASCII bytes
                          freeze_sha256, chain_hash,                 # 32 raw bytes each
                          u64be(round),                              # 8 bytes
                          verified_randomness))                      # 32 raw bytes
@@ -80,7 +80,7 @@ def _raw32(value: object, name: str) -> bytes:
 def derive_assignment_seed(
     protocol_version: str,
     job_id: str,
-    attempt_id: str,
+    assignment_id: str,
     freeze_sha256: bytes,
     chain_hash: bytes,
     round: int,
@@ -93,7 +93,7 @@ def derive_assignment_seed(
         [
             _ascii_token(protocol_version, "protocol_version"),
             _ascii_token(job_id, "job_id"),
-            _ascii_token(attempt_id, "attempt_id"),
+            _ascii_token(assignment_id, "assignment_id"),
             _raw32(freeze_sha256, "freeze_sha256"),
             _raw32(chain_hash, "chain_hash"),
             round.to_bytes(8, "big"),
