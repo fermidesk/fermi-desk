@@ -158,6 +158,7 @@ def plain_graph(tmp_path_factory):
     """The project graph with primaries only (single-survey state)."""
     root = tmp_path_factory.mktemp("plain_root")
     shutil.copytree(ROOT / "data", root / "data", ignore=shutil.ignore_patterns("cache", "fits"))
+    shutil.copy(ROOT / "CITATION.cff", root / "CITATION.cff")  # checked by validate
     _strip_background(root)
     return load_factor_graph(root)
 
@@ -167,6 +168,7 @@ def merged_root(tmp_path_factory, synthetic):
     """A project root whose data/ tree declares the synthetic background as an extension."""
     root = tmp_path_factory.mktemp("merged_root")
     shutil.copytree(ROOT / "data", root / "data", ignore=shutil.ignore_patterns("cache", "fits"))
+    shutil.copy(ROOT / "CITATION.cff", root / "CITATION.cff")  # checked by validate
     _strip_background(root)
     parent_doc = yaml.safe_load((ROOT / "data/surveys" / f"{PARENT}.yaml").read_text("utf-8"))
     _write_extension(root, synthetic.doc, parent_doc)
@@ -1494,6 +1496,7 @@ def overlay_root(overlay_run, script, tmp_path_factory):
     assert script.promote(overlay_run.receipt2_path, out) == 0
     root = tmp / "root"
     shutil.copytree(ROOT / "data", root / "data", ignore=shutil.ignore_patterns("cache", "fits"))
+    shutil.copy(ROOT / "CITATION.cff", root / "CITATION.cff")  # checked by validate
     (root / BACKGROUND_SUMMARY_PATH).write_bytes(out.read_bytes())
     doc = json.loads(out.read_bytes())
     _repin(root, _file_sha(out), doc["shells"]["n_stars"])

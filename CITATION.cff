@@ -1,0 +1,27 @@
+cff-version: "1.2.0"
+message: >-
+  If you use this software, its pinned catalogs and calibrations, or results derived from
+  it, please cite it using the metadata in this file and name the exact version or commit
+  you used.
+title: "fermi-desk: Empirical Constraint & Experimental Design Desk for the Fermi Paradox"
+abstract: >-
+  An executable empirical constraint engine and Bayesian Optimal Experimental Design (BOED)
+  desk for the Fermi paradox. It scores registered hypotheses against published
+  technosignature nulls with explicit data tiers, units and deterministic seeded replay,
+  ranks archival and compute jobs by expected information gain, and treats null results and
+  failed screens as first-class outputs.
+type: software
+authors:
+  - name: "fermi-desk Maintainers"
+version: "0.2.3"
+license: MIT
+repository-code: "https://github.com/fermidesk/fermi-desk"
+url: "https://fermidesk.org"
+keywords:
+  - fermi-paradox
+  - seti
+  - technosignatures
+  - astrobiology
+  - bayesian-inference
+  - optimal-experimental-design
+  - reproducible-research

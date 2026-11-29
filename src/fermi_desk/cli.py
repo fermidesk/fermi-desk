@@ -1437,7 +1437,7 @@ def serve(
         typer.Option(
             "--prewarm/--no-prewarm",
             help="Fill the seed-42 caches (health, default and finite-disk compare, radio / "
-            "infrared drill-downs, adversary, queue) before accepting requests.",
+            "infrared drill-downs, adversary, queue, board) before accepting requests.",
         ),
     ] = False,
     root: Root = None,
@@ -1736,7 +1736,17 @@ def queue_claim(
     db: DbOpt = None,
     root: Root = None,
 ) -> None:
-    """Claim an open job."""
+    """Claim an open job.
+
+    A Tier-0 job is claimed locally. A witnessed Tier-1 mission is never claimed by this
+    command: it prints a non-exclusive claim request for the mission's canonical GitHub
+    issue (job id, spec and assignment digests). Only a maintainer's reply grants it.
+    """
+    graph = load_factor_graph(root)
+    mission = _mission(graph.root, job_id)
+    if mission is not None and mission.tier == "1_archival":
+        _print_claim_request(mission, by)
+        return
     _, store = _store(db, root)
     try:
         store.claim(job_id, by)
@@ -1806,6 +1816,48 @@ def queue_reject(
 
 def _summarise_job(job_id: str, res: dict) -> None:
     """Human-readable summary of a completed job's deterministic output."""
+    if "cells" in res and "max_abs_headline_log10_bf" in res:
+        t = _table(
+            f"{job_id}: verified headline log10 BF by cell",
+            (
+                "cell",
+                "R_gal [kpc]",
+                "profile",
+                "T prior [Gyr]",
+                "earth_unreached",
+                "radio",
+                "HEADLINE (verified)",
+                "local approx",
+                "results_sha256",
+            ),
+        )
+        for c in res["cells"]:
+            lo, hi = c["lookback_prior_bounds_gyr"]
+            t.add_row(
+                c["cell_id"],
+                f"{c['galactic_disk_radius_kpc']:g}",
+                c["disk_profile"],
+                f"{lo:g} - {hi:g}",
+                _fmt(c["earth_unreached"], "+.5f"),
+                _fmt(c["radio"], "+.3e"),
+                _fmt(c["headline_log10_bf"], "+.5f"),
+                c["local_approx_status"],
+                c["results_sha256"][:16],
+            )
+        console.print(t)
+        console.print(
+            escape(
+                f"  max |headline log10 BF| = {_fmt(res['max_abs_headline_log10_bf'], '.6f')} "
+                f"-> decision rule: {res['decision']}"
+            )
+        )
+        console.print(
+            escape(
+                f"  next: `fermi-desk queue replay {job_id}` (the replay is the recovery "
+                f"control), then `fermi-desk submit {job_id} --by <handle>`"
+            )
+        )
+        return
     if "thresholds" in res and "rows" in res and "t_grid_gyr" in res:
         a, b = res["pair"]
         for hid, th in res["thresholds"].items():
@@ -2063,14 +2115,6 @@ def intake_verify_tree(
 @intake_app.command("import-receipt")
 def intake_import_receipt(
     receipt: Annotated[Path, typer.Option("--receipt", help="Signed receipt bundle (JSON).")],
-    trust_root: Annotated[
-        Path,
-        typer.Option(
-            "--trust-root",
-            help="File holding the Ed25519 trust-root public key (64 hex characters). The key "
-            "is never taken from the receipt.",
-        ),
-    ],
     remote: Annotated[
         str, typer.Option("--remote", help="Upstream repository URL or path (fetch and push).")
     ],
@@ -2119,6 +2163,31 @@ def intake_import_receipt(
         ),
     ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+    verifying_key: Annotated[
+        Path | None,
+        typer.Option(
+            "--verifying-key",
+            "--trust-root",
+            help="File holding the Ed25519 verifying key, one line `ed25519:<64 hex>` (alias: "
+            "--trust-root ). Default: the pinned trust root at data/intake/ trust_root.pub . "
+            "The key is never taken from the receipt.",
+        ),
+    ] = None,
+    gpg_sign: Annotated[
+        bool,
+        typer.Option(
+            "--gpg-sign",
+            "-S",
+            help="Also sign the import commit with OpenPGP (git commit-tree -S).",
+        ),
+    ] = False,
+    gpg_key_id: Annotated[
+        str | None, typer.Option("--gpg-key-id", help="OpenPGP key id for --gpg-sign.")
+    ] = None,
+    gpg_program: Annotated[
+        str | None, typer.Option("--gpg-program", help="Signing program for --gpg-sign.")
+    ] = None,
+    root: Root = None,
 ) -> None:
     """Import a signed, accepted receipt as one single-parent commit with the exact tree.
 
@@ -2137,7 +2206,8 @@ def intake_import_receipt(
     if (blobs_dir is None) == (not fetch_blobs):
         raise typer.BadParameter("give exactly one of --blobs-dir and --fetch-blobs")
     try:
-        public_key = _read_key_file(trust_root, "trust-root public key")
+        signing = _commit_signing(gpg_sign, gpg_key_id, gpg_program)
+        public_key = _trust_root(verifying_key, root)
         bundle_bytes = receipt.read_bytes()
         # The signature is checked before anything the receipt names is read or fetched.
         verified = verify_signed_receipt(bundle_bytes, public_key)
@@ -2170,6 +2240,7 @@ def intake_import_receipt(
             commit_date=commit_date,
             work_dir=work_dir,
             credential_helper=credential_helper,
+            signing=signing,
         )
     except (IntakeError, OSError) as exc:
         _intake_fail(exc)
@@ -2189,6 +2260,7 @@ def intake_import_receipt(
         ("record", result.record_id),
         ("receipt sha256", result.receipt_sha256),
         ("trust root key id", key_id(public_key)),
+        ("OpenPGP-signed commit", str(result.gpg_signed)),
         ("remote", result.remote),
         ("kept repository", result.repository or "-"),
     ):
@@ -2201,6 +2273,905 @@ def intake_import_receipt(
             "[yellow]DRY RUN[/] nothing was published; re-run with --push to publish "
             f"{result.import_commit[:12]} to {result.target_ref}"
         )
+
+
+# ------------------------------------------- v0.3 P1-A: missions, ledger, submit
+def _mission(root: Path, job_id: str):
+    """The registered mission of a job, or None. Loaded lazily (strict intake schemas)."""
+    from fermi_desk.intake.missions import load_mission
+
+    try:
+        return load_mission(root, job_id)
+    except FermiDeskError as exc:
+        _fail(exc)
+
+
+def _step_text(step: dict) -> str:
+    """A typed CLI step rendered for a human: verb, known arguments, <required inputs>."""
+    parts = ["fermi-desk", *step["verb"]]
+    for key, value in step["args"].items():
+        parts.append(str(value) if key == "job_id" else f"--{key.replace('_', '-')} {value}")
+    for name in step["inputs"]:
+        parts.append(f"--{name.replace('_', '-')} <{name}>")
+    return " ".join(parts)
+
+
+def _print_claim_request(mission, operator: str) -> None:
+    import re
+
+    from fermi_desk.intake.ledger import claim_request
+
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", operator) is None:
+        raise typer.BadParameter("--by must be a GitHub login for a Tier-1 claim request")
+    if mission.assignment is None:
+        console.print(
+            escape(
+                f"{mission.job_id} is frozen but not witnessed yet: no "
+                f"{mission.assignment_path} is committed, so its cones are not drawn and "
+                "there is nothing to claim. Its issue is opened after the assignment lands."
+            )
+        )
+        raise typer.Exit(code=1)
+    request = claim_request(mission, operator)
+    console.rule(f"Tier-1 claim request for {mission.job_id} (non-exclusive)")
+    console.print(
+        escape(
+            "This prints a request; it grants nothing and changes no file. Post it as a "
+            f"comment on the mission's canonical issue (title '{request['issue_title']}'): "
+            f"{request['issue_search_url']}"
+        )
+    )
+    typer.echo("")
+    typer.echo(request["comment_body"])
+    typer.echo("")
+    console.print(
+        escape(
+            "The first eligible request (by GitHub server time) receives one maintainer grant "
+            "naming operator, job, attempt id and a 72-hour window. A reassigned operator "
+            "reuses the same drawn cones."
+        )
+    )
+
+
+@queue_app.command("show")
+def queue_show(
+    job_id: str,
+    db: DbOpt = None,
+    root: Root = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print the typed job contract as JSON.")
+    ] = False,
+) -> None:
+    """Show one job: its frozen spec digest, lane, tier, assignment and typed CLI steps."""
+    from fermi_desk.inference.engine import git_state
+    from fermi_desk.intake.ledger import job_contract, load_snapshot
+    from fermi_desk.queue.store import JOB_DEFINITIONS, JobStore, job_parameters
+
+    graph = load_factor_graph(root)
+    try:
+        snapshot = load_snapshot(graph.root)
+    except FermiDeskError as exc:
+        _fail(exc)
+    mission = snapshot.missions.get(job_id)
+    definition = next((j for j in JOB_DEFINITIONS if j.job_id == job_id), None)
+    if mission is None and definition is None:
+        console.print(f"[red]unknown job {escape(job_id)!r}[/] (see `fermi-desk queue list`)")
+        raise typer.Exit(code=1)
+    tier = mission.tier if mission is not None else definition.tier
+    path = db or graph.root / "runs" / "queue.sqlite"
+    row = None
+    if path.is_file():  # read-only: `show` never creates or seeds a database
+        try:
+            store = JobStore(path, read_only=True)
+            row = store.get(job_id)
+            store.close()
+        except FermiDeskError:
+            row = None
+    as_of_commit, _ = git_state(graph.root)
+    contract = job_contract(job_id, tier, mission, snapshot.states.get(job_id), as_of_commit)
+    doc = {
+        "job_id": job_id,
+        "tier": tier,
+        "title": (mission.spec.title if mission is not None else None)
+        or (definition.title if definition is not None else None),
+        "queue_status": row["status"] if row is not None else None,
+        "source": definition.source if definition is not None else None,
+        **contract,
+    }
+    if mission is not None:
+        spec = mission.spec
+        doc.update(
+            spec_path=mission.spec_path,
+            question=spec.question,
+            hypothesis_id=spec.hypothesis_id,
+            competing_hypothesis_id=spec.competing_hypothesis_id,
+            assignment_path=mission.assignment_path if mission.assignment else None,
+            assigned_cones=list(mission.assigned_cones),
+            qualified_null_criteria=spec.qualified_null_criteria.model_dump(mode="json"),
+            recovery_control_rules=spec.recovery_control_rules.model_dump(mode="json"),
+            stopping_rules=[r.model_dump(mode="json") for r in spec.stopping_rules],
+        )
+    if json_out:
+        typer.echo(json.dumps(doc, indent=2, sort_keys=True))
+        return
+    console.rule(f"fermi-desk queue show {job_id}")
+    t = _table(doc["title"] or job_id, ("field", "value"))
+    rows = [
+        ("tier", tier),
+        ("lane", doc["lane"] or "- (built-in job: no Data-Lane mission spec)"),
+        ("queue status", doc["queue_status"] or "- (queue not seeded: `fermi-desk queue seed`)"),
+        ("source", doc["source"] or "-"),
+    ]
+    if mission is not None:
+        rows += [
+            ("mission spec", mission.spec_path),
+            ("spec_sha256", mission.spec_sha256),
+            ("hypothesis", f"{spec.hypothesis_id} vs {spec.competing_hypothesis_id}"),
+            ("assignment status", mission.assignment_status),
+        ]
+        if mission.assignment is not None:
+            rows += [
+                ("assignment", mission.assignment_path),
+                ("assignment_sha256", mission.assignment_sha256),
+                ("assignment_id", mission.assignment.assignment_id),
+                ("drand round", str(mission.assignment.drand_round)),
+                ("drawn cones", ", ".join(mission.assigned_cones)),
+            ]
+        elif mission.tier == "1_archival":
+            rows.append(
+                (
+                    "assignment",
+                    f"pending: {len(spec.sky_mask.candidate_cones)}-cone pool frozen, "
+                    f"{spec.max_cones} cones are drawn by the first drand quicknet round at "
+                    "least 30 minutes after the spec reached main",
+                )
+            )
+        rows += [
+            ("evidence_status", doc["evidence_status"] or "- (no ledger record)"),
+            ("closed by", doc["closed_by_record_id"] or "- (open)"),
+            ("issue", doc["issue_url"] or f"none recorded; title '{doc['issue_title']}'"),
+            ("as_of_commit", as_of_commit),
+        ]
+    for label, value in rows:
+        t.add_row(label, escape(str(value)))
+    console.print(t)
+    if mission is not None:
+        if spec.question:
+            console.print(escape(f"Question: {spec.question}"))
+        crit, rules = spec.qualified_null_criteria, spec.recovery_control_rules
+        console.print(
+            escape(
+                f"Qualified-null criteria (min_n_unmasked {crit.min_n_unmasked}, "
+                f"min_n_effective {crit.min_n_effective}): {crit.description}"
+            )
+        )
+        console.print(
+            escape(
+                f"Recovery controls (min injected {rules.min_controls_injected}, min recovery "
+                f"{rules.min_control_recovery_rate:g}): {rules.description}"
+            )
+        )
+        for rule in spec.stopping_rules:
+            console.print(escape(f"Stopping rule {rule.rule_id}: {rule.description}"))
+    elif definition is not None:
+        params = job_parameters(graph, definition)
+        console.print(escape(f"Parameters: {json.dumps(params, sort_keys=True)}"))
+    steps = _table(
+        "Typed CLI steps (structured in --json and GET /api/queue; never a shell string)",
+        ("step", "invocation"),
+    )
+    for step in contract["cli_steps"]:
+        steps.add_row(step["step"], escape(_step_text(step)))
+    console.print(steps)
+
+
+@queue_app.command("rebuild")
+def queue_rebuild(
+    db: DbOpt = None,
+    board: Annotated[
+        Path | None, typer.Option("--board", help="Board path (default runs/board.json).")
+    ] = None,
+    root: Root = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+) -> None:
+    """Regenerate runs/board.json and runs/queue.sqlite atomically from one snapshot.
+
+    Reads the mission registry, the append-only ledger and the built-in jobs of this tree,
+    verifies them, and replaces both files (temporary file + os.replace). Both are stamped
+    with the same as_of_commit (git-backed) and generated_at_utc. The queue database is
+    rebuilt from empty: local claims and runs are not carried over (their receipts under
+    runs/queue/ are untouched).
+    """
+    from fermi_desk.intake.ledger import rebuild
+
+    graph = load_factor_graph(root)
+    target = db or graph.root / "runs" / "queue.sqlite"
+    local = []
+    if target.is_file():  # what a rebuild resets: say so before replacing the file
+        from fermi_desk.queue.store import JobStore
+
+        try:
+            store = JobStore(target, read_only=True)
+            local = [
+                r["job_id"]
+                for r in store.list()
+                if r["status"] == "claimed"
+                or (r["status"] == "completed" and r["tier"] == "0_compute")
+            ]
+            store.close()
+        except FermiDeskError:
+            local = []
+    try:
+        result = rebuild(graph, queue_path=db, board_path=board)
+    except (FermiDeskError, OSError) as exc:
+        # OSError: a destination that cannot be replaced, for example a database held open
+        # by a running server. Nothing is half-written: each file is moved into place whole.
+        _fail(exc)
+    if json_out:
+        typer.echo(
+            json.dumps(
+                {
+                    "board_path": _rel(result.board_path, graph.root),
+                    "queue_path": _rel(result.queue_path, graph.root),
+                    "as_of_commit": result.as_of_commit,
+                    "generated_at_utc": result.generated_at_utc,
+                    "board_sha256": result.board_sha256,
+                    "counts": result.board["counts"],
+                    "completed_by_ledger": list(result.completed_by_ledger),
+                    "local_rows_reset": local,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return
+    counts = result.board["counts"]
+    console.print(
+        escape(
+            f"Rebuilt {_rel(result.board_path, graph.root)} and "
+            f"{_rel(result.queue_path, graph.root)} | as_of_commit={result.as_of_commit} | "
+            f"generated_at_utc={result.generated_at_utc} | board_sha256={result.board_sha256}"
+        )
+    )
+    console.print(
+        escape(
+            f"  missions {counts['missions']} ({counts['missions_completed']} completed) | "
+            f"jobs {counts['jobs']} ({counts['jobs_completed']} completed) | ledger records "
+            f"{counts['ledger_records']} ({counts['ledger_records_active']} active) | "
+            f"completed by the ledger: {list(result.completed_by_ledger) or 'none'}"
+        )
+    )
+    if local:
+        console.print(
+            escape(
+                f"  local queue state was reset for {local}: a rebuild starts from main "
+                "(run receipts under runs/queue/ are kept)"
+            )
+        )
+
+
+def _load_json_file(path: Path, what: str) -> dict:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(f"cannot read the {what} {path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise typer.BadParameter(f"the {what} {path} is not a JSON object")
+    return doc
+
+
+@app.command()
+def submit(
+    job_id: str,
+    by: Annotated[str, typer.Option("--by", help="Your GitHub login (the accountable operator).")],
+    attempt_id: Annotated[
+        str | None,
+        typer.Option("--attempt-id", help="Attempt id (default: <login>-<output digest prefix>)."),
+    ] = None,
+    record_id: Annotated[
+        str | None, typer.Option("--record-id", help="Ledger record id (default: derived).")
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--out-dir",
+            help="Empty directory to write into (default runs/submissions/<job_id>/<attempt_id>).",
+        ),
+    ] = None,
+    run_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--run-output", help="Tier-0: the JSON written by `queue run` (default: latest)."
+        ),
+    ] = None,
+    replay_output: Annotated[
+        Path | None,
+        typer.Option(
+            "--replay-output", help="Tier-0: the JSON written by `queue replay` (default: latest)."
+        ),
+    ] = None,
+    archival_submission: Annotated[
+        Path | None,
+        typer.Option(
+            "--archival-submission", help="Tier-1: the ArchivalSubmission JSON of your run."
+        ),
+    ] = None,
+    outcome: Annotated[
+        str | None,
+        typer.Option(
+            "--outcome",
+            help="Tier-1 only, and only when the controls pass and the mission freezes no "
+            "decision rule: the scientific_outcome you report.",
+        ),
+    ] = None,
+    harness: Annotated[
+        str | None, typer.Option("--harness", help="Opt-in telemetry: the agent harness used.")
+    ] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Opt-in telemetry: the model used.")
+    ] = None,
+    db: DbOpt = None,
+    root: Root = None,
+) -> None:
+    """Assemble a Data-Lane submission, validate it, and write the 5-part PR handoff.
+
+    Writes <out-dir>/envelope/ (artifacts/<job_id>/<attempt_id>/... and
+    ledger/<record_id>.json: exactly what the pull request adds) and
+    <out-dir>/PR_HANDOFF.md, then runs `fermi-desk validate --artifact-only` over the
+    envelope. Exits 1 if the envelope does not validate. Offline; nothing is committed,
+    pushed or opened.
+    """
+    from datetime import UTC, datetime
+
+    from fermi_desk.errors import IntakeError
+    from fermi_desk.inference.engine import git_state
+    from fermi_desk.intake import submit as assembly
+    from fermi_desk.intake.artifact_validator import validate_artifact_dir
+
+    graph = load_factor_graph(root)
+    mission = _mission(graph.root, job_id)
+    if mission is None:
+        console.print(
+            f"[red]{escape(job_id)}[/] has no mission spec under data/missions/: only a "
+            "registered Data-Lane mission can be submitted"
+        )
+        raise typer.Exit(code=1)
+    created = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    telemetry = {"harness": harness, "model": model, "model_family": None} if harness else None
+    try:
+        if mission.tier == "0_compute":
+            run_doc, replay_doc = _locate_run(graph, db, job_id, run_output, replay_output)
+            bundle = assembly.assemble_compute_submission(
+                mission,
+                run_doc,
+                replay_doc,
+                operator=by,
+                attempt_id=attempt_id,
+                record_id=record_id,
+                created_at_utc=created,
+                harness=telemetry,
+            )
+        else:
+            if archival_submission is None:
+                raise typer.BadParameter(
+                    "a Tier-1 mission is submitted from --archival-submission <file>"
+                )
+            code_git_sha, _ = git_state(graph.root)
+            bundle = assembly.assemble_archival_submission(
+                mission,
+                archival_submission.read_bytes(),
+                operator=by,
+                code_git_sha=code_git_sha,
+                attempt_id=attempt_id,
+                record_id=record_id,
+                outcome=outcome,
+                created_at_utc=created,
+                harness=telemetry,
+            )
+        target = out_dir or (graph.root / "runs" / "submissions" / job_id / bundle.attempt_id)
+        envelope = assembly.write_envelope(bundle, target)
+    except (IntakeError, OSError) as exc:
+        _intake_fail(exc)
+    verdict = validate_artifact_dir(envelope)
+    handoff = assembly.render_handoff(mission, bundle, verdict)
+    handoff_path = target / assembly.HANDOFF_NAME
+    handoff_path.write_text(handoff, encoding="utf-8", newline="\n")
+    console.rule(f"fermi-desk submit {job_id}")
+    stages = _table("fermi-desk validate --artifact-only", ("stage", "status", "detail"))
+    colours = {"pass": "[green]PASS[/]", "fail": "[red]FAIL[/]", "skipped": "[yellow]SKIPPED[/]"}
+    for stage in verdict.stages:
+        stages.add_row(stage.stage, colours[stage.status], escape(stage.detail))
+    console.print(stages)
+    for e in verdict.errors:
+        where = f" {escape(e.path)}" if e.path else ""
+        stage = escape(f"[{e.stage}]")
+        console.print(f"[red]ERROR[/] {stage} {e.code}{where}: {escape(e.detail)}")
+    ledger = bundle.ledger
+    console.print(
+        escape(
+            f"record {bundle.record_id} | attempt {bundle.attempt_id} | execution_status="
+            f"{ledger['execution_status']} | scientific_outcome={ledger['scientific_outcome']} | "
+            f"evidence_status={ledger['evidence_status']} | closes_job={ledger['closes_job']} | "
+            f"controls={bundle.controls_classification}"
+        )
+    )
+    console.print(escape(f"envelope: {_rel(envelope, graph.root)} ({len(bundle.files)} files)"))
+    console.print(escape(f"PR handoff: {_rel(handoff_path, graph.root)}"))
+    console.print(
+        escape(
+            "Next: in your fork, on a branch from the current main, copy the envelope's "
+            "artifacts/ and ledger/ into the repository root (new files only), open one pull "
+            f"request, and paste {assembly.HANDOFF_NAME} as its body. Change nothing else."
+        )
+    )
+    typer.echo("")
+    typer.echo(handoff)
+    if not verdict.ok:
+        raise typer.Exit(code=1)
+
+
+def _locate_run(
+    graph, db: Path | None, job_id: str, run_output: Path | None, replay_output: Path | None
+) -> tuple[dict, dict | None]:
+    """The run document of a Tier-0 job and its newest matching replay (or None)."""
+    queue_dir = graph.root / "runs" / "queue"
+    if run_output is None:
+        candidates = sorted(queue_dir.glob(f"{job_id}-run-seed*.json"))
+        path = db or graph.root / "runs" / "queue.sqlite"
+        if path.is_file():
+            from fermi_desk.queue.store import JobStore
+
+            try:
+                store = JobStore(path, read_only=True)
+                row = store.get(job_id)
+                store.close()
+            except FermiDeskError:
+                row = None
+            if row is not None and row["status"] == "completed" and row["output_path"]:
+                recorded = Path(row["output_path"])
+                if recorded.is_file():
+                    candidates = [recorded]
+        if not candidates:
+            console.print(
+                escape(
+                    f"no run of {job_id} found: run `fermi-desk queue claim {job_id} --by "
+                    f"<handle>` then `fermi-desk queue run {job_id} --seed <seed>` first, or "
+                    "pass --run-output"
+                )
+            )
+            raise typer.Exit(code=1)
+        run_output = candidates[-1]
+    run_doc = _load_json_file(run_output, "run output")
+    if replay_output is not None:
+        return run_doc, _load_json_file(replay_output, "replay output")
+    for candidate in sorted(queue_dir.glob(f"{job_id}-replay-seed*.json"), reverse=True):
+        try:
+            doc = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(doc, dict)
+            and doc.get("rng_seed") == run_doc.get("rng_seed")
+            and doc.get("parameters") == run_doc.get("parameters")
+            and doc.get("code_git_sha") == run_doc.get("code_git_sha")
+        ):
+            return run_doc, doc
+    return run_doc, None
+
+
+# ------------------------------------------------ v0.3 P1-A: maintainer intake tools
+def _trust_root(path: Path | None, root: Path | None) -> bytes:
+    """The Ed25519 verifying key: an explicit file, else the pinned trust root."""
+    from fermi_desk.intake.receipt import DEFAULT_TRUST_ROOT_PATH, read_public_key_file
+    from fermi_desk.registry import find_project_root
+
+    if path is None:
+        base = root if root is not None else find_project_root()
+        path = Path(base).joinpath(*DEFAULT_TRUST_ROOT_PATH.split("/"))
+    return read_public_key_file(path)
+
+
+def _commit_signing(gpg_sign: bool, key_id: str | None, program: str | None):
+    from fermi_desk.intake.importer import CommitSigning
+
+    if not gpg_sign:
+        if key_id is not None or program is not None:
+            raise typer.BadParameter("--gpg-key-id and --gpg-program need --gpg-sign (-S)")
+        return None
+    return CommitSigning(key_id=key_id, program=program)
+
+
+@intake_app.command("keygen")
+def intake_keygen(
+    private_out: Annotated[
+        Path,
+        typer.Option(
+            "--private-out", help="Where to write the private seed. Never inside a Git repository."
+        ),
+    ],
+    public_out: Annotated[
+        Path,
+        typer.Option(
+            "--public-out",
+            help="Where to write the public key (commit it as data/intake/trust_root.pub).",
+        ),
+    ],
+) -> None:
+    """Generate the maintainer's Ed25519 signing key pair for intake receipts.
+
+    The private seed is refused inside any Git work tree and neither file is overwritten.
+    The public key is written as one line, `ed25519:<64 lower-case hex>`: the format of
+    the pinned trust root data/intake/trust_root.pub.
+    """
+    from fermi_desk.errors import IntakeError
+    from fermi_desk.intake.receipt import (
+        DEFAULT_TRUST_ROOT_PATH,
+        format_public_key,
+        key_id,
+        write_keypair_files,
+    )
+
+    try:
+        public = write_keypair_files(private_out, public_out)
+    except IntakeError as exc:
+        _intake_fail(exc, code=2)
+    console.print(escape(f"private seed: {private_out} (keep it out of every repository)"))
+    console.print(escape(f"public key:   {public_out} -> {format_public_key(public).strip()}"))
+    console.print(escape(f"key id (SHA-256 of the public key): {key_id(public)}"))
+    console.print(
+        escape(
+            f"To pin it as the trust root, commit the public file at {DEFAULT_TRUST_ROOT_PATH} "
+            "through a reviewed Methods-Lane change."
+        )
+    )
+
+
+@intake_app.command("stamp-assignment")
+def intake_stamp_assignment(
+    job_id: str,
+    assignment_id: Annotated[
+        str, typer.Option("--assignment-id", help="Identity of this sky draw (seed field 3).")
+    ],
+    witness: Annotated[
+        Path | None,
+        typer.Option(
+            "--witness",
+            help="Saved GitHub workflow-run JSON of the trusted upstream push run "
+            "(GET /repos/{owner}/{repo}/actions/runs/{run_id}).",
+        ),
+    ] = None,
+    pulse: Annotated[
+        Path | None,
+        typer.Option("--pulse", help="Saved drand quicknet pulse JSON of the witness round."),
+    ] = None,
+    fetch_witness: Annotated[
+        bool,
+        typer.Option("--fetch-witness", help="Opt-in live fetch of the run from api.github.com."),
+    ] = False,
+    fetch_pulse: Annotated[
+        bool,
+        typer.Option("--fetch-pulse", help="Opt-in live fetch of the pulse from api.drand.sh."),
+    ] = False,
+    repo: Annotated[
+        str, typer.Option("--repo", help="Upstream repository, owner/name.")
+    ] = "fermidesk/fermi-desk",
+    run_id: Annotated[
+        int | None, typer.Option("--run-id", min=1, help="Workflow run id, for --fetch-witness.")
+    ] = None,
+    repo_id: Annotated[
+        int | None,
+        typer.Option("--repo-id", min=1, help="Numeric id the upstream repository must have."),
+    ] = None,
+    token_env: Annotated[
+        str, typer.Option("--token-env", help="Environment variable holding a read-only token.")
+    ] = "GITHUB_TOKEN",
+    save_inputs: Annotated[
+        Path | None,
+        typer.Option(
+            "--save-inputs", help="With a live fetch: directory to save the fetched JSON into."
+        ),
+    ] = None,
+    verify_head_blob: Annotated[
+        bool,
+        typer.Option(
+            "--verify-head-blob/--no-verify-head-blob",
+            help="Require the spec in the witnessed commit to equal the spec in this tree.",
+        ),
+    ] = True,
+    write: Annotated[
+        bool,
+        typer.Option("--write/--dry-run", help="Write assignment.json (default) or only verify."),
+    ] = True,
+    root: Root = None,
+) -> None:
+    """Draw and write data/missions/<job_id>/assignment.json for a frozen Tier-1 spec.
+
+    Verifies the push witness, recomputes the witness round (the first drand quicknet round
+    at least 1800 s after the GitHub server timestamp), verifies the pulse's BLS signature
+    and draws the cones. Offline with --witness and --pulse files; the --fetch-* flags are
+    the only network access. An existing assignment is never replaced.
+    """
+    import os
+    from datetime import UTC, datetime
+
+    from fermi_desk.errors import IntakeError
+    from fermi_desk.intake import stamp
+    from fermi_desk.registry import find_project_root
+
+    base = Path(root) if root is not None else find_project_root()
+    if (witness is None) == (not fetch_witness):
+        raise typer.BadParameter("give exactly one of --witness and --fetch-witness")
+    if pulse is not None and fetch_pulse:
+        raise typer.BadParameter("give at most one of --pulse and --fetch-pulse")
+    try:
+        if witness is not None:
+            witness_raw = witness.read_bytes()
+        else:
+            if run_id is None:
+                raise typer.BadParameter("--fetch-witness needs --run-id")
+            witness_raw = stamp.fetch_json(
+                stamp.github_run_url(repo, run_id), token=os.environ.get(token_env) or None
+            )
+        record = stamp.parse_push_witness(
+            witness_raw, expected_repo_id=repo_id, expected_owner_repo=repo
+        )
+        round_number, scheduled = stamp.witness_round(record)
+        when = datetime.fromtimestamp(scheduled, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        console.print(
+            escape(
+                f"witness: run {record.workflow_run_id} on {record.upstream_owner_repo} "
+                f"(repo id {record.upstream_repo_id}) at {record.head_sha}, server time "
+                f"{record.server_created_at_utc}"
+            )
+        )
+        console.print(escape(f"witness round: drand quicknet {round_number}, scheduled {when}"))
+        if pulse is not None:
+            pulse_raw = pulse.read_bytes()
+        elif fetch_pulse:
+            pulse_raw = stamp.fetch_json(stamp.drand_pulse_url(round_number))
+        else:
+            console.print(
+                escape(
+                    f"no pulse given: save {stamp.drand_pulse_url(round_number)} once the round "
+                    "exists and pass it with --pulse (or use --fetch-pulse)"
+                )
+            )
+            raise typer.Exit(code=2)
+        if save_inputs is not None:
+            save_inputs.mkdir(parents=True, exist_ok=True)
+            (save_inputs / "push_witness.json").write_bytes(witness_raw)
+            (save_inputs / f"drand_round_{round_number}.json").write_bytes(pulse_raw)
+        result = stamp.stamp_assignment(
+            base,
+            job_id,
+            witness=record,
+            pulse=stamp.parse_drand_pulse(pulse_raw),
+            assignment_id=assignment_id,
+            write=write,
+            verify_head_blob=verify_head_blob,
+        )
+    except (IntakeError, OSError) as exc:
+        _intake_fail(exc)
+    mission = result.mission
+    table = _table(f"fermi-desk intake stamp-assignment {job_id}", ("field", "value"))
+    for label, value in (
+        ("spec_sha256 (freeze)", mission.spec_sha256),
+        ("assignment_id", mission.assignment.assignment_id),
+        ("drand round", str(result.drand_round)),
+        ("derived seed", mission.assignment.derived_seed_sha256),
+        ("pool sha256", mission.assignment.pool_sha256),
+        ("drawn cones", ", ".join(mission.assigned_cones)),
+        ("assignment_sha256", result.assignment_sha256),
+        ("file", _rel(result.path, base)),
+    ):
+        table.add_row(label, escape(value))
+    console.print(table)
+    if result.written:
+        console.print(
+            "[green]WRITTEN[/] commit it on main before opening the mission's issue; it is "
+            "never replaced afterwards"
+        )
+    else:
+        console.print("[yellow]DRY RUN[/] verified; nothing was written")
+
+
+@intake_app.command("admit-verifier-record")
+def intake_admit_verifier_record(
+    admission_dir: Annotated[
+        Path,
+        typer.Option(
+            "--admission-dir",
+            help="Directory holding ledger/<record_id>.json and artifacts/<job_id>/<attempt_id>/"
+            "audit_note.json (plus verifier_requery.json for an archive audit).",
+        ),
+    ],
+    signing_key_file: Annotated[
+        Path,
+        typer.Option(
+            "--signing-key-file",
+            help="The maintainer's Ed25519 private seed (64 hex characters; outside the repo).",
+        ),
+    ],
+    remote: Annotated[
+        str, typer.Option("--remote", help="Upstream repository URL or path (fetch and push).")
+    ],
+    author_name: Annotated[str, typer.Option("--author-name", help="Admission commit identity.")],
+    author_email: Annotated[str, typer.Option("--author-email", help="Admission commit identity.")],
+    verifying_key: Annotated[
+        Path | None,
+        typer.Option(
+            "--verifying-key",
+            "--trust-root",
+            help="Ed25519 verifying key file (alias: --trust-root ). Default: the pinned trust "
+            "root at data/intake/ trust_root.pub .",
+        ),
+    ] = None,
+    expected_base: Annotated[
+        str | None,
+        typer.Option("--expected-base", help="Require main to be exactly this commit (B)."),
+    ] = None,
+    push: Annotated[
+        bool,
+        typer.Option(
+            "--push/--dry-run",
+            help="Publish with a non-force push to refs/heads/main. Default: dry run.",
+        ),
+    ] = False,
+    commit_date: Annotated[
+        str | None,
+        typer.Option("--commit-date", help="Fixed UTC commit time, YYYY-MM-DDTHH:MM:SSZ."),
+    ] = None,
+    work_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--work-dir", help="Keep the private bare repository in this empty directory."
+        ),
+    ] = None,
+    credential_helper: Annotated[
+        str | None,
+        typer.Option("--credential-helper", help="Git credential helper for the fetch and push."),
+    ] = None,
+    gpg_sign: Annotated[
+        bool,
+        typer.Option(
+            "--gpg-sign", "-S", help="Also sign the commit with OpenPGP (git commit-tree -S)."
+        ),
+    ] = False,
+    gpg_key_id: Annotated[
+        str | None, typer.Option("--gpg-key-id", help="OpenPGP key id for --gpg-sign.")
+    ] = None,
+    gpg_program: Annotated[
+        str | None, typer.Option("--gpg-program", help="Signing program for --gpg-sign.")
+    ] = None,
+    receipt_out: Annotated[
+        Path | None,
+        typer.Option("--receipt-out", help="Write the signed admission receipt to this file."),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print the result as JSON.")] = False,
+    root: Root = None,
+) -> None:
+    """Admit a verifier-authored ledger record on top of main (ruling v0.3.0-P7).
+
+    Validates the record against the current tree of main (append-only, mission binding,
+    subject, recomputed archive audit, verifier authority), signs a receipt binding the
+    base and the resulting tree with the maintainer's Ed25519 key, requires it to verify
+    under the pinned trust root, and creates one single-parent exact-tree commit. Exits 1
+    (and publishes nothing) on any refusal, including a main that moved.
+    """
+    import dataclasses
+
+    from fermi_desk.errors import IntakeError, VerifierAdmissionError
+    from fermi_desk.intake.artifact_validator import _read_regular_file, scan_directory
+    from fermi_desk.intake.importer import GitIdentity, admit_verifier_record
+
+    try:
+        signing = _commit_signing(gpg_sign, gpg_key_id, gpg_program)
+        public_key = _trust_root(verifying_key, root)
+        seed = _read_key_file(signing_key_file, "signing key")
+        entries = scan_directory(admission_dir)
+        odd = [e.path for e in entries if e.kind not in ("file", "dir")]
+        if odd:
+            raise VerifierAdmissionError(
+                "non_regular_file", f"only regular files and directories are allowed: {odd[:3]}"
+            )
+        files = {
+            e.path: _read_regular_file(admission_dir, e.path) for e in entries if e.kind == "file"
+        }
+        result = admit_verifier_record(
+            files,
+            signing_seed=seed,
+            trusted_public_key=public_key,
+            remote=remote,
+            identity=GitIdentity(author_name, author_email),
+            dry_run=not push,
+            expected_base=expected_base,
+            commit_date=commit_date,
+            work_dir=work_dir,
+            credential_helper=credential_helper,
+            signing=signing,
+        )
+    except VerifierAdmissionError as exc:
+        verdict = getattr(exc, "verdict", None)
+        if verdict is not None and not json_out:
+            stages = _table(
+                "fermi-desk intake admit-verifier-record", ("stage", "status", "detail")
+            )
+            colours = {
+                "pass": "[green]PASS[/]",
+                "fail": "[red]FAIL[/]",
+                "skipped": "[yellow]SKIPPED[/]",
+            }
+            for stage in verdict.stages:
+                stages.add_row(stage.stage, colours[stage.status], escape(stage.detail))
+            console.print(stages)
+            for e in verdict.errors:
+                where = f" {escape(e.path)}" if e.path else ""
+                label = escape(f"[{e.stage}]")
+                console.print(f"[red]ERROR[/] {label} {e.code}{where}: {escape(e.detail)}")
+        _intake_fail(exc)
+    except (IntakeError, OSError) as exc:
+        _intake_fail(exc)
+    if receipt_out is not None:
+        receipt_out.parent.mkdir(parents=True, exist_ok=True)
+        receipt_out.write_bytes(result.signed_receipt)
+    if json_out:
+        doc = dataclasses.asdict(result)
+        doc.pop("signed_receipt")
+        typer.echo(json.dumps(doc, indent=2, sort_keys=True))
+        return
+    table = _table("fermi-desk intake admit-verifier-record", ("field", "value"))
+    summary = result.verdict
+    for label, value in (
+        ("admission commit (I)", result.import_commit),
+        ("tree (T = base tree + admitted blobs)", result.tree),
+        ("sole parent (B)", result.base_commit),
+        ("record", result.record_id),
+        ("subject record", result.subject_record_id),
+        ("evidence_status", str(summary.get("evidence_status"))),
+        ("scientific_outcome", str(summary.get("scientific_outcome"))),
+        ("closes_job", str(summary.get("closes_job"))),
+        ("audit", str(summary.get("audit_classification") or "-")),
+        ("receipt sha256", result.receipt_sha256),
+        ("trust root key id", result.signing_key_id),
+        ("OpenPGP-signed commit", str(result.gpg_signed)),
+        ("remote", result.remote),
+        ("kept repository", result.repository or "-"),
+    ):
+        table.add_row(label, escape(value))
+    console.print(table)
+    if result.published:
+        console.print(f"[green]PUBLISHED[/] {result.target_ref} -> {result.import_commit}")
+    else:
+        console.print(
+            "[yellow]DRY RUN[/] nothing was published; re-run with --push to publish "
+            f"{result.import_commit[:12]} to {result.target_ref}"
+        )
+
+
+@intake_app.command("confirm-consumption")
+def intake_confirm_consumption(
+    receipt: Annotated[Path, typer.Option("--receipt", help="The gate's receipt (JSON).")],
+    verdict: Annotated[
+        Path,
+        typer.Option(
+            "--verdict", help="Output of `fermi-desk validate --artifact-only --json` (JSON)."
+        ),
+    ],
+) -> None:
+    """Check that an isolated validator run consumed exactly the blobs a receipt admitted.
+
+    Stage 6 of the Data-Lane pipeline: the no-egress container prints a verdict; this
+    command (run outside it, on trusted code) requires that verdict to pass, to have
+    consumed every file, and to list the same paths and SHA-256 digests as the receipt.
+    Exits 0 only then.
+    """
+    from fermi_desk.intake.receipt import confirm_consumption
+
+    try:
+        detail = confirm_consumption(receipt.read_bytes(), verdict.read_bytes())
+    except (FermiDeskError, OSError) as exc:
+        _intake_fail(exc)
+    console.print(escape(f"consumption confirmed: {detail}"))
 
 
 if __name__ == "__main__":

@@ -559,7 +559,9 @@ def test_an_unfinished_run_cannot_report_a_scientific_finding(execution_status, 
     doc = _ledger_doc(
         execution_status=execution_status,
         scientific_outcome=scientific_outcome,
-        qualified_null_controls_passed=scientific_outcome in QUALIFIED,
+        # Ruling v0.3.0-P7: every finding, a positive candidate included, needs passing
+        # controls; that rule has its own test below.
+        qualified_null_controls_passed=scientific_outcome in FINDINGS,
         closes_job=False,
     )
     if execution_status in UNFINISHED and scientific_outcome in FINDINGS:

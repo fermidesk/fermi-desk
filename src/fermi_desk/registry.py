@@ -2246,6 +2246,18 @@ def unwise_prior_patches(rec: UnwiseGateWithheldFile) -> wise_large_n.PriorPatch
     )
 
 
+def large_n_prior_patches(rec: WiseLargeNFalseAlarmFile) -> wise_large_n.PriorPatches:
+    """The 60 locked large-N campaign cones (read-only)."""
+    patches = rec.sample.patches
+    centres = SkyCoord(
+        l=[p.l_deg for p in patches] * u.deg, b=[p.b_deg for p in patches] * u.deg, frame="galactic"
+    )
+    radius = max(p.radius_deg for p in patches)
+    return wise_large_n.PriorPatches(
+        "large_n", tuple(p.patch_id for p in patches), centres, radius * u.deg
+    )
+
+
 @dataclass(frozen=True)
 class LargeNResult:
     """Verified large-N false-alarm campaign (``reproduced_archive``)."""
@@ -2815,4 +2827,68 @@ def run_validation(root: Path | None = None) -> list[CheckResult]:
                 )
 
             record(f"fits_gate2:{s.infrared.fits_gate2_path}", _gate2)
+    # v0.3.0c: citation metadata, then the mission registry and the append-only ledger.
+    record("citation:CITATION.cff", lambda: _check_citation(graph.root))
+    # Imported here: the strict intake schemas are needed by these rows only, so importing
+    # this module (and running compare / ir-drilldown) loads none of them.
+    from fermi_desk.intake.mission_checks import validation_checks
+
+    for name, check in validation_checks(graph):
+        record(name, check)
     return results
+
+
+CITATION_FILE = "CITATION.cff"
+ZENODO_FILE = ".zenodo.json"
+CITATION_CFF_VERSION = "1.2.0"
+CITATION_REPOSITORY = "https://github.com/fermidesk/fermi-desk"
+CITATION_REQUIRED = ("cff-version", "message", "title", "authors", "version", "license")
+
+
+def _check_citation(root: Path) -> str:
+    """Root ``CITATION.cff``: the one citation source (docs/V0_3_SPEC.md Section 8).
+
+    CFF 1.2.0 with the required keys, the package's own version, the canonical repository
+    URL, and no DOI: a DOI is added only after Zenodo has minted one for a published
+    release. A root ``.zenodo.json`` is refused, because Zenodo would then ignore the CFF
+    metadata entirely.
+    """
+    from fermi_desk import __version__
+
+    if (root / ZENODO_FILE).exists():
+        raise ProvenanceError(
+            f"{ZENODO_FILE} exists: Zenodo would ignore {CITATION_FILE}; keep one citation source"
+        )
+    path = root / CITATION_FILE
+    if not path.is_file():
+        raise FileNotFoundError(f"{CITATION_FILE} is missing from the repository root")
+    doc = _read_yaml(path)
+    missing = [key for key in CITATION_REQUIRED if not doc.get(key)]
+    if missing:
+        raise SchemaValidationError(f"{CITATION_FILE}: missing {missing}")
+    if str(doc["cff-version"]) != CITATION_CFF_VERSION:
+        raise SchemaValidationError(f"{CITATION_FILE}: cff-version must be {CITATION_CFF_VERSION}")
+    if str(doc["version"]) != __version__:
+        raise SchemaValidationError(
+            f"{CITATION_FILE}: version {doc['version']!r} is not the package version {__version__}"
+        )
+    if doc.get("repository-code") != CITATION_REPOSITORY:
+        raise SchemaValidationError(
+            f"{CITATION_FILE}: repository-code must be {CITATION_REPOSITORY}"
+        )
+    authors = doc["authors"]
+    if not isinstance(authors, list) or not all(
+        isinstance(a, dict) and (a.get("name") or a.get("family-names")) for a in authors
+    ):
+        raise SchemaValidationError(f"{CITATION_FILE}: authors must be a list of named entries")
+    identifiers = doc.get("identifiers") or []
+    if "doi" in doc or any(isinstance(i, dict) and i.get("type") == "doi" for i in identifiers):
+        raise ProvenanceError(
+            f"{CITATION_FILE}: carries a DOI, but no release has been archived yet: a DOI is "
+            "recorded only after Zenodo mints it"
+        )
+    return (
+        f"CFF {doc['cff-version']}, version {doc['version']}, license {doc['license']}, "
+        f"{len(authors)} author entr{'y' if len(authors) == 1 else 'ies'}, no DOI, "
+        f"no {ZENODO_FILE}"
+    )

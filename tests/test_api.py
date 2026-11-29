@@ -1214,7 +1214,8 @@ def test_read_only_queue_is_served_from_a_0444_database_with_zero_writes(ro_env,
     monkeypatch.setattr(store_mod.sqlite3, "connect", spy_connect)
     for _ in range(2):
         q = _ok(client, "/api/queue")
-        assert len(q["tier1_archival"]) == 2 and len(q["tier0_compute"]) == 4
+        # v0.3.0c: the six built-in jobs plus the two pilot missions.
+        assert len(q["tier1_archival"]) == 3 and len(q["tier0_compute"]) == 5
     # Opened through the SQLite URI with mode=ro, and only ever read.
     assert len(opened) == 2
     for database, kwargs in opened:
@@ -1250,7 +1251,7 @@ def test_read_only_job_store_cannot_write(ro_env):
     before = _snapshot(db)
     s = JobStore(db, read_only=True)
     try:
-        assert len(s.list()) == 6 and s.read_only is True
+        assert len(s.list()) == 8 and s.read_only is True
         for call in (
             lambda: s.claim("disk_scale_height_sweep", "x"),
             lambda: s.reject("disk_scale_height_sweep", "x"),
@@ -1315,9 +1316,12 @@ def test_prewarm_fills_the_seed_42_caches_offline(ro_env):
         "infrared_drilldown",
         "adversary",
         "queue",  # v0.2.3b: the read-only /api/queue load
+        "board",  # v0.3.0c: the prebuilt runs/board.json (a file read)
     ]
     assert all(t >= 0 for t in timings.values())
-    assert app.state.prewarm_unavailable == {}  # the pre-seeded queue was readable
+    # The pre-seeded queue was readable. This host was seeded with `queue seed`, not
+    # `queue rebuild`, so it has no prebuilt board: that target is skipped and reported.
+    assert app.state.prewarm_unavailable == {"board": "board_not_prebuilt"}
     assert _ok(client, "/api/health")["prewarmed"] is True
     # The landing requests are now cache hits.
     for body in ({}, {"geometry_mode": "finite_disk_3d"}):
@@ -1341,7 +1345,7 @@ def test_prewarm_loads_the_queue_read_only_and_serves_it_from_cache(ro_env, monk
     app = client.app
     before = _snapshot(tmp / "queue.sqlite")
     targets = dict(app.state.prewarm_targets)
-    assert list(targets)[-1] == "queue"
+    assert list(targets)[-2:] == ["queue", "board"]
     opened = []
     real_store = api_mod.JobStore
 
@@ -1625,7 +1629,12 @@ def test_container_packaging_runs_the_read_only_prewarmed_server():
     docker = (ROOT / "Dockerfile").read_text("utf-8")
     assert docker.count("FROM ") == 2 and "AS web" in docker and "npm run build" in docker
     assert "COPY --from=web /build/web/dist ./web/dist" in docker
-    for step in ("fermi-desk validate", "fermi-desk queue seed", "chmod 444 runs/queue.sqlite"):
+    # v0.3.0c: `queue rebuild` (board + queue from one snapshot) replaces `queue seed`.
+    for step in (
+        "fermi-desk validate",
+        "fermi-desk queue rebuild",
+        "chmod 444 runs/queue.sqlite runs/board.json",
+    ):
         assert step in docker, step
     assert docker.index("fermi-desk validate") < docker.index("USER fermi") < docker.index("CMD [")
     cmd = docker[docker.rindex("CMD [") :]

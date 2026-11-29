@@ -74,11 +74,13 @@ def data_copy(tmp_path: Path) -> Path:
     """Writable copy of the project data tree for negative-path schema tests.
 
     The gitignored archive caches (data/cache, data/fits: raw cone replies and FITS
-    cutouts) are not part of the data contracts and are left out.
+    cutouts) are not part of the data contracts and are left out. ``CITATION.cff`` is
+    copied too: since v0.3.0c ``fermi-desk validate`` checks it at the project root.
     """
     shutil.copytree(
         ROOT / "data", tmp_path / "data", ignore=shutil.ignore_patterns("cache", "fits")
     )
+    shutil.copy(ROOT / "CITATION.cff", tmp_path / "CITATION.cff")
     return tmp_path
 
 

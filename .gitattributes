@@ -8,3 +8,9 @@ data/adversary_claims/isaacson_2017_dec_sign_flip.yaml -text
 Dockerfile text eol=lf
 compose.yaml text eol=lf
 .dockerignore text eol=lf
+# v0.3: the mission registry, Data-Lane artifacts and ledger records are bound by SHA-256
+# (spec_sha256, assignment_sha256, inventories): git never rewrites their bytes.
+data/missions/** -text
+artifacts/** -text
+ledger/*.json -text
+docker/*.Dockerfile text eol=lf

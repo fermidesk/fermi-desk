@@ -48,7 +48,11 @@ Every milestone and pull request must preserve six non-negotiable invariants:
 ├── AGENTS.md                       # Universal rules for coding & research models
 ├── SPEC.md                         # This master specification
 ├── pyproject.toml                  # Managed via uv; pinned scientific stack
-├── Dockerfile, compose.yaml        # Read-only public-host image: validate + queue seed at build (v0.2.3)
+├── Dockerfile, compose.yaml        # Read-only public-host image: validate + queue rebuild at build (v0.2.3; rebuild since v0.3.0c)
+├── docker/intake-validator.Dockerfile  # Stage-6 no-egress Data-Lane validator image (v0.3.0c)
+├── CITATION.cff                    # Citation metadata (CFF 1.2.0; no DOI before a release is archived)
+├── skills/contribute/SKILL.md      # Agent Skill: the Data-Lane contribution procedure (v0.3.0c)
+├── ledger/                         # Append-only ledger: one immutable <record_id>.json per attempt (v0.3.0c)
 ├── docs/
 │   ├── MILESTONE_1.md              # Active milestone brief
 │   ├── MILESTONE_2.md              # WISE drill-down, Adversary runner, BOED queue (final)
@@ -60,7 +64,8 @@ Every milestone and pull request must preserve six non-negotiable invariants:
 │   ├── surveys/                    # Calibrated survey metadata & sensitivity specs
 │   ├── catalogs/                   # Small verified target lists (e.g., BL 692 targets) + checksums
 │   ├── calibrations/               # reproduced_archive calibrations (e.g., WISE sigma_sys controls) + checksums
-│   └── adversary_claims/           # Reproducible audits (HIP 1692, Hephaistos D/E, Isaacson 2017 Dec sign flip + pinned pointing overlay)
+│   ├── adversary_claims/           # Reproducible audits (HIP 1692, Hephaistos D/E, Isaacson 2017 Dec sign flip + pinned pointing overlay)
+│   └── missions/                   # v0.3 mission registry: <job_id>/spec.json (+ assignment.json), Section 4.6
 ├── src/fermi_desk/
 │   ├── __init__.py
 │   ├── schemas.py                  # Pydantic v2 models + Astropy unit validators
@@ -82,6 +87,7 @@ Every milestone and pull request must preserve six non-negotiable invariants:
 │   │   └── checks.py               # Automated physical, catalog, and contradiction audits
 │   ├── queue/
 │   │   └── store.py                # SQLite job queue, run receipts, and deterministic replay
+│   ├── intake/                     # v0.3 BYOA intake: gate, validator, witness, missions, ledger, submit (Section 4.6)
 │   ├── cli.py                      # Reproducible CLI entrypoints
 │   └── api.py                      # FastAPI offline read / replay layer (Milestone 3; `fermi-desk serve`)
 ├── web/                            # React + Vite interactive public desk (Milestone 3)
@@ -805,12 +811,14 @@ public deployment. In that mode:
    `finite_disk_3d` uniform comparison, `/api/radio/drilldown`, `/api/infrared/drilldown`,
    `/api/adversary` and (v0.2.3b) the `/api/queue` load, through the same read-only
    `mode=ro` store as the route (zero writes; a queue that was not pre-seeded is skipped
-   and reported, not fatal). `GET /api/health` reports `allowed_seeds`, `prewarmed` and,
+   and reported, not fatal) and (v0.3.0c) `/api/board`, a file read that is skipped the same
+   way when the board was not prebuilt. `GET /api/health` reports `allowed_seeds`, `prewarmed` and,
    once promoted, `large_n_control_sha256`, `large_n_control_data_tier`, `large_n_n_controls` and
    `large_n_false_alarm_3sigma`.
 5. **Packaging.** The multi-stage `Dockerfile` builds `web/dist` with Node, installs the locked
    Python environment with `uv`, runs `fermi-desk validate` (the image does not build if a
-   pinned artifact drifted) and `fermi-desk queue seed`, sets `runs/queue.sqlite` to `0444`
+   pinned artifact drifted) and, since v0.3.0c, `fermi-desk queue rebuild` in place of
+   `queue seed` (Section 4.6), sets `runs/queue.sqlite` and `runs/board.json` to `0444`
    and runs `uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm
    --static-dir web/dist` as a non-root user. `compose.yaml` runs it with a read-only root
    filesystem and a `/tmp` tmpfs.
@@ -839,12 +847,13 @@ and every live-fetch / promotion script (`scripts/fetch_wlodarczyk_sroka_288k.py
 `scripts/run_wise_fits_gate2.py`, `scripts/run_wise_control_experiment.py`). A clean-commit
 gate can therefore be passed only by a clean live `.git` tree, never by a declaration.
 
-### 4.6 `v0.3.0` P0 Intake & Witness Contract (v0.3.0a / v0.3.0b; **proposed, pending planning ratification**)
-Implements `docs/V0_3_SPEC.md` Sections 2.2, 4.2 and 5 under `src/fermi_desk/intake/`. None of
-it is loaded by the default CLI path: `fermi-desk validate`, `compare` and `ir-drilldown` and
-their digests are unchanged. Rulings `v0.3.0-P1` to `v0.3.0-P5` below are **proposed**; where
-they differ from the wording of `docs/V0_3_SPEC.md` (noted per ruling) that document has not
-been edited.
+### 4.6 `v0.3.0` Intake, Witness, Mission Registry & Ledger Contract (v0.3.0a / v0.3.0b / v0.3.0c; **proposed, pending planning ratification**)
+Implements `docs/V0_3_SPEC.md` Sections 2.2, 3, 4.2, 5, 6 and 7 under `src/fermi_desk/intake/`.
+Importing the CLI loads no intake module, and `compare` and `ir-drilldown` load none either:
+their digests are unchanged. Since v0.3.0c `fermi-desk validate` loads the strict intake
+schemas, to verify the mission registry and the ledger (below). Rulings `v0.3.0-P1` to
+`v0.3.0-P7` below are **proposed**; `docs/V0_3_SPEC.md` was brought in line with them in
+v0.3.0c.
 
 **Pinned witness (`intake/drand.py`, `intake/witness.py`).** drand quicknet only: chain hash
 `52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971`, scheme
@@ -898,7 +907,7 @@ carry this digest; a receipt made under another digest cannot be imported.
   operator's run and lives on `ArtifactManifest`, `LedgerRecord`, the result payload and the
   path `artifacts/<job_id>/<attempt_id>/`. A reassigned operator gets a new `attempt_id` and
   reuses the same `assignment_id` and `assignment_sha256`. The seed bytes are unchanged.
-  (`docs/V0_3_SPEC.md` Section 5.1 step 4 still writes `attempt_id` in the seed.)
+  (`docs/V0_3_SPEC.md` Section 5.1 step 4 was corrected to `assignment_id` in v0.3.0c.)
 - **`v0.3.0-P4` (fail-closed `QUERY_STATUS`).** A TAP reply passes transport iff (a) at least
   one explicit `QUERY_STATUS` `OK` is present, (b) every `QUERY_STATUS` present, before or
   after the table, is `OK`, (c) the VOTable stream closed cleanly, and (d) declared row
@@ -929,8 +938,58 @@ carry this digest; a receipt made under another digest cannot be imported.
   - `supersession` is `active` (`non_active_supersession`): an append-only record cannot
     arrive already superseded or corrected.
 
-  No admission path for verifier-authored records exists yet; they do not pass through
-  `validate_envelope`, and how they reach `main` is a P1 decision.
+  Verifier-authored records never pass through `validate_envelope`; they are admitted under
+  ruling `v0.3.0-P7`.
+- **`v0.3.0-P7` (verifier admission; controlled findings; pinned trust root).** v0.3.0c.
+  - *Controlled findings.* Every finding needs passing controls: `positive_candidate`
+    requires `qualified_null_controls_passed=true`, exactly as `qualified_null` and
+    `qualified_failed_screen` do, in the schema and against the mechanical verdict
+    (`unqualified_outcome`). A `positive_candidate` never has `closes_job=true`, for a
+    contributor or a verifier: promoting a candidate needs Methods-Lane review and an
+    `independent_confirmation`.
+  - *Role.* `LedgerRecord.author_role` is `contributor` (default) or `verifier`. The
+    contributor gate (`validate_envelope`, hence `--artifact-only`, the Git gate and the
+    contributor importer) refuses `author_role == "verifier"` (`forged_verifier_role`) and
+    any `supersedes_record_id` / `subject_record_id` (`forged_record_reference`), on top of
+    the `v0.3.0-P6` ceilings.
+  - *Append-only supersession.* A ledger file is never edited. A record is superseded or
+    corrected by a new verifier record naming it: `supersedes_record_id` plus
+    `supersedes_as` (`superseded_by` | `corrected_by`); `subject_record_id` names the
+    contributor record a verifier record is about. Both must exist on `main`, in the same
+    job; a record is superseded at most once. The stored `supersession` of the earlier
+    record stays `active`: its superseded state is derived (board, below).
+  - *Admission* (`intake/verifier_admission.py`, `fermi-desk intake admit-verifier-record`).
+    A local maintainer path with no pull request. The admission is
+    `ledger/<record_id>.json` plus `artifacts/<job_id>/<verifier attempt_id>/audit_note.json`
+    (and `verifier_requery.json` for an archive audit). Stages: `structure`, `json_guard`,
+    `ledger`, `inventory`, `documents`, `append_only`, `mission_binding`, `subject`, `audit`,
+    `authority`, `consumption`, all against the current tree of `main` (`B`).
+  - *Authority.* `archive_audited(k/K)` is Tier-1 only; `K` is the number of drawn cones and
+    `k` the number of them the verifier's re-query covers with a complete transfer. The
+    audit is **recomputed** at admission by `reconcile.reconcile_archival_submission` from
+    the re-query and the contributor's submission on `B`; no declared report is trusted.
+    `closes_job=true` is admitted only for `archive_audited(K/K)` on a `qualified_null`
+    whose recomputed 100%-cone audit is qualified-null eligible. `independent_confirmation`,
+    `independently_retrieved`, `archive_drift` and a verifier's `offline_replayed` never
+    close a job, and neither does a non-`active` record. A verifier never originates a
+    finding: a `qualified_*` or `positive_candidate` outcome must be the subject's own.
+  - *Receipt and import.* `T = B^{tree} + admitted blobs` is built in the private bare
+    repository; a `VerifierAdmissionReceipt` binding `B`, `B^{tree}`, `T`, the inventory, the
+    record, its subject, the mission digests and every stage is signed with the maintainer's
+    Ed25519 key under its own domain tag
+    (`fermi-desk/v0.3/p1/verifier-admission-signature`) and must verify under the trust
+    root; then one commit with sole parent `B` and tree `T` is created and published by a
+    non-force push. A `main` that moved raises `StaleBaseError`.
+  - *Trust root.* `fermi-desk intake keygen --private-out --public-out` writes the public key
+    as one line `ed25519:<64 lower-case hex>` and refuses to write the private seed inside
+    any Git work tree; neither file is overwritten. `import-receipt` and
+    `admit-verifier-record` read the verifying key from `--verifying-key` (alias
+    `--trust-root`), default `data/intake/trust_root.pub`, and fail closed while that file
+    does not exist. No key pair and no `trust_root.pub` is committed by v0.3.0c.
+    `.gitignore` blocks `*.ed25519`, `*.pem`, `*signing*.key` and `intake_private*`.
+  - *OpenPGP.* `--gpg-sign` / `-S` (with `--gpg-key-id`, `--gpg-program`) is passed to
+    `git commit-tree -S[<key id>]` for a `main` whose rules require signed commits. It is
+    additional to, never instead of, the Ed25519 receipt signature.
 
 **Git immutable-tree reconstruction rule (`intake/git_gate.py`).** A pull request is read only
 through the GitHub Git Database API (pull, ref, commits, trees, blobs), by OID. The gate
@@ -965,6 +1024,136 @@ with `StaleBaseError` and the submission is re-validated against the new base.
 `pull-requests: read`. It checks out `github.sha` with a SHA-pinned action and
 `persist-credentials: false`, runs `fermi-desk intake verify-tree`, and uploads an unsigned
 receipt. It holds no secret and no signing key; the owner signs after re-verifying locally.
+
+**Push witness (`.github/workflows/witness-main-push.yml`, v0.3.0c).** The only other
+workflow. Trigger: `push` to `main` and nothing else (no pull request trigger, no manual
+dispatch). `permissions: {}`: no token scope, no secret, no checkout, no action, no artifact.
+Its one step prints `GITHUB_REPOSITORY`, `GITHUB_REF`, `GITHUB_SHA`, `GITHUB_RUN_ID` and
+`GITHUB_RUN_ATTEMPT` from the default environment. It exists so that every push to `main`
+has a GitHub Actions run whose server-side record (`event: push`, `head_branch: main`,
+`head_sha`, `created_at`, `run_attempt: 1`) is the time witness
+`fermi-desk intake stamp-assignment` reads; the evidence is GitHub's run record, not the
+job's output. `tests/test_v03_workflow.py` audits both workflows statically and pins the
+repository to exactly these two.
+
+**Stage 6 no-egress container (v0.3.0c).** After the gate has verified the immutable tree and
+blobs on `B`, it stages the receipt and writes the admitted blobs to a directory with every
+write permission removed. An image is built from the checked-out base commit `B`
+(`docker/intake-validator.Dockerfile`: this repository's code and locked dependencies only)
+and run as
+`docker run --rm --network=none --read-only --memory=1g --cpus=2 --pids-limit=64
+--cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=64m`
+under a 300 s kill timer, as an unprivileged user, with the blobs as its one read-only mount
+and no environment variable, token or secret passed in. It prints the verdict of
+`fermi-desk validate --json --artifact-only`. `fermi-desk intake confirm-consumption` then
+requires that verdict to pass under the same JSON policy, to have consumed every file, and to
+list exactly the receipt's paths and SHA-256 digests; only then is the unsigned receipt
+emitted. A refusal by the gate is emitted at once (it admits nothing); a timeout, an
+out-of-memory kill or a missing verdict emits no receipt.
+
+**Mission registry (`data/missions/`, `intake/missions.py`).** Exactly:
+
+```text
+data/missions/<job_id>/spec.json         frozen Phase-0 spec (every mission)
+data/missions/<job_id>/assignment.json   witnessed assignment (Tier-1, once drawn)
+```
+
+Nothing else may sit in a mission directory. The spec's raw bytes are the freeze
+(`spec_sha256`; for Tier-1 the `freeze_sha256` of the seed), so both files are marked
+`-text` in `.gitattributes` and are never re-serialised. Every file passes the bounded JSON
+guard and the strict `Phase0MissionSpec` / `WitnessedAssignment` models; a committed
+assignment is re-verified end to end (round, BLS signature, seed, draw).
+`fermi-desk validate` checks every mission (`mission_registry`, `mission:<job_id>`), every
+artifact a spec pins by SHA-256, the ledger (`ledger`) and `CITATION.cff`
+(`citation:CITATION.cff`: CFF 1.2.0, the package version, the canonical repository URL, no
+DOI, and no root `.zenodo.json`).
+
+`Phase0MissionSpec` gained optional blocks, absent from a spec that does not use them:
+`title`, `question`; `compute_grid` (Tier-0: engine, cells, decision rule, recorded fields);
+`adql_service_id`, `service_endpoints`, `science_columns`, `auxiliary_queries` and
+`image_centroid_protocol` (Tier-1). When a spec binds its templates to services, every
+pinned table must be used by a template of its own service. Result payloads gained the
+matching optional blocks `ComputeReceipt.grid` and `ArchivalSubmission.w3_centroid`, each
+required exactly when the spec freezes its counterpart. The validator re-derives every
+declared number of either block from the recorded cells or stars, and with passing controls
+the record's `scientific_outcome` must be the outcome of the spec's frozen decision rule
+(`outcome_decision_mismatch`).
+
+- *Pilot Mission 1, `finite_disk_prior_sensitivity_grid`* (Tier-0, Data Lane, offline). 10
+  cells of `finite_disk_3d`, `flat_probability`, `verified_channels_only`, lookback
+  marginalised over 16 Gauss-Legendre nodes in `ln T`, `n_mc` 20000, seed 42: `R_gal` in
+  {12, 15, 20} kpc x {uniform, exponential} at the canonical `T` prior, and the `T` priors
+  [5e-5, 1e-3] and [2e-5, 5e-2] Gyr x the two profiles at `R_gal` = 15 kpc. Per cell:
+  `earth_unreached`, `radio`, `headline_log10_bf` (their sum), `results_sha256`,
+  `local_approx_status`. Controls: the operator's replay of every cell must reproduce its
+  `results_sha256` (10 of 10). Decision: `qualified_null` iff
+  `max |headline_log10_bf| < 0.5` over the 10 cells, else `qualified_failed_screen`. The
+  queue job (`expected_eig_bits = 0.0`, `diagnostic_priority` 5) takes its parameters from
+  the spec, and a cell's digest is that of a plain `score_hypotheses` call with the same
+  inputs: the registry default `R_gal` is overridden and the lookback prior bounds are set
+  on a re-validated copy of the registry, with no engine switch.
+- *Pilot Mission 2, `wise_low_latitude_crowding_boundary`* (Tier-1, Data Lane; frozen Phase-0
+  spec, assignment pending). Option A per ruling `v0.2.3-R1`: the frozen Gate #1
+  Gaussian-windowed W3 centroid on 60 arcsec AllWISE Atlas cutouts against Gaia DR3 positions
+  propagated to 2010.5, at the locked floor of `wise_sigma_sys_control.json` (pinned by
+  SHA-256, never refitted). 6 cones of 2 deg radius are drawn from the 82-cone canonical pool
+  `wise-low-latitude-pool-v1` (`models/wise_low_latitude.py`: Fibonacci lattice, each cone
+  wholly inside 10 deg < |b| < 30 deg, clear of LMC / SMC / M31, >= 12 deg apart, >= 6 deg
+  from every Gate #1, unWISE and large-N patch centre); at most 24 isolated M dwarfs per cone
+  (144 in total) under the Gate #1 cuts, in an order keyed by the witnessed seed. Pinned
+  tables: `ari_gaia_tap` / `gaiadr3.gaia_source` and `gaiadr3.allwise_best_neighbour`
+  (`gaiadr3`), `irsa_tap` / `allwise_p3as_psd` (`allwise_p3as`: ruling `v0.3.0-P5` requires
+  a version digit in a release tag, so the bare `allwise` is not admissible). JSON only, no
+  FITS in Git: per cone the complete pre-cut Gaia multiset; per star `coadd_id`, cutout
+  SHA-256, the propagated position, the measured centroid, its offset and the AllWISE
+  catalog offset (audit column). Controls: one synthetic pipeline-liveness injection per
+  measured star (`synthetic_proxy`), at least 96 injected and 90% recovered; at least 96
+  stars measured. The injection is the whole source displaced 6 arcsec (displaced flux
+  fraction 1, no host component: not a blend model) on an Atlas-scale stamp whose Gaussian
+  PSF FWHM is the 13.69 arcsec measured in Gate #2 (`wise_fits_gate2_withheld.json`, pinned
+  by SHA-256), judged by the mission's own unretuned screen
+  (`sigma_stat = 6.5 arcsec / (2.355 SNR)`; 3-sigma cutoff 1.91 arcsec at SNR 8, 1.57 arcsec
+  at SNR 20). Methods audit (4,000 white-noise stamps per SNR): recovery 98.5% / 99.9% /
+  100% at SNR 8 / 12 / 20; the 3 arcsec displacement of the v0.2.3 rehearsal reaches only
+  84% at SNR 8 on such a stamp, below the 90% floor, and was replaced before the spec
+  reached `main`. With no displacement the same stamps trip the screen 52% to 9% of the
+  time, so the control tests liveness and never calibrates a false-alarm rate. The queue's
+  `expected_eig_bits = 0.0019` is the registered illustrative `I(C;K)` formula of ruling
+  `v0.2.3-R4` at `n = 144`, not a forecast of this measurement. Decision at 3 sigma, on exact 95% Clopper-Pearson intervals:
+  `qualified_failed_screen` iff the measured lower bound exceeds the upper bound of the
+  locked baseline 41/1,248, else `qualified_null`. `fermi-desk intake stamp-assignment`
+  writes the assignment from the push witness and the drand pulse.
+
+**Append-only ledger and atomic rebuild (`ledger/`, `intake/ledger.py`).** `ledger/` holds one
+immutable `<record_id>.json` per attempt (`ledger/.gitkeep` until the first). Loading checks
+each file (JSON guard, `LedgerRecord`, name), its artifact inventory against the tree, and
+reference integrity (targets exist, in the same job; only a verifier record supersedes or
+names a subject; at most one superseder; no cycle). A job is completed when an active record
+with `closes_job=true` meets its authority: Tier-0, a contributor's `offline_replayed` record;
+Tier-1, a verifier's `archive_audited(K/K)` record with `K` the number of drawn cones; in both
+cases carrying the digests of the spec and assignment registered now. Any other closing claim
+stays on the board with the reason and closes nothing.
+
+`fermi-desk queue rebuild` reads the mission registry, the ledger and the built-in jobs,
+verifies all of them, and only then writes `runs/board.json` and `runs/queue.sqlite`, each to
+a temporary file beside its destination moved into place with `os.replace`. Both carry the
+same `as_of_commit` (strictly git-backed through `git_state(root)`, ruling `v0.2.3-R6`:
+`dirty` for a modified tree, `unknown` without git) and `generated_at_utc`; the database
+repeats them and the board's SHA-256 in a `board_meta` table. The database is built from
+empty: local claims and runs are not carried over. The image runs it at build time and sets
+both files to `0444`.
+
+**Typed queue and board (`api.py`).** `GET /api/queue` keeps every earlier key and adds per
+job `lane`, `mission_registered`, `spec_sha256`, `assignment_sha256`, `assignment_status`,
+`evidence_status`, `closed_by_record_id`, `issue_url` (`null` until a canonical issue is
+recorded; `issue_title` and `issue_search_url` are given instead), `as_of_commit`,
+`cli_invocation` and `cli_steps`: objects `{step, executable, verb[], args{}, inputs[]}`,
+never a shell string. `GET /api/board` returns `runs/board.json` with `source` and
+`queue_consistent`. Neither route writes: a read-only server answers HTTP `503`
+(`board_not_prebuilt`) without a prebuilt board, and a read-write server assembles the same
+document in memory. A board stamped `unknown` is served with the commit declared through
+`FERMI_DESK_GIT_SHA` (the file keeps `unknown`). `serve --prewarm` warms `/api/board` after
+`/api/queue`.
 
 ---
 

@@ -22,5 +22,21 @@ With explicit, bounded side effects (P0-B), each confined to the call that asks 
 - ``importer``           clean local exact-tree importer. Runs ``git`` in a private
                          temporary bare repository; publishes only when asked to
 
-See ``docs/V0_3_SPEC.md`` Sections 4.2 and 5, and ``SPEC.md`` Section 4.6.
+Mission registry, ledger and contributor loop (P1-A, v0.3.0c):
+
+- ``mission_math``       pure standard-library arithmetic shared by the queue runners and
+                         the validator (grid decision rule, exact Clopper-Pearson screen)
+- ``missions``           mission registry: ``data/missions/<job_id>/spec.json`` (and
+                         ``assignment.json``), read-only
+- ``mission_checks``     the registry, pilot-mission and ledger rows of ``fermi-desk validate``
+- ``ledger``             append-only ``ledger/``, derived supersession and job closure, and
+                         the atomic ``runs/board.json`` + ``runs/queue.sqlite`` rebuild (the
+                         only writer here: temporary file plus ``os.replace``)
+- ``submit``             ``fermi-desk submit``: envelope assembly and the 5-part PR handoff
+- ``verifier_admission`` verifier ledger admission (ruling v0.3.0-P7), validated against the
+                         base tree it is given; signed and imported by ``importer``
+- ``stamp``              ``fermi-desk intake stamp-assignment``; ``fetch_json`` is its one
+                         opt-in network call (api.github.com, api.drand.sh)
+
+See ``docs/V0_3_SPEC.md`` Sections 2 to 7, and ``SPEC.md`` Section 4.6.
 """

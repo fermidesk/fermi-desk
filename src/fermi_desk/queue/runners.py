@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 import astropy.units as u
 import numpy as np
@@ -15,17 +16,25 @@ import yaml
 
 from fermi_desk.inference import background_field, eig
 from fermi_desk.inference.engine import (
+    EARTH,
+    LOOKBACK,
     RunConfig,
     build_context,
+    canonical_sha256,
     expansion_model,
     ir_calibrations,
     resolve_parameters,
     score_hypotheses,
 )
 from fermi_desk.inference.ir_drilldown import LEGACY, MEASURED, registration_floors
+
+# Pure standard-library arithmetic shared with the Data-Lane validator (v0.3.0c); it
+# loads no schema, signature or pairing code.
+from fermi_desk.intake import mission_math
 from fermi_desk.models import hephaistos, radio
 from fermi_desk.models.expansion import C_KPC_PER_GYR
 from fermi_desk.registry import FactorGraph, load_large_n
+from fermi_desk.schemas import ParameterRegistry
 
 LOCAL_VALIDITY_KPC = 8.0
 
@@ -194,11 +203,109 @@ def run_hephaistos_blend_recovery_grid(graph: FactorGraph, p: Mapping, seed: int
     }
 
 
+PRIOR_GRID_JOB_ID = "finite_disk_prior_sensitivity_grid"
+CROWDING_JOB_ID = "wise_low_latitude_crowding_boundary"
+
+
+def graph_with_lookback_prior(graph: FactorGraph, bounds_gyr: tuple[float, float]) -> FactorGraph:
+    """A copy of ``graph`` whose lookback marginalisation prior has the given bounds.
+
+    The engine reads the log-uniform prior on ``T`` from the registry, so a different prior
+    is a different registry, not an engine switch: the returned graph differs from
+    ``graph`` in that one field only and is re-validated through ``ParameterRegistry``
+    (bounds, ordering and the prior-floor rule). Bounds equal to the registered ones return
+    a registry that compares equal to the original. Pure: no file is read or written.
+    """
+    lo, hi = (float(v) for v in bounds_gyr)
+    doc = graph.registry.model_dump()
+    for row in doc["parameters"]:
+        if row["id"] == LOOKBACK:
+            row["marginalization_prior_bounds"] = (lo, hi)
+    return replace(graph, registry=ParameterRegistry.model_validate(doc))
+
+
+def _finite_or_none(value: object) -> float | None:
+    if isinstance(value, int | float) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def run_finite_disk_prior_sensitivity_grid(graph: FactorGraph, p: Mapping, seed: int) -> dict:
+    """Prior-sensitivity grid of the verified headline on the finite Galaxy (v0.3 Mission 1).
+
+    Each cell re-scores the benchmark pair on ``finite_disk_3d`` with the lookback window
+    marginalised (Gauss-Legendre in ln T), changing only structural priors: the disk outer
+    radius ``R_gal`` (a registry default, overridden), the disk density profile, and the
+    bounds of the log-uniform prior on ``T``. Every other input is the frozen engine's.
+
+    Recorded per cell: the two verified terms of the headline log10 Bayes factor
+    (``earth_unreached`` and ``radio``), their sum ``headline_log10_bf``, the digest of the
+    cell's complete ``results`` block, and the finite-Galaxy validity status. The decision
+    is the frozen rule of the parameters applied to those cells; nothing is tuned here.
+    """
+    a, b = p["pair"]
+    cells = []
+    for cell in p["cells"]:
+        cell_graph = graph_with_lookback_prior(graph, tuple(cell["lookback_prior_bounds_gyr"]))
+        cfg = RunConfig(
+            geometry=p["geometry"],
+            radio_mode=p["radio_mode"],
+            seed=seed,
+            n_mc=int(p["n_mc"]),
+            channels=tuple(p["channels"]),
+            parameter_overrides=(
+                ("galactic_disk_radius_kpc", float(cell["galactic_disk_radius_kpc"])),
+            ),
+            headline_pair=(a, b),
+            disk_profile=cell["disk_profile"],
+            marginalize_lookback=bool(p["marginalize_lookback"]),
+            lookback_grid_points=int(p["n_quad"]),
+            n_importance=int(p["n_importance"]),
+        )
+        _, res = score_hypotheses(cell_graph, cfg, [a, b])
+        verified = res["headline"]["verified"]
+        statuses = {
+            hid: res["hypotheses"][hid]["expansion"].get("local_approx")
+            or (
+                "ok"
+                if res["hypotheses"][hid]["expansion"]["local_approximation_valid"]
+                else "VIOLATED"
+            )
+            for hid in (a, b)
+        }
+        status = (
+            statuses[a] if statuses[a] == statuses[b] else f"{a}={statuses[a]};{b}={statuses[b]}"
+        )
+        cells.append(
+            {
+                "cell_id": cell["cell_id"],
+                "axis": cell["axis"],
+                "galactic_disk_radius_kpc": float(cell["galactic_disk_radius_kpc"]),
+                "disk_profile": cell["disk_profile"],
+                "lookback_prior_bounds_gyr": [float(v) for v in cell["lookback_prior_bounds_gyr"]],
+                "earth_unreached": _finite_or_none(verified["log10_bf_by_term"].get(EARTH)),
+                "radio": _finite_or_none(verified["log10_bf_by_term"].get("radio")),
+                "headline_log10_bf": _finite_or_none(res["headline"]["headline"]["log10_bf"]),
+                "results_sha256": canonical_sha256(res),
+                "local_approx_status": status,
+            }
+        )
+    statistic = mission_math.grid_statistic(cells)
+    return {
+        "runner": p["runner"],
+        "engine": {**mission_math.grid_engine_from_parameters(p), "seed": seed},
+        "cells": cells,
+        "max_abs_headline_log10_bf": statistic,
+        "decision": mission_math.grid_decision(statistic, float(p["decision_rule"]["threshold"])),
+    }
+
+
 TIER0_RUNNERS: dict[str, Callable[[FactorGraph, Mapping, int], dict]] = {
     "lookback_window_t_sweep": run_lookback_window_t_sweep,
     "disk_scale_height_sweep": run_disk_scale_height_sweep,
     "eirp_luminosity_function_sweep": run_eirp_luminosity_function_sweep,
     "hephaistos_blend_recovery_grid": run_hephaistos_blend_recovery_grid,
+    PRIOR_GRID_JOB_ID: run_finite_disk_prior_sensitivity_grid,
 }
 
 
@@ -258,11 +365,30 @@ def diagnose_eirp_luminosity_function_sweep(graph: FactorGraph, p: Mapping) -> s
     )
 
 
+def diagnose_finite_disk_prior_sensitivity_grid(graph: FactorGraph, p: Mapping) -> str:
+    cells = p["cells"]
+    radii = sorted({float(c["galactic_disk_radius_kpc"]) for c in cells})
+    profiles = sorted({c["disk_profile"] for c in cells})
+    priors = sorted({tuple(float(v) for v in c["lookback_prior_bounds_gyr"]) for c in cells})
+    shown = ", ".join(f"{_duration(lo)}-{_duration(hi)}" for lo, hi in priors)
+    r0 = graph.registry.get("galactic_disk_radius_kpc").default
+    rule = p["decision_rule"]
+    return (
+        f"Maps how far structural priors move the verified headline of {' vs '.join(p['pair'])} "
+        f"on {p['geometry']} (lookback marginalised, {p['n_quad']} Gauss-Legendre nodes): "
+        f"R_gal = {', '.join(f'{r:g}' for r in radii)} kpc (registry default {r0:g} kpc) x "
+        f"disk_profile = {', '.join(profiles)}, and the log-uniform T prior over {shown}, in "
+        f"{len(cells)} cells; qualified null if max |headline log10 BF| < "
+        f"{float(rule['threshold']):g} in every cell (Jeffreys 'substantial' boundary)"
+    )
+
+
 TIER0_DIAGNOSTICS: dict[str, Callable[[FactorGraph, Mapping], str]] = {
     "lookback_window_t_sweep": diagnose_lookback_window_t_sweep,
     "disk_scale_height_sweep": diagnose_disk_scale_height_sweep,
     "eirp_luminosity_function_sweep": diagnose_eirp_luminosity_function_sweep,
     "hephaistos_blend_recovery_grid": diagnose_hephaistos_blend_recovery_grid,
+    PRIOR_GRID_JOB_ID: diagnose_finite_disk_prior_sensitivity_grid,
 }
 
 
@@ -619,6 +745,9 @@ def eig_control_fields(graph: FactorGraph, p: Mapping) -> eig.EIGResult:
 ARCHIVAL_EIG: dict[str, Callable[[FactorGraph, Mapping], eig.EIGResult]] = {
     "wlodarczyk_sroka_288k_background_extension": eig_background_extension,
     "wise_independent_control_fields": eig_control_fields,
+    # v0.3 Mission 2 measures the same screen's false-positive count on low-latitude
+    # controls: the registered definition I(C;K), evaluated at the mission's star cap.
+    CROWDING_JOB_ID: eig_control_fields,
 }
 
 

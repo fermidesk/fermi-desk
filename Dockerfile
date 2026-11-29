@@ -11,7 +11,8 @@
 # scripts stay strictly git-backed and still say "unknown" inside the image.
 #
 # The image is self-contained and offline at runtime: no route performs outbound network
-# I/O, the queue database is seeded at build time and opened read-only (SQLite mode=ro),
+# I/O, the queue database and the board are rebuilt at build time (`fermi-desk queue
+# rebuild`), the database is opened read-only (SQLite mode=ro),
 # and nothing under /app is written after the build. See compose.yaml.
 
 # ---------------------------------------------------------- Stage 1: web bundle
@@ -46,12 +47,16 @@ COPY . .
 COPY --from=web /build/web/dist ./web/dist
 RUN uv sync
 
-# Build-time gates. `validate` re-verifies every pinned SHA-256 and offline recomputation;
-# the image does not build if a locked artifact drifted. `queue seed` writes the only SQLite
-# file the server reads; it is then made read-only, and the server never writes it.
+# Build-time gates. `validate` re-verifies every pinned SHA-256 and offline recomputation
+# (and, since v0.3.0c, the mission registry, the ledger and CITATION.cff); the image does
+# not build if a locked artifact drifted. `queue rebuild` writes, from one snapshot of the
+# tree, the only two files the server reads under runs/: the SQLite queue and the board.
+# Both are then made read-only, and the server never writes either. They are stamped
+# `as_of_commit: unknown` here (no .git in the image; ruling v0.2.3-R6): the running server
+# reports the GIT_SHA declared below in their place.
 RUN uv run --no-sync fermi-desk validate \
-    && uv run --no-sync fermi-desk queue seed \
-    && chmod 444 runs/queue.sqlite \
+    && uv run --no-sync fermi-desk queue rebuild \
+    && chmod 444 runs/queue.sqlite runs/board.json \
     && useradd --uid 10001 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin fermi
 
 # Release provenance. Declared after the build-time gates so that changing only the commit

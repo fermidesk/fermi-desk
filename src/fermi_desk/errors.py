@@ -147,6 +147,34 @@ class TreeMismatchError(ExactTreeImportError):
     """The tree rebuilt from the base commit plus the admitted blobs is not the signed tree."""
 
 
+class MissionRegistryError(IntakeError):
+    """A file under ``data/missions/`` is malformed, mismatched or cannot be verified."""
+
+
+class LedgerIntegrityError(IntakeError):
+    """The committed append-only ``ledger/`` is malformed or internally inconsistent."""
+
+
+class VerifierAdmissionError(IntakeError):
+    """A verifier-authored ledger record was refused admission (ruling v0.3.0-P7).
+
+    ``code`` is a stable machine-readable reason.
+    """
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+class SubmissionError(IntakeError):
+    """``fermi-desk submit`` could not assemble a Data-Lane envelope from a local run."""
+
+
+class KeyFileError(IntakeError):
+    """An Ed25519 key file could not be written or read safely."""
+
+
 class StaleBaseError(ExactTreeImportError):
     """``main`` is no longer the base commit the receipt was verified against.
 

@@ -52,6 +52,11 @@ CLOSING_EXECUTION_STATUS = "completed"
 CLOSING_OUTCOME = "qualified_null"
 ACTIVE_SUPERSESSION = "active"
 QUALIFIED_OUTCOMES = ("qualified_null", "qualified_failed_screen")
+# Ruling v0.3.0-P7: every outcome that reports a finding needs passing controls. A
+# positive candidate from an uncontrolled or failed run is not a candidate.
+CONTROLLED_OUTCOMES = (*QUALIFIED_OUTCOMES, "positive_candidate")
+CONTRIBUTOR_ROLE = "contributor"
+VERIFIER_ROLE = "verifier"
 # Ruling v0.3.0-P1: a run that did not complete has no scientific finding to report.
 UNFINISHED_EXECUTION_STATUSES = ("technical_failure", "expired", "withdrawn")
 FINDING_OUTCOMES = ("qualified_null", "qualified_failed_screen", "positive_candidate")
@@ -81,6 +86,21 @@ FloorDataTier = Literal[
 ]
 MEASURED_TIERS = ("published_catalog", "reproduced_archive")
 FileRole = Literal["mission_spec", "witnessed_assignment", "archival_submission", "compute_receipt"]
+AuthorRole = Literal["contributor", "verifier"]
+SupersedesAs = Literal["superseded_by", "corrected_by"]
+DiskProfile = Literal["uniform", "exponential"]
+EngineChannel = Literal["radio", "infrared", "solar_system"]
+GRID_RECORDED_FIELDS = (
+    "earth_unreached",
+    "radio",
+    "headline_log10_bf",
+    "results_sha256",
+    "local_approx_status",
+)
+GridRecordedField = Literal[
+    "earth_unreached", "radio", "headline_log10_bf", "results_sha256", "local_approx_status"
+]
+W3_SIGMA_LEVELS = (3, 4, 5)
 
 # All patterns use explicit ASCII classes: "\d" would also match non-ASCII decimal digits.
 Slug = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_]{0,63}$")]
@@ -109,6 +129,10 @@ ScienceValue = Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,64}$")]
 MultiplicityKey = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,4}$")]
 Epoch = Annotated[str, StringConstraints(pattern=r"^J[0-9]{4}\.[0-9]{1,3}$")]
 DecimalString = Annotated[str, StringConstraints(pattern=r"^-?[0-9]{1,4}(?:\.[0-9]{1,12})?$")]
+CoaddId = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}[pm][0-9]{3}_ac51$")]
+HttpsUrl = Annotated[
+    str, StringConstraints(pattern=r"^https://[A-Za-z0-9.-]+(?:/[!-~]*)?$", max_length=512)
+]
 
 
 def _canonical_u64_decimal(value: str) -> str:
@@ -323,11 +347,256 @@ class QualifiedNullCriteria(_Strict):
     min_n_effective: int = Field(ge=1)
 
 
+def _finite(value: float, what: str) -> None:
+    if not math.isfinite(value):
+        raise IntakeSchemaError(f"{what} must be finite")
+
+
+def _check_adql_template(template: str, what: str) -> None:
+    """Exactly the three cone placeholders, and no other brace."""
+    rest = template
+    for placeholder in ADQL_PLACEHOLDERS:
+        if placeholder not in rest:
+            raise IntakeSchemaError(f"{what} must contain {placeholder}")
+        rest = rest.replace(placeholder, "")
+    if "{" in rest or "}" in rest:
+        raise IntakeSchemaError(f"{what} contains an unknown placeholder or brace")
+
+
+# ------------------------------------------------ Tier-0 compute grid (v0.3.0c, P1-A)
+class GridEngineSpec(_Strict):
+    """The frozen engine configuration every cell of a compute grid is run with.
+
+    ``headline_policy`` is ``verified_channels_only``: the recorded headline is the
+    marginal Bayes factor of the verified terms alone (``earth_unreached`` and ``radio``).
+    ``n_quad`` is the number of Gauss-Legendre nodes in ``ln T``.
+    """
+
+    geometry: Literal["finite_disk_3d"]
+    radio_mode: Literal["flat_probability"]
+    headline_policy: Literal["verified_channels_only"]
+    marginalize_lookback: Literal[True]
+    seed: int = Field(ge=0, le=JS_SAFE_INTEGER_MAX)
+    n_quad: int = Field(ge=2, le=64)
+    n_mc: int = Field(ge=2, le=10_000_000)
+    n_importance: int = Field(ge=16, le=10_000_000)
+    channels: list[EngineChannel] = Field(min_length=1, max_length=3)
+
+    @model_validator(mode="after")
+    def _checks(self) -> GridEngineSpec:
+        _unique(self.channels, "engine channel")
+        if "radio" not in self.channels:
+            raise IntakeSchemaError("the verified headline needs the radio channel")
+        return self
+
+
+class GridCell(_Strict):
+    """One cell of a prior-sensitivity grid: the structural priors that differ from canon."""
+
+    cell_id: Slug
+    axis: Slug
+    galactic_disk_radius_kpc: float = Field(gt=0.0)
+    disk_profile: DiskProfile
+    lookback_prior_bounds_gyr: list[float] = Field(min_length=2, max_length=2)
+
+    @model_validator(mode="after")
+    def _checks(self) -> GridCell:
+        _finite(self.galactic_disk_radius_kpc, f"cell {self.cell_id}: galactic_disk_radius_kpc")
+        lo, hi = self.lookback_prior_bounds_gyr
+        if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo < hi):
+            raise IntakeSchemaError(
+                f"cell {self.cell_id}: lookback_prior_bounds_gyr must satisfy 0 < lower < upper"
+            )
+        return self
+
+    def key(self) -> tuple[float, str, float, float]:
+        lo, hi = self.lookback_prior_bounds_gyr
+        return (self.galactic_disk_radius_kpc, self.disk_profile, lo, hi)
+
+
+class GridDecisionRule(_Strict):
+    """The frozen decision rule of a compute grid, applied to the recorded cells only.
+
+    ``qualified_null`` iff the statistic is strictly below ``threshold`` and the controls
+    pass; ``qualified_failed_screen`` iff it is at or above it and the controls pass.
+    """
+
+    statistic: Literal["max_abs_headline_log10_bf"]
+    threshold: float = Field(gt=0.0)
+    null_when: Literal["statistic_strictly_below_threshold"]
+    description: Text
+
+    @model_validator(mode="after")
+    def _checks(self) -> GridDecisionRule:
+        _finite(self.threshold, "decision_rule.threshold")
+        return self
+
+
+class ComputeGridSpec(_Strict):
+    """A frozen Tier-0 compute grid: engine, cells, decision rule and recorded fields."""
+
+    runner: Slug
+    engine: GridEngineSpec
+    cells: list[GridCell] = Field(min_length=1, max_length=64)
+    decision_rule: GridDecisionRule
+    recorded_per_cell: list[GridRecordedField] = Field(min_length=5, max_length=5)
+
+    @model_validator(mode="after")
+    def _checks(self) -> ComputeGridSpec:
+        _unique([cell.cell_id for cell in self.cells], "grid cell_id")
+        keys = [cell.key() for cell in self.cells]
+        if len(set(keys)) != len(keys):
+            raise IntakeSchemaError("two grid cells have identical parameters")
+        if tuple(self.recorded_per_cell) != GRID_RECORDED_FIELDS:
+            raise IntakeSchemaError(
+                f"recorded_per_cell must be exactly {list(GRID_RECORDED_FIELDS)}, in order"
+            )
+        return self
+
+
+# -------------------------------------------- Tier-1 image-centroid mission (v0.3.0c)
+class ServiceEndpoint(_Strict):
+    """The pinned URL of one archive service named by the spec (V0_3_SPEC Section 5.2)."""
+
+    service_id: ServiceId
+    url: HttpsUrl
+
+
+class AuxiliaryQuery(_Strict):
+    """A second pinned ADQL template of a Tier-1 mission (another service, or per star).
+
+    The primary ``adql_template`` yields the audited pre-cut multiset. An auxiliary query
+    supplies columns that live on another archive service (``per_cone``) or is issued once
+    per surviving candidate (``per_candidate``, for example an isolation cone).
+    """
+
+    query_id: Slug
+    service_id: ServiceId
+    scope: Literal["per_cone", "per_candidate"]
+    adql_template: Text
+    purpose: Text
+
+    @model_validator(mode="after")
+    def _checks(self) -> AuxiliaryQuery:
+        _check_adql_template(self.adql_template, f"auxiliary query {self.query_id}")
+        return self
+
+
+class LockedBaseline(_Strict):
+    """A previously promoted, SHA-256-pinned rate the mission's result is compared with."""
+
+    description: Text
+    sigma_level: Literal[3]
+    n_flagged: int = Field(ge=0)
+    n_stars: int = Field(ge=1)
+    data_tier: FloorDataTier
+    source_artifact_path: EnvelopePath
+    source_artifact_sha256: Sha256Hex
+
+    @model_validator(mode="after")
+    def _checks(self) -> LockedBaseline:
+        if self.n_flagged > self.n_stars:
+            raise IntakeSchemaError("baseline: n_flagged cannot exceed n_stars")
+        if self.data_tier not in MEASURED_TIERS:
+            raise ProvenanceError("baseline: a locked baseline must be a measured data tier")
+        return self
+
+
+class InjectionControl(_Strict):
+    """The synthetic injection-recovery control run once per measured star.
+
+    ``synthetic_proxy`` by construction: an in-memory Atlas-scale cutout (Gaussian PSF of
+    FWHM ``psf_fwhm_arcsec``, pinned to the artifact that measured it) at the star's own
+    catalog W3 SNR, with ``displaced_flux_fraction`` of the source's flux displaced by
+    ``shift_arcsec`` and the rest left on the catalogue position. A control is recovered
+    when the frozen centroid screen flags it at ``recovery_sigma_level``.
+    """
+
+    data_tier: Literal["synthetic_proxy"]
+    shift_arcsec: float = Field(gt=0.0)
+    psf_fwhm_arcsec: float = Field(gt=0.0)
+    psf_data_tier: FloorDataTier
+    psf_source_artifact_path: EnvelopePath
+    psf_source_artifact_sha256: Sha256Hex
+    displaced_flux_fraction: float = Field(gt=0.0, le=1.0)
+    recovery_sigma_level: Literal[3]
+    description: Text
+
+    @model_validator(mode="after")
+    def _checks(self) -> InjectionControl:
+        if self.psf_data_tier not in MEASURED_TIERS:
+            raise ProvenanceError("injection_control: the PSF width must be a measured data tier")
+        return self
+
+
+class ImageCentroidProtocol(_Strict):
+    """The frozen W3 image-centroid measurement of a Tier-1 mission (ruling v0.2.3-R1).
+
+    Option A of the v0.3 pilot: the statistic is the Gate #1 Gaussian-windowed centroid on
+    an AllWISE Atlas W3 cutout against the Gaia DR3 position propagated to
+    ``measurement_epoch``, evaluated at the locked floor ``floor_id`` and never refitted.
+    The AllWISE catalog offset is an audit column only. Images are never committed:
+    ``fits_in_git`` is false and each cutout is bound by its SHA-256.
+    """
+
+    ruling: Literal["v0.2.3-R1"]
+    measurement: Literal["gate1_gaussian_windowed_w3_image_centroid"]
+    image_product: Literal["allwise_atlas_w3_intensity_coadd"]
+    image_service_id: ServiceId
+    cutout_url_template: Text
+    cutout_size_arcsec: float = Field(gt=0.0)
+    pixel_scale_arcsec: float = Field(gt=0.0)
+    w3_fwhm_arcsec: float = Field(gt=0.0)
+    centroid_iterations: int = Field(ge=1, le=1000)
+    core_radius_fwhm: float = Field(gt=0.0)
+    reference_catalog_epoch: Epoch
+    measurement_epoch: Epoch
+    epoch_propagation: Text
+    floor_id: Slug
+    sigma_levels: list[int] = Field(min_length=3, max_length=3)
+    three_sigma_false_alarm: float = Field(gt=0.0, lt=1.0)
+    w3snr_min: float = Field(gt=0.0)
+    w3snr_max: float = Field(gt=0.0)
+    isolation_radius_arcsec: float = Field(gt=0.0)
+    max_stars_per_cone: int = Field(ge=1, le=1024)
+    max_stars_total: int = Field(ge=1, le=8192)
+    candidate_order: Text
+    audit_columns: list[ColumnName] = Field(min_length=1, max_length=16)
+    interval: Literal["clopper_pearson_95"]
+    baseline: LockedBaseline
+    decision_rule: Literal["clopper_pearson_95_lower_bound_above_baseline_upper_bound"]
+    decision_rule_description: Text
+    injection_control: InjectionControl
+    fits_in_git: Literal[False]
+
+    @model_validator(mode="after")
+    def _checks(self) -> ImageCentroidProtocol:
+        if tuple(self.sigma_levels) != W3_SIGMA_LEVELS:
+            raise IntakeSchemaError(f"sigma_levels must be exactly {list(W3_SIGMA_LEVELS)}")
+        if not self.w3snr_min < self.w3snr_max:
+            raise IntakeSchemaError("w3snr_min must be below w3snr_max")
+        _unique(self.audit_columns, "audit column")
+        shift = self.injection_control.shift_arcsec
+        if not shift < min(
+            self.cutout_size_arcsec / 2.0, self.core_radius_fwhm * self.w3_fwhm_arcsec
+        ):
+            raise IntakeSchemaError(
+                "injection_control: the displacement must lie inside the cutout half-size and "
+                "the core radius the centroid kernel requires to be finite"
+            )
+        return self
+
+
 class Phase0MissionSpec(_Strict):
     """Frozen Phase-0 registration. Its exact bytes are hashed into ``freeze_sha256``.
 
     There is deliberately no ``frozen_at_utc`` here: a self-declared freeze time is not
     evidence. The freeze is witnessed by the upstream push (``WitnessedAssignment``).
+
+    v0.3.0c adds optional blocks, all absent (``null`` / empty) from a spec that does not
+    need them: ``title`` / ``question`` (prose for the handoff), ``compute_grid`` (Tier-0
+    only), ``adql_service_id`` / ``auxiliary_queries`` / ``image_centroid_protocol``
+    (Tier-1 only).
     """
 
     protocol_version: ProtocolVersion
@@ -347,6 +616,14 @@ class Phase0MissionSpec(_Strict):
     stopping_rules: list[StoppingRule] = Field(min_length=1, max_length=32)
     qualified_null_criteria: QualifiedNullCriteria
     max_cones: int = Field(ge=0, le=PILOT_MAX_CONES)
+    title: ShortText | None = None
+    question: Text | None = None
+    compute_grid: ComputeGridSpec | None = None
+    adql_service_id: ServiceId | None = None
+    service_endpoints: list[ServiceEndpoint] = Field(default_factory=list, max_length=8)
+    science_columns: list[ColumnName] | None = Field(default=None, max_length=32)
+    auxiliary_queries: list[AuxiliaryQuery] = Field(default_factory=list, max_length=8)
+    image_centroid_protocol: ImageCentroidProtocol | None = None
 
     @model_validator(mode="after")
     def _checks(self) -> Phase0MissionSpec:
@@ -356,6 +633,10 @@ class Phase0MissionSpec(_Strict):
         _unique([c.cut_id for c in self.cuts], "cut_id")
         _unique([f.floor_id for f in self.frozen_calibration_floors], "floor_id")
         _unique([r.rule_id for r in self.stopping_rules], "stopping rule_id")
+        _unique([q.query_id for q in self.auxiliary_queries], "auxiliary query_id")
+        _unique([e.service_id for e in self.service_endpoints], "service endpoint")
+        if self.science_columns is not None:
+            _unique(self.science_columns, "science column")
         if self.tier == "1_archival":
             self._check_archival()
         else:
@@ -371,22 +652,66 @@ class Phase0MissionSpec(_Strict):
             raise IntakeSchemaError(
                 "a 1_archival spec must pin its release-qualified tables and ADQL template"
             )
+        if self.compute_grid is not None:
+            raise IntakeSchemaError("a 1_archival spec has no compute_grid")
         if not 1 <= self.max_cones <= len(self.sky_mask.candidate_cones):
             raise IntakeSchemaError(
                 "max_cones must be between 1 and the size of the candidate pool "
                 f"({len(self.sky_mask.candidate_cones)})"
             )
-        template = self.adql_template
-        for placeholder in ADQL_PLACEHOLDERS:
-            if placeholder not in template:
-                raise IntakeSchemaError(f"adql_template must contain {placeholder}")
-            template = template.replace(placeholder, "")
-        if "{" in template or "}" in template:
-            raise IntakeSchemaError("adql_template contains an unknown placeholder or brace")
+        _check_adql_template(self.adql_template, "adql_template")
+        if self.auxiliary_queries and self.adql_service_id is None:
+            raise IntakeSchemaError(
+                "a spec with auxiliary_queries must name the adql_service_id of adql_template"
+            )
         for table in self.pinned_tables:
-            if table.table_name not in self.adql_template:
+            # Every pinned table is used by a frozen template; when the spec binds its
+            # templates to services, by a template of the table's own service.
+            templates = [
+                (self.adql_service_id, self.adql_template),
+                *((q.service_id, q.adql_template) for q in self.auxiliary_queries),
+            ]
+            used = any(
+                table.table_name in template
+                and (self.adql_service_id is None or service == table.service_id)
+                for service, template in templates
+            )
+            if not used:
                 raise IntakeSchemaError(
                     f"pinned table {table.table_name} is not used by adql_template"
+                    + (
+                        f" or an auxiliary query on service '{table.service_id}'"
+                        if self.adql_service_id is not None
+                        else ""
+                    )
+                )
+        protocol = self.image_centroid_protocol
+        if self.service_endpoints:
+            # Once a spec pins service URLs, it pins one for every service it names.
+            named = {table.service_id for table in self.pinned_tables}
+            named |= {query.service_id for query in self.auxiliary_queries}
+            if self.adql_service_id is not None:
+                named.add(self.adql_service_id)
+            if protocol is not None:
+                named.add(protocol.image_service_id)
+            pinned = {endpoint.service_id for endpoint in self.service_endpoints}
+            if named != pinned:
+                raise IntakeSchemaError(
+                    "service_endpoints must pin exactly the services the spec names: missing "
+                    f"{sorted(named - pinned)}, unused {sorted(pinned - named)}"
+                )
+        if protocol is not None:
+            floors = {floor.floor_id: floor for floor in self.frozen_calibration_floors}
+            floor = floors.get(protocol.floor_id)
+            if floor is None or floor.data_tier not in MEASURED_TIERS:
+                raise IntakeSchemaError(
+                    f"image_centroid_protocol.floor_id '{protocol.floor_id}' must name a "
+                    "frozen calibration floor of a measured data tier"
+                )
+            if protocol.max_stars_total > protocol.max_stars_per_cone * self.max_cones:
+                raise IntakeSchemaError(
+                    "image_centroid_protocol: max_stars_total exceeds max_stars_per_cone * "
+                    "max_cones"
                 )
 
     def _check_compute(self) -> None:
@@ -397,6 +722,11 @@ class Phase0MissionSpec(_Strict):
             or self.pinned_tables
             or self.adql_template is not None
             or self.max_cones != 0
+            or self.adql_service_id is not None
+            or self.service_endpoints
+            or self.science_columns is not None
+            or self.auxiliary_queries
+            or self.image_centroid_protocol is not None
         ):
             raise IntakeSchemaError(
                 "a 0_compute spec touches no archive: sky_mask, coordinate_frame, epoch and "
@@ -470,6 +800,15 @@ class LedgerRecord(_Strict):
     Status is four orthogonal fields (ruling v0.3.0-P1; V0_3_SPEC Section 5.3):
     ``execution_status`` (did the run finish), ``scientific_outcome`` (what it found),
     ``evidence_status`` (how far it has been independently checked) and ``supersession``.
+
+    Ruling v0.3.0-P7. ``author_role`` says who wrote the record: a ``contributor`` (the
+    default; the only role a Data-Lane pull request may carry) or a ``verifier`` (admitted
+    locally by a maintainer, never through the contributor gate). Because a ledger file is
+    never edited, an earlier record is superseded or corrected by a *new* record that names
+    it: ``supersedes_record_id`` with ``supersedes_as``. ``subject_record_id`` names the
+    record a verifier's audit or confirmation is about. A finding
+    (``qualified_null`` / ``qualified_failed_screen`` / ``positive_candidate``) requires
+    passing controls, and a ``positive_candidate`` never closes a job.
     """
 
     record_id: RecordId
@@ -489,9 +828,19 @@ class LedgerRecord(_Strict):
     artifact_inventory: list[InventoryEntry] = Field(min_length=1, max_length=32)
     harness_telemetry: HarnessTelemetry | None = None
     created_at_utc: UtcTimestamp
+    author_role: AuthorRole = "contributor"
+    subject_record_id: RecordId | None = None
+    supersedes_record_id: RecordId | None = None
+    supersedes_as: SupersedesAs | None = None
 
     @model_validator(mode="after")
     def _checks(self) -> LedgerRecord:
+        if self.scientific_outcome == "positive_candidate" and self.closes_job:
+            raise ClosingRuleError(
+                "closes_job=true is never allowed on scientific_outcome 'positive_candidate': "
+                "promoting a candidate needs Methods-Lane review and an independent "
+                "confirmation"
+            )
         if self.closes_job and not (
             self.execution_status == CLOSING_EXECUTION_STATUS
             and self.scientific_outcome == CLOSING_OUTCOME
@@ -516,15 +865,28 @@ class LedgerRecord(_Strict):
                 "'not_applicable', 'inconclusive' or 'underpowered'"
             )
         if (
-            self.scientific_outcome in QUALIFIED_OUTCOMES
+            self.scientific_outcome in CONTROLLED_OUTCOMES
             and not self.qualified_null_controls_passed
         ):
+            kind = (
+                "a qualified outcome"
+                if self.scientific_outcome in QUALIFIED_OUTCOMES
+                else "a finding"
+            )
             raise ClosingRuleError(
-                f"scientific_outcome '{self.scientific_outcome}' is a qualified outcome and "
+                f"scientific_outcome '{self.scientific_outcome}' is {kind} and "
                 "requires qualified_null_controls_passed=true"
             )
         if self.supersession.partition(":")[2] == self.record_id:
             raise IntakeSchemaError("supersession cannot name the record itself")
+        if (self.supersedes_record_id is None) != (self.supersedes_as is None):
+            raise IntakeSchemaError(
+                "supersedes_record_id and supersedes_as are given together or not at all"
+            )
+        if self.record_id in (self.supersedes_record_id, self.subject_record_id):
+            raise IntakeSchemaError(
+                "supersedes_record_id and subject_record_id cannot name the record itself"
+            )
         _check_sorted_paths([e.path for e in self.artifact_inventory], "artifact_inventory")
         return self
 
@@ -581,8 +943,52 @@ class ControlSummary(_Strict):
         return self
 
 
+class GridCellResult(_Strict):
+    """One executed grid cell: its frozen parameters and the five recorded quantities.
+
+    ``earth_unreached`` and ``radio`` are the two verified terms of the headline
+    ``log10`` Bayes factor (hypothesis over competing hypothesis); ``headline_log10_bf`` is
+    their sum. A quantity the engine could not produce as a finite number is ``null`` and
+    masks the cell. ``replay_results_sha256`` is the digest of the operator's independent
+    re-execution of the cell (``null`` when no replay was made): the recovery control.
+    """
+
+    cell_id: Slug
+    axis: Slug
+    galactic_disk_radius_kpc: float = Field(gt=0.0)
+    disk_profile: DiskProfile
+    lookback_prior_bounds_gyr: list[float] = Field(min_length=2, max_length=2)
+    earth_unreached: float | None
+    radio: float | None
+    headline_log10_bf: float | None
+    results_sha256: Sha256Hex
+    local_approx_status: ShortText
+    replay_results_sha256: Sha256Hex | None = None
+
+    def key(self) -> tuple[float, str, float, float]:
+        lo, hi = self.lookback_prior_bounds_gyr
+        return (self.galactic_disk_radius_kpc, self.disk_profile, lo, hi)
+
+
+class SensitivityGridResult(_Strict):
+    """The executed compute grid of a Tier-0 mission (``ComputeReceipt.grid``).
+
+    ``max_abs_headline_log10_bf`` and ``decision`` are recomputed by the validator from the
+    cells and the frozen decision rule; they are recorded, never trusted.
+    """
+
+    runner: Slug
+    engine: GridEngineSpec
+    cells: list[GridCellResult] = Field(min_length=1, max_length=64)
+    max_abs_headline_log10_bf: float | None
+    decision: Literal["qualified_null", "qualified_failed_screen", "not_evaluable"]
+
+
 class ComputeReceipt(_Strict):
-    """Tier-0 offline compute result: seed, code and output digest plus its controls."""
+    """Tier-0 offline compute result: seed, code and output digest plus its controls.
+
+    ``grid`` is present exactly when the mission spec freezes a ``compute_grid``.
+    """
 
     protocol_version: ProtocolVersion
     job_id: JobId
@@ -591,6 +997,7 @@ class ComputeReceipt(_Strict):
     code_git_sha: GitSha
     output_sha256: Sha256Hex
     control_summary: ControlSummary
+    grid: SensitivityGridResult | None = None
 
 
 class PrecutRow(_Strict):
@@ -660,8 +1067,97 @@ def _check_science_rows(columns: list[str], cones: list, what: str) -> None:
                 )
 
 
+class W3CentroidStar(_Strict):
+    """One selected control star of an image-centroid mission (JSON only, no image).
+
+    The cutout is bound by ``cutout_sha256``; the Atlas tile is ``coadd_id``. Positions
+    are degrees (ICRS): ``gaia_*_epoch_deg`` is the Gaia DR3 position propagated to the
+    measurement epoch, ``w3_centroid_*_deg`` the measured windowed centroid (``null``
+    unless ``status`` is ``measured``). ``allwise_catalog_offset_arcsec`` is the audit
+    column and is never the statistic. ``injection_recovered`` is the star's synthetic
+    injection-recovery control (``null`` when the star was not measured).
+    """
+
+    cone_id: ConeId
+    source_id: GaiaSourceId
+    allwise_designation: ScienceValue
+    coadd_id: CoaddId
+    cutout_sha256: Sha256Hex
+    cutout_bytes: int = Field(ge=1, le=JS_SAFE_INTEGER_MAX)
+    status: Literal["measured", "centroid_diverged", "unusable_cutout"]
+    w3snr: float = Field(gt=0.0)
+    gaia_ra_epoch_deg: float
+    gaia_dec_epoch_deg: float
+    w3_centroid_ra_deg: float | None
+    w3_centroid_dec_deg: float | None
+    offset_arcsec: float | None
+    allwise_catalog_offset_arcsec: float | None
+    injection_recovered: bool | None
+
+    @model_validator(mode="after")
+    def _checks(self) -> W3CentroidStar:
+        measured = self.status == "measured"
+        fields = (self.w3_centroid_ra_deg, self.w3_centroid_dec_deg, self.offset_arcsec)
+        if measured != all(v is not None for v in fields) or (
+            not measured and any(v is not None for v in fields)
+        ):
+            raise IntakeSchemaError(
+                f"star {self.source_id}: the centroid and its offset are given exactly when "
+                "status is 'measured'"
+            )
+        if measured != (self.injection_recovered is not None):
+            raise IntakeSchemaError(
+                f"star {self.source_id}: injection_recovered is given exactly when status is "
+                "'measured'"
+            )
+        numbers = (self.w3snr, self.gaia_ra_epoch_deg, self.gaia_dec_epoch_deg, *fields)
+        if not all(math.isfinite(v) for v in numbers if v is not None):
+            raise IntakeSchemaError(f"star {self.source_id}: non-finite number")
+        if not (0.0 <= self.gaia_ra_epoch_deg < 360.0 and -90.0 <= self.gaia_dec_epoch_deg <= 90.0):
+            raise IntakeSchemaError(f"star {self.source_id}: Gaia position out of range")
+        return self
+
+
+class RateInterval(_Strict):
+    """``n_flagged`` of ``n_stars`` with its exact two-sided 95% Clopper-Pearson interval."""
+
+    n_flagged: int = Field(ge=0)
+    n_stars: int = Field(ge=0)
+    clopper_pearson_95: list[float] = Field(min_length=2, max_length=2)
+
+
+class W3CentroidSummary(_Strict):
+    """False-alarm counts at the locked floor. Every number is recomputed by the validator."""
+
+    n_selected: int = Field(ge=0)
+    n_measured: int = Field(ge=0)
+    n_centroid_diverged: int = Field(ge=0)
+    n_unusable_cutout: int = Field(ge=0)
+    screens: dict[Literal["3", "4", "5"], RateInterval]
+    conservative_three_sigma: RateInterval
+    baseline_three_sigma: RateInterval
+    decision: Literal["qualified_null", "qualified_failed_screen", "not_evaluable"]
+
+
+class W3CentroidBlock(_Strict):
+    """Per-star image-centroid records and their summary (``ArchivalSubmission.w3_centroid``)."""
+
+    floor_arcsec: float = Field(gt=0.0)
+    stars: list[W3CentroidStar] = Field(max_length=8192)
+    summary: W3CentroidSummary
+
+    @model_validator(mode="after")
+    def _checks(self) -> W3CentroidBlock:
+        _unique([star.source_id for star in self.stars], "selected star")
+        return self
+
+
 class ArchivalSubmission(_Strict):
-    """Tier-1 result payload: one receipt per assigned cone (empty cones included)."""
+    """Tier-1 result payload: one receipt per assigned cone (empty cones included).
+
+    ``w3_centroid`` is present exactly when the mission spec freezes an
+    ``image_centroid_protocol``.
+    """
 
     protocol_version: ProtocolVersion
     job_id: JobId
@@ -669,6 +1165,7 @@ class ArchivalSubmission(_Strict):
     science_columns: list[ColumnName] = Field(max_length=32)
     cones: list[ConeQueryReceipt] = Field(min_length=1, max_length=PILOT_MAX_CONES)
     control_summary: ControlSummary
+    w3_centroid: W3CentroidBlock | None = None
 
     @model_validator(mode="after")
     def _checks(self) -> ArchivalSubmission:
@@ -689,4 +1186,61 @@ class VerifierRequery(_Strict):
     def _checks(self) -> VerifierRequery:
         _unique([c.cone_id for c in self.cones], "verifier cone")
         _check_science_rows(self.science_columns, self.cones, "verifier")
+        return self
+
+
+# ----------------------------------------------- verifier admission (ruling v0.3.0-P7)
+VerifierNoteKind = Literal[
+    "archive_audit",
+    "independent_confirmation",
+    "independently_retrieved",
+    "archive_drift",
+    "offline_replay",
+    "correction",
+]
+VERIFIER_NOTE_NAME = "audit_note.json"
+VERIFIER_REQUERY_NAME = "verifier_requery.json"
+# Which note a verifier's evidence label must be backed by.
+VERIFIER_NOTE_KIND_FOR_EVIDENCE = {
+    "offline_replayed": ("offline_replay", "correction"),
+    "independently_retrieved": ("independently_retrieved", "correction"),
+    "independent_confirmation": ("independent_confirmation",),
+    "archive_drift": ("archive_drift",),
+}
+
+
+class VerifierAuditNote(_Strict):
+    """``artifacts/<job_id>/<attempt_id>/audit_note.json`` of a verifier admission.
+
+    States what the verifier did about one subject record. ``n_cones_audited`` /
+    ``n_cones_assigned`` and ``requery_sha256`` are given for an ``archive_audit`` only,
+    where they are recomputed from the re-query at admission and never trusted.
+    """
+
+    protocol_version: ProtocolVersion
+    job_id: JobId
+    attempt_id: AttemptId
+    record_id: RecordId
+    subject_record_id: RecordId
+    subject_attempt_id: AttemptId
+    kind: VerifierNoteKind
+    statement: Text
+    n_cones_audited: int | None = Field(default=None, ge=0, le=PILOT_MAX_CONES)
+    n_cones_assigned: int | None = Field(default=None, ge=1, le=PILOT_MAX_CONES)
+    requery_sha256: Sha256Hex | None = None
+    replayed_output_sha256: Sha256Hex | None = None
+
+    @model_validator(mode="after")
+    def _checks(self) -> VerifierAuditNote:
+        audit = self.kind == "archive_audit"
+        fields = (self.n_cones_audited, self.n_cones_assigned, self.requery_sha256)
+        if audit != all(v is not None for v in fields) or (
+            not audit and any(v is not None for v in fields)
+        ):
+            raise IntakeSchemaError(
+                "n_cones_audited, n_cones_assigned and requery_sha256 are given exactly for "
+                "an archive_audit note"
+            )
+        if audit and self.n_cones_audited > self.n_cones_assigned:
+            raise IntakeSchemaError("n_cones_audited cannot exceed n_cones_assigned")
         return self

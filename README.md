@@ -70,10 +70,10 @@ Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and Node.js 20+ (only
 # 1. Install Python dependencies
 uv sync
 
-# 2. Validate all YAML schemas, Astropy units, locked SHA-256 hashes, and offline recomputations (43/43)
+# 2. Validate all YAML schemas, Astropy units, locked SHA-256 hashes, offline recomputations, mission registry and ledger (48/48)
 uv run fermi-desk validate
 
-# 3. Run the offline Scientific CI test suite (529 tests; non-loopback sockets hard-blocked)
+# 3. Run the offline Scientific CI test suite (1,799 tests; non-loopback sockets hard-blocked)
 uv run pytest -v
 
 # 4. Run flagship macro comparisons (2D baseline, 3D EIRP, and v0.2.0 finite disk + T marginalization)
@@ -116,15 +116,15 @@ uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue 
 ### Production Read-Only Serving (Docker, `v0.2.3`)
 
 ```bash
-# The image runs `fermi-desk validate` and `fermi-desk queue seed` at build time, then serves as a non-root user
+# The image runs `fermi-desk validate` and `fermi-desk queue rebuild` at build time, then serves as a non-root user
 docker compose build --build-arg GIT_SHA="$(git rev-parse HEAD)" && docker compose up -d
 curl -s http://127.0.0.1:8000/api/health
 
-# The container's command; the same line works without Docker after `fermi-desk queue seed` and a web build
+# The container's command; the same line works without Docker after `fermi-desk queue rebuild` and a web build
 uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --allowed-seeds 42 --static-dir web/dist
 ```
 
-In `--read-only` mode the API answers only the seeds in `--allowed-seeds` (default `42`; any other seed is HTTP `400` with the equivalent local CLI command), refuses the ~17-minute marginalized + merged comparison, and opens `runs/queue.sqlite` strictly read-only with zero writes (HTTP `503` if the queue was not pre-seeded). `--prewarm` fills the seed-42 caches before the port opens. The app has no authentication or rate limiting: put a TLS-terminating reverse proxy in front of it and throttle `POST /api/compare` there (see [`compose.yaml`](compose.yaml) and `SPEC.md` §4.5).
+In `--read-only` mode the API answers only the seeds in `--allowed-seeds` (default `42`; any other seed is HTTP `400` with the equivalent local CLI command), refuses the ~17-minute marginalized + merged comparison, and opens `runs/queue.sqlite` strictly read-only with zero writes (HTTP `503` if the queue was not pre-seeded). `fermi-desk queue rebuild` regenerates `runs/queue.sqlite` and `runs/board.json` atomically from one snapshot of the tree (mission registry, append-only `ledger/`, built-in jobs); `GET /api/board` serves that board and answers HTTP `503` on a read-only host where it was not prebuilt. `--prewarm` fills the seed-42 caches before the port opens. The app has no authentication or rate limiting: put a TLS-terminating reverse proxy in front of it and throttle `POST /api/compare` there (see [`compose.yaml`](compose.yaml) and `SPEC.md` §4.5).
 
 ### Opt-In Live Archive Scripts (Never Run by `pytest` or `serve`)
 
@@ -140,8 +140,10 @@ uv run python scripts/run_wise_fits_gate2.py --seed 42 # Gate #2: IRSA W3 Atlas 
 
 ```text
 ├── SPEC.md                       # Master architecture, data contracts, and core invariants
-├── AGENTS.md                     # Universal scientific & engineering laws + §5 handoff protocol
+├── AGENTS.md                     # Universal scientific & engineering laws, two-lane boundary, CLI verbs + §5 handoff protocol
+├── CITATION.cff                  # Citation metadata (CFF 1.2.0; no DOI until a release is archived)
 ├── DESIGN.md                     # UI legibility, data-tier colors, and offline visualization rules for web/
+├── skills/contribute/SKILL.md    # Agent Skill: the claim → run → validate → replay → submit procedure (v0.3)
 ├── docs/
 │   ├── PLANNING_LEDGER.md        # Locked SHA-256 hashes, canonical baselines, and chronological rulings
 │   ├── V0_2_ROADMAP.md           # v0.2 sprint roadmap (finite disk, 288k union merge, unWISE, large-N)
@@ -157,24 +159,46 @@ uv run python scripts/run_wise_fits_gate2.py --seed 42 # Gate #2: IRSA W3 Atlas 
 │   ├── calibrations/             # Locked reproduced_archive WISE Gate #1 & Gate #2 artifacts
 │   │   ├── unwise_w3_gate_withheld.json           # Locked reproduced_archive unWISE W3 fresh-split gate (v0.2.2)
 │   │   └── wise_large_n_false_alarm.json          # Locked reproduced_archive large-N W3 false-alarm campaign (v0.2.3)
-│   └── adversary_claims/         # Structured catalog/methodology anchor claims (HIP 1692, Hephaistos)
-│       └── isaacson_2017_dec_sign_flip.yaml       # Isaacson (2017) -10° erratum + pinned pointing overlay (v0.2.1)
+│   ├── adversary_claims/         # Structured catalog/methodology anchor claims (HIP 1692, Hephaistos)
+│   │   └── isaacson_2017_dec_sign_flip.yaml       # Isaacson (2017) -10° erratum + pinned pointing overlay (v0.2.1)
+│   └── missions/                 # v0.3 mission registry: <job_id>/spec.json (frozen Phase-0) + assignment.json (witnessed Tier-1)
+├── ledger/                       # v0.3 append-only ledger: one immutable <record_id>.json per attempt (empty until the first admission)
 ├── scripts/                      # Opt-in live archive fetchers with SHA-256 provenance receipts
 │   ├── run_unwise_gate.py                         # unWISE W3 two-stage gate: dry-run / fetch / promote (v0.2.2)
 │   └── run_wise_large_n_controls.py               # Large-N W3 false-alarm campaign: dry-run / fetch / promote (v0.2.3)
 ├── src/fermi_desk/               # Schemas, physics kernels, Bayesian engine, Adversary, Queue, CLI, API
 ├── web/                          # React + TypeScript + Vite interactive desk (6 views, native-SVG charts, zero chart bloat)
 ├── Dockerfile, compose.yaml      # Read-only production image and example deployment (v0.2.3)
-└── tests/                        # Offline Scientific CI invariants, API, and regression tests (529 tests)
+├── docker/intake-validator.Dockerfile             # Stage-6 no-egress Data-Lane validator image (v0.3)
+└── tests/                        # Offline Scientific CI invariants, API, intake and regression tests (1,799 tests)
 ```
 
 ---
 
 ## Contributing (Humans & AI Agents)
 
+### $0 Offline Onboarding Mission (`finite_disk_prior_sensitivity_grid`)
+
+The first contribution needs no account, no API key and no network: a Tier-0 Data-Lane mission that maps how far structural priors (`R_gal`, disk profile, `T` prior) move the verified headline, in 10 frozen cells. Measured on a desktop CPU: about 6 minutes for the run and 6 for the replay (30–47 s per cell), so 10–15 minutes end to end.
+
+```bash
+uv sync
+uv run fermi-desk queue seed
+uv run fermi-desk queue list                                                   # both tiers; the mission is in the Tier-0 table
+uv run fermi-desk queue show finite_disk_prior_sensitivity_grid                # spec digest, lane, tier, qualified-null criteria, typed steps
+uv run fermi-desk queue claim finite_disk_prior_sensitivity_grid --by <github-login>
+uv run fermi-desk queue run finite_disk_prior_sensitivity_grid --seed 42       # ~6 min, 100% offline
+uv run fermi-desk queue replay finite_disk_prior_sensitivity_grid              # ~6 min; the replay is the mission's recovery control
+uv run fermi-desk submit finite_disk_prior_sensitivity_grid --by <github-login>
+```
+
+Run it from a clean checkout of `main` (the record carries the exact commit; `runs/` is git-ignored, so the commands above leave the tree clean). `submit` writes `runs/submissions/<job_id>/<attempt_id>/envelope/` (the new files a pull request adds under `artifacts/` and `ledger/`, and nothing else), validates it with `fermi-desk validate --artifact-only`, and writes the 5-part pull-request body `PR_HANDOFF.md`. The outcome is whatever the frozen decision rule gives: a null and a failed screen are both results. Rules for agents are in [`AGENTS.md`](AGENTS.md); the step-by-step procedure, including the witnessed Tier-1 mission, is in [`skills/contribute/SKILL.md`](skills/contribute/SKILL.md).
+
+### Ground Rules
+
 Null results, exposed assumptions, and failed screening rules are first-class contributions here. There is no quota for "surprising findings."
 
-1. Read [`SPEC.md`](SPEC.md), [`AGENTS.md`](AGENTS.md), [`docs/PLANNING_LEDGER.md`](docs/PLANNING_LEDGER.md), and [`docs/V0_2_ROADMAP.md`](docs/V0_2_ROADMAP.md) before modifying models or data.
+1. Read [`SPEC.md`](SPEC.md), [`AGENTS.md`](AGENTS.md), [`docs/PLANNING_LEDGER.md`](docs/PLANNING_LEDGER.md), [`docs/V0_3_SPEC.md`](docs/V0_3_SPEC.md), and [`docs/V0_2_ROADMAP.md`](docs/V0_2_ROADMAP.md) before modifying models or data.
 2. Never overwrite locked artifacts under `data/catalogs/` or `data/calibrations/`, and never tag synthetic or illustrative numbers as `published_catalog` or `reproduced_archive`.
 3. Ensure `uv run pytest -v`, `uv run ruff check .`, `uv run ruff format --check .`, `uv run fermi-desk validate`, and (if touching UI) `web/` `npm run typecheck && npm test && npm run build` pass cleanly offline before opening a pull request.
 4. Include the deterministic `RunReceipt` (`results_sha256` and `rng_seed`) for any quantitative claim.

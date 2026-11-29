@@ -812,23 +812,30 @@ def synthetic_atlas_cutout(
     shift: u.Quantity,
     *,
     npix: int = 45,
+    psf_fwhm: u.Quantity = W3_FWHM,
 ) -> tuple[np.ndarray, WCS]:
     """A SYNTHETIC Atlas-like W3 cutout (``synthetic_proxy``): Gaussian PSF plus white noise.
 
     The star sits ``shift`` (east, north) from the Gaia position, which is the cutout centre
     up to a random sub-pixel phase. Pixel noise gives optimal PSF photometry the stated
-    SNR. For the dry-run rehearsal and offline tests only; never promoted.
+    SNR. ``psf_fwhm`` is the Gaussian FWHM of the drawn source: the nominal W3 beam by
+    default, or the wider empirical Atlas coadd PSF when a caller asks for an Atlas-scale
+    stamp. For the dry-run rehearsal, synthetic controls and offline tests only; never
+    promoted.
     """
     if not isinstance(rng, np.random.Generator):
         raise TypeError("rng must be an explicit numpy.random.Generator")
     ra_deg, dec_deg = _angle(ra, "ra", u.deg), _angle(dec, "dec", u.deg)
     if not isinstance(shift, u.Quantity) or shift.shape != (2,):
         raise UnitValidationError("shift must be a 2-vector angle Quantity (east, north)")
+    fwhm = _angle(psf_fwhm, "psf_fwhm", u.arcsec)
+    if not fwhm > 0.0:
+        raise UnitValidationError("psf_fwhm must be positive")
     pix = ATLAS_PIXEL_SCALE.to_value(u.arcsec)
     east, north = (float(v) / pix for v in shift.to_value(u.arcsec))
     c = (npix - 1) / 2.0
     gx, gy = c + rng.uniform(-0.5, 0.5), c + rng.uniform(-0.5, 0.5)
-    s_pix = W3_FWHM.to_value(u.arcsec) / hephaistos.FWHM_PER_SIGMA / pix
+    s_pix = fwhm / hephaistos.FWHM_PER_SIGMA / pix
     yy, xx = np.mgrid[0:npix, 0:npix].astype(float)
     # East is towards -x (CD1_1 < 0), north towards +y.
     psf = np.exp(-((xx - (gx - east)) ** 2 + (yy - (gy + north)) ** 2) / (2 * s_pix**2))

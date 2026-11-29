@@ -1,0 +1,701 @@
+{
+  "protocol_version": "fermi-desk/v0.3/p0",
+  "job_id": "wise_low_latitude_crowding_boundary",
+  "lane": "data",
+  "tier": "1_archival",
+  "title": "W3 centroid false-alarm control at low Galactic latitude",
+  "question": "Does the W3 image-centroid screen keep its false-alarm control at 10 deg < |b| < 30 deg? At |b| > 30 deg the frozen Gate #1 floor gave 41 of 1,248 withheld isolated M-dwarf controls flagged at 3 sigma (v0.2.3 large-N campaign). This mission measures the same statistic, with the same floor and the same selection, on cones drawn by a drand quicknet round from a pool wholly inside 10 deg < |b| < 30 deg. If the rate holds, the screen may be applied closer to the Galactic disk; if crowding raises it, the result is an empirical latitude floor for the screen. Neither answer changes the locked floor. The queue's expected_eig_bits = 0.0019 bits for this mission is the registered illustrative I(C;K) formula of ruling v0.2.3-R4 evaluated at n = 144 stars (information about which illustrative_calibration false-positive bracket holds); it is not a forecast of what this false-alarm measurement will teach.",
+  "hypothesis_id": "w3_false_alarm_control_holds",
+  "competing_hypothesis_id": "w3_crowding_breakdown",
+  "sky_mask": {
+    "description": "Canonical pool wise-low-latitude-pool-v1 (fermi_desk.models.wise_low_latitude.low_latitude_pool): the 4096-point Fibonacci lattice in Galactic coordinates, in index order, each point converted to ICRS and rounded to 4 decimals; a point is kept when its 2 deg cone lies wholly inside 10 deg < |b| < 30 deg, is clear of LMC (l 280.47, b -32.89, 12 deg), SMC (l 302.81, b -44.33, 8 deg) and M31 (l 121.17, b -21.57, 5 deg), lies at least 6 deg from every patch centre of the locked Gate #1 (12 patches), unWISE (16) and large-N (60) samples, and at least 12 deg from every point already kept. 82 cones; 6 are drawn. `fermi-desk validate` rebuilds the pool from the three SHA-256-pinned artifacts and audits it independently.",
+    "candidate_cones": [
+      {
+        "cone_id": "ll001",
+        "ra_deg": "178.1815",
+        "dec_deg": "-33.3163",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll002",
+        "ra_deg": "111.3726",
+        "dec_deg": "64.6656",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll003",
+        "ra_deg": "249.6683",
+        "dec_deg": "-2.3603",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll004",
+        "ra_deg": "138.3466",
+        "dec_deg": "-5.8455",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll005",
+        "ra_deg": "275.379",
+        "dec_deg": "68.8168",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll006",
+        "ra_deg": "212.3313",
+        "dec_deg": "-32.2339",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll007",
+        "ra_deg": "118.6983",
+        "dec_deg": "36.3901",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll008",
+        "ra_deg": "262.4768",
+        "dec_deg": "23.4007",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll009",
+        "ra_deg": "159.4374",
+        "dec_deg": "-26.207",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll010",
+        "ra_deg": "238.7855",
+        "dec_deg": "-16.4955",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll011",
+        "ra_deg": "129.1865",
+        "dec_deg": "9.362",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll012",
+        "ra_deg": "271.7066",
+        "dec_deg": "51.1623",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll013",
+        "ra_deg": "95.5339",
+        "dec_deg": "89.1956",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll014",
+        "ra_deg": "112.7409",
+        "dec_deg": "49.3834",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll015",
+        "ra_deg": "258.3235",
+        "dec_deg": "10.287",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll016",
+        "ra_deg": "147.1568",
+        "dec_deg": "-18.5151",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll017",
+        "ra_deg": "228.6222",
+        "dec_deg": "-26.4402",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll018",
+        "ra_deg": "122.3669",
+        "dec_deg": "21.4061",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll019",
+        "ra_deg": "269.3572",
+        "dec_deg": "37.545",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll020",
+        "ra_deg": "92.732",
+        "dec_deg": "75.9915",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll021",
+        "ra_deg": "191.867",
+        "dec_deg": "-42.4471",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll022",
+        "ra_deg": "315.1796",
+        "dec_deg": "77.9831",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll023",
+        "ra_deg": "163.4797",
+        "dec_deg": "-38.8381",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll024",
+        "ra_deg": "252.3142",
+        "dec_deg": "-15.1788",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll025",
+        "ra_deg": "125.4966",
+        "dec_deg": "-3.1894",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll026",
+        "ra_deg": "291.276",
+        "dec_deg": "57.7558",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll027",
+        "ra_deg": "93.6358",
+        "dec_deg": "55.4529",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll028",
+        "ra_deg": "262.367",
+        "dec_deg": "-2.1567",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll029",
+        "ra_deg": "133.4321",
+        "dec_deg": "-17.5908",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll030",
+        "ra_deg": "225.3942",
+        "dec_deg": "-39.2371",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll031",
+        "ra_deg": "109.2145",
+        "dec_deg": "26.597",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll032",
+        "ra_deg": "276.1804",
+        "dec_deg": "25.8149",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll033",
+        "ra_deg": "101.1968",
+        "dec_deg": "39.7513",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll034",
+        "ra_deg": "271.0998",
+        "dec_deg": "11.8616",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll035",
+        "ra_deg": "144.2047",
+        "dec_deg": "-30.8633",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll036",
+        "ra_deg": "242.3116",
+        "dec_deg": "-30.2749",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll037",
+        "ra_deg": "114.9045",
+        "dec_deg": "10.9959",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll038",
+        "ra_deg": "285.1846",
+        "dec_deg": "40.5181",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll039",
+        "ra_deg": "35.202",
+        "dec_deg": "76.6544",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll040",
+        "ra_deg": "73.8543",
+        "dec_deg": "64.9833",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll041",
+        "ra_deg": "210.8968",
+        "dec_deg": "-47.9159",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll042",
+        "ra_deg": "281.6679",
+        "dec_deg": "-29.475",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll043",
+        "ra_deg": "98.7526",
+        "dec_deg": "-19.0029",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll044",
+        "ra_deg": "330.1446",
+        "dec_deg": "39.8953",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll045",
+        "ra_deg": "227.7086",
+        "dec_deg": "-72.12",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll046",
+        "ra_deg": "72.4937",
+        "dec_deg": "25.459",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll047",
+        "ra_deg": "296.0905",
+        "dec_deg": "-0.8819",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll048",
+        "ra_deg": "115.0909",
+        "dec_deg": "-47.8054",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll049",
+        "ra_deg": "13.3303",
+        "dec_deg": "50.6504",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll050",
+        "ra_deg": "271.1057",
+        "dec_deg": "-47.2996",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll051",
+        "ra_deg": "89.8029",
+        "dec_deg": "-1.4643",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll052",
+        "ra_deg": "313.7862",
+        "dec_deg": "25.8201",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll053",
+        "ra_deg": "159.3172",
+        "dec_deg": "-72.6223",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll054",
+        "ra_deg": "55.9521",
+        "dec_deg": "39.3005",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll055",
+        "ra_deg": "287.5602",
+        "dec_deg": "-18.6047",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll056",
+        "ra_deg": "103.9151",
+        "dec_deg": "-30.1844",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll057",
+        "ra_deg": "344.477",
+        "dec_deg": "46.022",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll058",
+        "ra_deg": "252.807",
+        "dec_deg": "-64.1538",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll059",
+        "ra_deg": "79.696",
+        "dec_deg": "15.3861",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll060",
+        "ra_deg": "302.3247",
+        "dec_deg": "9.5239",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll061",
+        "ra_deg": "124.5288",
+        "dec_deg": "-58.5493",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll062",
+        "ra_deg": "31.7242",
+        "dec_deg": "48.4089",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll063",
+        "ra_deg": "287.7146",
+        "dec_deg": "-41.6125",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll064",
+        "ra_deg": "86.1059",
+        "dec_deg": "-14.0576",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll065",
+        "ra_deg": "328.3794",
+        "dec_deg": "26.8903",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll066",
+        "ra_deg": "196.7627",
+        "dec_deg": "-83.9953",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll067",
+        "ra_deg": "57.97",
+        "dec_deg": "26.2972",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll068",
+        "ra_deg": "300.0693",
+        "dec_deg": "-13.362",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll069",
+        "ra_deg": "1.0317",
+        "dec_deg": "40.732",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll070",
+        "ra_deg": "279.0567",
+        "dec_deg": "-59.5216",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll071",
+        "ra_deg": "77.3233",
+        "dec_deg": "2.4849",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll072",
+        "ra_deg": "315.2659",
+        "dec_deg": "12.8077",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll073",
+        "ra_deg": "39.6669",
+        "dec_deg": "36.658",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll074",
+        "ra_deg": "296.3959",
+        "dec_deg": "-30.1062",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll075",
+        "ra_deg": "88.2208",
+        "dec_deg": "-27.3796",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll076",
+        "ra_deg": "342.6772",
+        "dec_deg": "32.0638",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll077",
+        "ra_deg": "273.7299",
+        "dec_deg": "-76.4955",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll078",
+        "ra_deg": "65.1882",
+        "dec_deg": "14.6503",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll079",
+        "ra_deg": "308.7233",
+        "dec_deg": "-2.9739",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll080",
+        "ra_deg": "98.9147",
+        "dec_deg": "-55.8879",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll081",
+        "ra_deg": "23.4075",
+        "dec_deg": "36.7032",
+        "radius_deg": "2"
+      },
+      {
+        "cone_id": "ll082",
+        "ra_deg": "88.9275",
+        "dec_deg": "-40.5413",
+        "radius_deg": "2"
+      }
+    ]
+  },
+  "coordinate_frame": "icrs",
+  "epoch": "J2016.0",
+  "pinned_tables": [
+    {
+      "service_id": "ari_gaia_tap",
+      "table_name": "gaiadr3.gaia_source",
+      "release_tag": "gaiadr3"
+    },
+    {
+      "service_id": "ari_gaia_tap",
+      "table_name": "gaiadr3.allwise_best_neighbour",
+      "release_tag": "gaiadr3"
+    },
+    {
+      "service_id": "irsa_tap",
+      "table_name": "allwise_p3as_psd",
+      "release_tag": "allwise_p3as"
+    }
+  ],
+  "adql_template": "SELECT gs.source_id, gs.ra, gs.dec, gs.l, gs.b, gs.pmra, gs.pmdec, gs.ref_epoch, gs.parallax, gs.parallax_over_error, gs.bp_rp, gs.phot_g_mean_mag, gs.ruwe, xm.original_ext_source_id FROM gaiadr3.gaia_source AS gs JOIN gaiadr3.allwise_best_neighbour AS xm ON gs.source_id = xm.source_id WHERE 1 = CONTAINS(POINT('ICRS', gs.ra, gs.dec), CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg})) AND gs.parallax > 3.3333 AND gs.parallax_over_error > 10 AND gs.bp_rp >= 1.84 AND gs.phot_g_mean_mag BETWEEN 10 AND 16 ORDER BY gs.source_id",
+  "cuts": [
+    {
+      "cut_id": "hephaistos_candidate",
+      "expression": "the star is a published Project Hephaistos candidate (data/adversary_claims/hephaistos_candidates_d_e.yaml)"
+    },
+    {
+      "cut_id": "prior_sample_star",
+      "expression": "the star belongs to the locked Gate #1, unWISE or large-N control sample (belt and braces: the cones do not overlap those samples)"
+    },
+    {
+      "cut_id": "star_abs_b_band",
+      "expression": "the star itself is not at 10 deg < |b| < 30 deg (Gaia DR3 b)"
+    },
+    {
+      "cut_id": "ruwe",
+      "expression": "Gaia DR3 ruwe >= 1.4, or ruwe is empty"
+    },
+    {
+      "cut_id": "w3_snr_band",
+      "expression": "no row of auxiliary query allwise_w3_band has designation = original_ext_source_id (the AllWISE counterpart is outside 8 <= w3snr <= 20 or absent)"
+    },
+    {
+      "cut_id": "cc_flags_0000",
+      "expression": "AllWISE cc_flags is not '0000'"
+    },
+    {
+      "cut_id": "ext_flg_0",
+      "expression": "AllWISE ext_flg is not 0"
+    },
+    {
+      "cut_id": "gaia_neighbour_within_isolation",
+      "expression": "auxiliary query gaia_isolation (15 arcsec = 0.0041667 deg around the star's Gaia DR3 position) returns a source other than the star"
+    },
+    {
+      "cut_id": "per_cone_cap",
+      "expression": "the star passed every catalog cut but is not among the first 24 isolated stars of its cone in candidate order; this includes candidates never examined because the cap was already reached"
+    }
+  ],
+  "frozen_calibration_floors": [
+    {
+      "floor_id": "sigma_sys",
+      "value": 0.4355811657792913,
+      "unit": "arcsec",
+      "data_tier": "reproduced_archive",
+      "source_artifact_path": "data/calibrations/wise_sigma_sys_control.json",
+      "source_artifact_sha256": "2da2a234ee0ccb07fb571431f5f178e362ff4d9d4f96d4ee878b921916127b7a"
+    }
+  ],
+  "recovery_control_rules": {
+    "description": "Synthetic injection-recovery controls (synthetic_proxy; they never enter a false-alarm count). One control per measured star: fermi_desk.models.wise_low_latitude.injection_control_recovered builds an in-memory Atlas-scale W3 cutout (Gaussian PSF of FWHM 13.69 arcsec, the empirical Atlas coadd PSF of the pinned Gate #2 artifact; white noise giving optimal PSF photometry the star's catalog w3snr) whose whole source is displaced by 6 arcsec and measures it with the Gate #1 centroid kernel. The control is recovered when the mission's own 3-sigma screen at the locked floor flags it; the screen is not retuned for the control (sigma_stat = 6.5 arcsec / (2.355 w3snr), cutoff 1.91 arcsec at w3snr 8 and 1.57 arcsec at w3snr 20). This is a pipeline-liveness control, not a blend model: no flux is left on the catalogue position. At least 96 controls must be injected and at least 90% recovered, so that a null is not the silence of a measurement chain that reports an off-centre source as centred.",
+    "min_controls_injected": 96,
+    "min_control_recovery_rate": 0.9
+  },
+  "stopping_rules": [
+    {
+      "rule_id": "single_pass",
+      "description": "Each drawn cone is queried once. Within a cone, candidates are examined in candidate order until 24 isolated stars are selected or the candidates are exhausted. No cone is added, replaced or topped up and no star is re-measured."
+    },
+    {
+      "rule_id": "floor_never_refitted",
+      "description": "Every star is evaluated at the locked Gate #1 floor. A floor estimated on this sample may be reported as a diagnostic and is never used as a threshold."
+    },
+    {
+      "rule_id": "incomplete_transfer_ends_the_attempt",
+      "description": "A cone query that does not return an explicit QUERY_STATUS OK, reports OVERFLOW or an error, or whose row counts disagree, ends the attempt as a technical failure. Any later attempt reuses the same drawn cones."
+    }
+  ],
+  "qualified_null_criteria": {
+    "description": "A selected star is masked when its cutout was unusable (non-finite core, wrong pixel scale, truncated tile); it is effective when its centroid was measured. At least 96 stars (two thirds of the 144-star cap, 16 per cone on average) must be unmasked and at least 96 effective. Then, at 3 sigma: qualified_failed_screen if the lower bound of the exact 95% Clopper-Pearson interval of the measured rate is strictly above the upper bound of the same interval of the locked baseline 41/1,248 (0.04431); qualified_null otherwise. A null does not show the rates are equal: it bounds the low-latitude rate at the upper end of its interval, which the record states.",
+    "min_n_unmasked": 96,
+    "min_n_effective": 96
+  },
+  "max_cones": 6,
+  "adql_service_id": "ari_gaia_tap",
+  "service_endpoints": [
+    {
+      "service_id": "ari_gaia_tap",
+      "url": "https://gaia.ari.uni-heidelberg.de/tap/sync"
+    },
+    {
+      "service_id": "irsa_tap",
+      "url": "https://irsa.ipac.caltech.edu/TAP/sync"
+    },
+    {
+      "service_id": "irsa_ibe",
+      "url": "https://irsa.ipac.caltech.edu/ibe/data/wise/allwise/p3am_cdd/"
+    }
+  ],
+  "science_columns": [
+    "ra",
+    "dec",
+    "l",
+    "b",
+    "pmra",
+    "pmdec",
+    "ref_epoch",
+    "parallax",
+    "parallax_over_error",
+    "bp_rp",
+    "phot_g_mean_mag",
+    "ruwe",
+    "original_ext_source_id"
+  ],
+  "auxiliary_queries": [
+    {
+      "query_id": "allwise_w3_band",
+      "service_id": "irsa_tap",
+      "scope": "per_cone",
+      "adql_template": "SELECT designation, ra, dec, w1mpro, w2mpro, w3snr, w3mpro, w3sigmpro, w3rchi2, cc_flags, ext_flg, nb, na, ph_qual, coadd_id FROM allwise_p3as_psd WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg})) = 1 AND w3snr >= 8 AND w3snr <= 20 ORDER BY designation",
+      "purpose": "AllWISE Source Catalog rows of the cone in the W3 SNR band, joined to the Gaia rows by designation = original_ext_source_id. Supplies w3snr, cc_flags, ext_flg, the catalog position (audit column) and coadd_id (the Atlas tile of the cutout)."
+    },
+    {
+      "query_id": "gaia_isolation",
+      "service_id": "ari_gaia_tap",
+      "scope": "per_candidate",
+      "adql_template": "SELECT source_id, phot_g_mean_mag FROM gaiadr3.gaia_source WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg})) ORDER BY source_id",
+      "purpose": "Isolation cone of one candidate that passed every catalog cut: centred on its Gaia DR3 position (ra, dec to 7 decimals) with radius 0.0041667 deg (15 arcsec). The star is isolated when the query returns the star alone."
+    }
+  ],
+  "image_centroid_protocol": {
+    "ruling": "v0.2.3-R1",
+    "measurement": "gate1_gaussian_windowed_w3_image_centroid",
+    "image_product": "allwise_atlas_w3_intensity_coadd",
+    "image_service_id": "irsa_ibe",
+    "cutout_url_template": "https://irsa.ipac.caltech.edu/ibe/data/wise/allwise/p3am_cdd/{coadd2}/{coadd4}/{coadd_id}/{coadd_id}-w3-int-3.fits?center={ra},{dec}&size=60arcsec&gzip=false",
+    "cutout_size_arcsec": 60.0,
+    "pixel_scale_arcsec": 1.375,
+    "w3_fwhm_arcsec": 6.5,
+    "centroid_iterations": 20,
+    "core_radius_fwhm": 3.0,
+    "reference_catalog_epoch": "J2016.0",
+    "measurement_epoch": "J2010.5",
+    "epoch_propagation": "The Gaia DR3 position is propagated from ref_epoch to 2010.5 with pmra and pmdec only (no parallax or radial-velocity term); 2010.5 is taken as the AllWISE mean epoch of every source. This is the Gate #1 approximation, unchanged. The cutout is centred on the propagated position and taken from the Atlas tile coadd_id of the star's own AllWISE catalog row.",
+    "floor_id": "sigma_sys",
+    "sigma_levels": [
+      3,
+      4,
+      5
+    ],
+    "three_sigma_false_alarm": 0.0027,
+    "w3snr_min": 8.0,
+    "w3snr_max": 20.0,
+    "isolation_radius_arcsec": 15.0,
+    "max_stars_per_cone": 24,
+    "max_stars_total": 144,
+    "candidate_order": "Within a cone, candidates that passed every catalog cut are ordered by ascending key SHA-256(frame(\"fermi-desk/v0.3/p0/candidate-order\", derived_seed, cone_id, source_id)) written as lower-case hex, where frame(f1..fn) = u32be(len(f1)) || f1 || ..., derived_seed is the 32 raw bytes of the witnessed assignment's derived_seed_sha256, and cone_id and source_id are ASCII (fermi_desk.intake.mission_math.candidate_order_key). Isolation is tested in that order and selection stops at 24 isolated stars. The submission lists the selected stars of each cone in that order.",
+    "audit_columns": [
+      "allwise_catalog_offset_arcsec"
+    ],
+    "interval": "clopper_pearson_95",
+    "baseline": {
+      "description": "Withheld 3-sigma centroid false alarms at the frozen Gate #1 floor in the v0.2.3 large-N campaign: 41 of 1,248 isolated M-dwarf controls in 60 patches at |b| > 30 deg (3.29%; exact 95% interval 0.02368 - 0.04431).",
+      "sigma_level": 3,
+      "n_flagged": 41,
+      "n_stars": 1248,
+      "data_tier": "reproduced_archive",
+      "source_artifact_path": "data/calibrations/wise_large_n_false_alarm.json",
+      "source_artifact_sha256": "dd4f1b35d89435e23f34354e67b37b8d6674d0dd91162f9d87b14443d31ca7a0"
+    },
+    "decision_rule": "clopper_pearson_95_lower_bound_above_baseline_upper_bound",
+    "decision_rule_description": "The statistic is the angular offset r of the Gaussian-windowed W3 centroid from the propagated Gaia position, normalised by sqrt(sigma_stat^2 + sigma_sys^2) with sigma_stat = 6.5 arcsec / (2.355 w3snr) per axis and sigma_sys the locked floor. The k-sigma screen flags r / sigma_tot > sqrt(-2 ln p_k), with p_3 = 0.0027 (the frozen Gate #1 constant) and p_4, p_5 = erfc(k / sqrt 2). Counts are over measured stars. A star whose centroid left the cutout is counted separately and enters only the conservative 3-sigma row, which treats it as flagged and does not enter the decision. The AllWISE catalog offset is recorded per star for auditing and is never the statistic. The decision compares exact 95% Clopper-Pearson intervals at 3 sigma: a failed screen needs the measured lower bound strictly above the baseline upper bound.",
+    "injection_control": {
+      "data_tier": "synthetic_proxy",
+      "shift_arcsec": 6.0,
+      "psf_fwhm_arcsec": 13.69028686114544,
+      "psf_data_tier": "reproduced_archive",
+      "psf_source_artifact_path": "data/calibrations/wise_fits_gate2_withheld.json",
+      "psf_source_artifact_sha256": "d4818c100b02cea98d5beafcdea66e679c072e5d47e28fe8d3a960f78c64da99",
+      "displaced_flux_fraction": 1.0,
+      "recovery_sigma_level": 3,
+      "description": "numpy.random.default_rng(numpy.random.SeedSequence([int.from_bytes(derived_seed[0:8], 'big'), 0x494E4A, int(source_id) mod 2**31])); the position angle is its first uniform draw on [0, 2 pi), then fermi_desk.models.wise_large_n.synthetic_atlas_cutout(psf_fwhm = psf_fwhm_arcsec) is drawn at the star's catalog w3snr and measured with measure_w3_centroid, both at the code_git_sha of the record. A centroid that leaves the synthetic cutout counts as recovered. The whole source is displaced (displaced_flux_fraction 1, no host component), 6 arcsec = 0.44 of the Atlas PSF FWHM, inside the 30 arcsec cutout half-size and the 19.5 arcsec core (3 nominal FWHM) the kernel requires to be finite. Methods audit at freeze (4,000 stamps per w3snr, frozen screen): recovery 98.5% at w3snr 8, 99.9% at 12, 100% at 20; the 3 arcsec displacement of the v0.2.3 rehearsal reaches only 84% at w3snr 8 on an Atlas-scale stamp. With no displacement the same white-noise stamps trip the screen 52% (w3snr 8) to 9% (w3snr 20) of the time, well under the 90% recovery floor: they are noisier than real Atlas coadds, so the control tests liveness and never calibrates the real-sky false-alarm rate."
+    },
+    "fits_in_git": false
+  }
+}

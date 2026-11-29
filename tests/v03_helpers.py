@@ -523,3 +523,142 @@ def authority_bundle(name: str) -> Bundle:
     for attribute, value in changes.items():
         setattr(bundle, attribute, value)
     return bundle.build()
+
+
+# ====================================================== v0.3.0c (P1-A) mission fixtures
+PRIOR_GRID_JOB = "finite_disk_prior_sensitivity_grid"
+CROWDING_JOB = "wise_low_latitude_crowding_boundary"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def fast_grid_spec_doc(**engine_overrides) -> dict:
+    """The real Mission 1 spec shrunk to two cells and a tiny engine (synthetic_proxy).
+
+    Same job id, schema and control rules as the committed spec, so the runner, the
+    validator and `submit` are exercised on the production code path in about a second.
+    Never a result: the engine sizes are far below anything meaningful.
+    """
+    doc = json.loads((REPO_ROOT / "data" / "missions" / PRIOR_GRID_JOB / "spec.json").read_bytes())
+    grid = doc["compute_grid"]
+    grid["engine"].update({"n_quad": 2, "n_mc": 50, "n_importance": 64, **engine_overrides})
+    grid["cells"] = [grid["cells"][2], grid["cells"][7]]  # rgal15_uniform, a T-prior cell
+    doc["recovery_control_rules"]["min_controls_injected"] = 2
+    doc["qualified_null_criteria"].update(min_n_unmasked=2, min_n_effective=2)
+    return doc
+
+
+def write_mission(root: Path, doc: dict, assignment: dict | None = None) -> bytes:
+    """Write ``data/missions/<job_id>/spec.json`` (and assignment.json) under ``root``."""
+    directory = root / "data" / "missions" / doc["job_id"]
+    directory.mkdir(parents=True, exist_ok=True)
+    raw = dumps(doc)
+    (directory / "spec.json").write_bytes(raw)
+    if assignment is not None:
+        (directory / "assignment.json").write_bytes(dumps(assignment))
+    return raw
+
+
+def ledger_doc(**overrides) -> dict:
+    """A schema-valid contributor ledger record (synthetic)."""
+    doc = {
+        "record_id": "rec-0001",
+        "job_id": "synthetic_compute_mission",
+        "attempt_id": "1",
+        "lane": "data",
+        "operator": "synthetic-operator",
+        "code_git_sha": CODE_SHA,
+        "spec_sha256": "cd" * 32,
+        "assignment_sha256": None,
+        "execution_status": "completed",
+        "scientific_outcome": "qualified_null",
+        "evidence_status": "offline_replayed",
+        "supersession": "active",
+        "qualified_null_controls_passed": True,
+        "closes_job": True,
+        "artifact_inventory": [{"path": "artifacts/j/1/a.json", "sha256": "ef" * 32, "bytes": 10}],
+        "created_at_utc": "2026-11-28T12:00:00Z",
+    }
+    doc.update(overrides)
+    return doc
+
+
+def registered_tree(bundle: Bundle) -> dict[str, bytes]:
+    """``main`` after a contributor envelope was imported: registry, artifacts and ledger."""
+    job = bundle.job_id
+    tree = {f"data/missions/{job}/spec.json": bundle.files[f"{bundle.root}/mission_spec.json"]}
+    if bundle.tier == "1_archival":
+        tree[f"data/missions/{job}/assignment.json"] = bundle.files[
+            f"{bundle.root}/witnessed_assignment.json"
+        ]
+    tree.update(bundle.files)
+    return tree
+
+
+def verifier_admission(
+    subject: Bundle,
+    *,
+    record_id: str = "ver-0001",
+    attempt_id: str = "audit-1",
+    kind: str = "independent_confirmation",
+    evidence_status: str | None = None,
+    requery: dict | None = None,
+    note_edit=None,
+    **ledger_overrides,
+) -> dict[str, bytes]:
+    """A verifier admission (``{path: bytes}``) about the contributor record of ``subject``.
+
+    Every digest is derived, so a test can change one field and still get a self-consistent
+    admission. Defaults: an ``independent_confirmation`` carrying the subject's outcome.
+    """
+    subject_ledger = json.loads(subject.files[f"ledger/{subject.record_id}.json"])
+    root = f"artifacts/{subject.job_id}/{attempt_id}"
+    files: dict[str, bytes] = {}
+    note = {
+        "protocol_version": "fermi-desk/v0.3/p0",
+        "job_id": subject.job_id,
+        "attempt_id": attempt_id,
+        "record_id": record_id,
+        "subject_record_id": subject.record_id,
+        "subject_attempt_id": subject.attempt_id,
+        "kind": kind,
+        "statement": "synthetic verifier statement",
+    }
+    if requery is not None:
+        files[f"{root}/verifier_requery.json"] = dumps(requery)
+        note.update(
+            n_cones_audited=len(requery["cones"]),
+            n_cones_assigned=len(subject.assignment["assigned_cones"]),
+            requery_sha256=sha256_hex(files[f"{root}/verifier_requery.json"]),
+        )
+    if note_edit is not None:
+        note_edit(note)
+    files[f"{root}/audit_note.json"] = dumps(note)
+    ledger = {
+        **subject_ledger,
+        "record_id": record_id,
+        "attempt_id": attempt_id,
+        "operator": "synthetic-verifier",
+        "author_role": "verifier",
+        "subject_record_id": subject.record_id,
+        "evidence_status": evidence_status or "independent_confirmation",
+        "closes_job": False,
+        "artifact_inventory": [
+            {"path": p, "sha256": sha256_hex(files[p]), "bytes": len(files[p])}
+            for p in sorted(files)
+        ],
+        "created_at_utc": "2026-11-29T12:00:00Z",
+    }
+    ledger.update(ledger_overrides)
+    files[f"ledger/{record_id}.json"] = dumps(ledger)
+    return files
+
+
+def full_requery(subject: Bundle) -> dict:
+    """A verifier re-query that reproduces the subject's submission cone for cone."""
+    submission = json.loads(subject.files[f"{subject.root}/archival_submission.json"])
+    return {
+        "protocol_version": "fermi-desk/v0.3/p0",
+        "job_id": subject.job_id,
+        "science_columns": list(submission["science_columns"]),
+        "cones": [verifier_cone(receipt) for receipt in submission["cones"]],
+    }

@@ -22,6 +22,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import shutil
 import tarfile
 
 import astropy.units as u
@@ -1067,10 +1068,14 @@ def _unpin(root):
     """Put a data/ copy back into the pre-promotion (v0.2.2a) state: no artifact, no pin.
 
     That state also predates the v0.2.3a large-N campaign, whose pin requires the unWISE gate
-    it is disjoint from (``InfraredSpec``), so its artifact and pin are removed with it.
+    it is disjoint from (``InfraredSpec``), so its artifact and pin are removed with it. So
+    is the v0.3 mission ``wise_low_latitude_crowding_boundary``: its candidate pool is built
+    from the patches of both artifacts and its baseline is the large-N count, so the mission
+    cannot exist in a tree that predates them.
     """
     (root / UNWISE_GATE_PATH).unlink(missing_ok=True)
     (root / WISE_LARGE_N_PATH).unlink(missing_ok=True)
+    shutil.rmtree(root / "data/missions/wise_low_latitude_crowding_boundary", ignore_errors=True)
     path = root / "data/surveys" / f"{IR}.yaml"
     doc = yaml.safe_load(path.read_text("utf-8"))
     for key in (
@@ -1100,7 +1105,10 @@ def test_validate_reports_not_promoted_yet_while_unpinned(data_copy):
     row = res["unwise_gate_promotion"]
     assert row.ok and "not promoted yet" in row.detail and "v0.2.2b" in row.detail
     assert all(r.ok for r in res.values()), [r for r in res.values() if not r.ok]
-    assert len(res) == 43  # v0.2.3: + large_n_wise_promotion
+    # v0.2.3: 43 with large_n_wise_promotion. v0.3.0c: + citation:CITATION.cff,
+    # mission_registry, the Tier-0 pilot mission and ledger (the Tier-1 mission is
+    # absent from this pre-promotion tree, see _unpin).
+    assert len(res) == 47
 
 
 def test_survey_pin_fields_are_optional_and_checked(data_copy):

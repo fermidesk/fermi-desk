@@ -251,7 +251,9 @@ def test_validate_enforces_the_promotion_end_to_end(campaign):
     ):
         assert needle in row.detail, needle
     assert all(r.ok for r in res.values()), [r.name for r in res.values() if not r.ok]
-    assert len(res) == 43
+    # 43 through v0.2.3. v0.3.0c: + citation:CITATION.cff, mission_registry, the two
+    # pilot missions and ledger.
+    assert len(res) == 48
 
 
 # ------------------------------------------------------------------- tamper rejection

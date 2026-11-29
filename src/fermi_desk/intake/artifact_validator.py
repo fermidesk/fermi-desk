@@ -59,6 +59,7 @@ from pydantic import ValidationError
 
 from fermi_desk import __version__
 from fermi_desk.errors import ArtifactStructureError, FermiDeskError, JsonGuardError
+from fermi_desk.intake import mission_math
 from fermi_desk.intake.json_guard import (
     DEFAULT_CHUNK_BYTES,
     P0_JSON_GUARD_POLICY,
@@ -79,8 +80,9 @@ from fermi_desk.intake.paths import (
 from fermi_desk.intake.reconcile import check_submission, evaluate_controls
 from fermi_desk.intake.schemas import (
     ACTIVE_SUPERSESSION,
+    CONTRIBUTOR_ROLE,
+    CONTROLLED_OUTCOMES,
     PROTOCOL_VERSION,
-    QUALIFIED_OUTCOMES,
     ArchivalSubmission,
     ArtifactManifest,
     ComputeReceipt,
@@ -511,6 +513,270 @@ def _check_contributor_authority(
             f"'{ledger.supersession}': an append-only record cannot arrive already superseded "
             "or corrected",
         )
+    # Ruling v0.3.0-P7: nothing that reaches this validator is a verifier's record.
+    if ledger.author_role != CONTRIBUTOR_ROLE:
+        run.bad(
+            "forged_verifier_role",
+            ledger_path,
+            f"author_role '{ledger.author_role}' is refused in a Data-Lane submission: a "
+            "verifier's record is admitted locally by a maintainer (fermi-desk intake "
+            "admit-verifier-record), never through a pull request",
+        )
+    if ledger.supersedes_record_id is not None or ledger.subject_record_id is not None:
+        run.bad(
+            "forged_record_reference",
+            ledger_path,
+            "a contributor record names no supersedes_record_id and no subject_record_id: "
+            "superseding, correcting or auditing another record is a verifier's act",
+        )
+
+
+def _check_compute_grid(
+    run: _Run, spec: Phase0MissionSpec, receipt: ComputeReceipt, job_id: str, path: str
+) -> str | None:
+    """A compute-grid mission's receipt is exactly the frozen grid, and its summary is true.
+
+    Returns the outcome of the frozen decision rule, or ``None`` when the spec freezes no
+    grid (or the grid could not be checked). Everything a contributor could declare about
+    the grid is re-derived here from the recorded cells: the engine and cell parameters
+    against the spec, the two-term sum, the statistic, the decision, the control counts and
+    the output digest.
+    """
+    frozen, grid = spec.compute_grid, receipt.grid
+    if frozen is None:
+        if grid is not None:
+            run.bad("grid_unexpected", path, "the mission spec freezes no compute_grid")
+        return None
+    if grid is None:
+        run.bad("grid_missing", path, "the mission spec freezes a compute_grid; none is recorded")
+        return None
+    want, got = frozen.model_dump(mode="json"), grid.model_dump(mode="json")
+    before = len(run.errors)
+    if got["runner"] != want["runner"] or got["engine"] != want["engine"]:
+        run.bad(
+            "grid_engine_mismatch",
+            path,
+            "the recorded runner / engine parameters are not the ones the mission spec freezes",
+        )
+    if receipt.rng_seed != frozen.engine.seed:
+        run.bad(
+            "grid_engine_mismatch",
+            path,
+            f"rng_seed {receipt.rng_seed} is not the frozen seed {frozen.engine.seed}",
+        )
+    keys = (
+        "cell_id",
+        "axis",
+        "galactic_disk_radius_kpc",
+        "disk_profile",
+        "lookback_prior_bounds_gyr",
+    )
+    recorded = [[cell[key] for key in keys] for cell in got["cells"]]
+    if recorded != [[cell[key] for key in keys] for cell in want["cells"]]:
+        run.bad(
+            "grid_cells_mismatch",
+            path,
+            f"the recorded cells are not exactly the {len(want['cells'])} frozen cells, in order",
+        )
+    for cell in got["cells"]:
+        terms = (cell["earth_unreached"], cell["radio"], cell["headline_log10_bf"])
+        if all(t is not None for t in terms) and not mission_math.close_enough(
+            terms[2], terms[0] + terms[1], mission_math.HEADLINE_SUM_TOLERANCE
+        ):
+            run.bad(
+                "grid_term_sum_mismatch",
+                path,
+                f"cell {cell['cell_id']}: headline_log10_bf is not earth_unreached + radio",
+            )
+    statistic = mission_math.grid_statistic(got["cells"])
+    decision = mission_math.grid_decision(statistic, frozen.decision_rule.threshold)
+    if got["max_abs_headline_log10_bf"] != statistic or got["decision"] != decision:
+        run.bad(
+            "grid_summary_mismatch",
+            path,
+            f"recorded statistic {got['max_abs_headline_log10_bf']} / decision "
+            f"'{got['decision']}'; the cells give {statistic} / '{decision}'",
+        )
+    counts = mission_math.grid_control_summary(got["cells"])
+    if receipt.control_summary.model_dump() != counts:
+        run.bad(
+            "grid_control_summary_mismatch",
+            path,
+            f"control_summary is not the counts the cells give: {counts}",
+        )
+    parameters = mission_math.grid_job_parameters(
+        want, (spec.hypothesis_id, spec.competing_hypothesis_id)
+    )
+    expected = mission_math.grid_output_sha256(job_id, parameters, receipt.rng_seed, got)
+    if receipt.output_sha256 != expected:
+        run.bad(
+            "grid_output_sha256_mismatch",
+            path,
+            "output_sha256 is not the digest of {job_id, parameters, rng_seed, results} for "
+            "the recorded grid",
+        )
+    if len(run.errors) != before or decision == mission_math.NOT_EVALUABLE:
+        return None
+    return decision
+
+
+def _check_w3_centroid(
+    run: _Run,
+    spec: Phase0MissionSpec,
+    submission: ArchivalSubmission,
+    assignment: WitnessedAssignment,
+    assigned_cones: Sequence[str],
+    path: str,
+) -> str | None:
+    """An image-centroid mission's per-star records obey the frozen protocol.
+
+    Returns the outcome of the frozen decision rule, or ``None`` when the spec freezes no
+    protocol (or the block could not be checked). Re-derived here: membership of every
+    star in its cone's pre-cut rows, the caps, the seeded candidate order, each offset from
+    its two positions, every count and exact interval of the summary, and the control
+    counts. Images are never read: a cutout is bound by its SHA-256 only.
+    """
+    protocol, block = spec.image_centroid_protocol, submission.w3_centroid
+    if protocol is None:
+        if block is not None:
+            run.bad("w3_block_unexpected", path, "the mission spec freezes no image protocol")
+        return None
+    if block is None:
+        run.bad("w3_block_missing", path, "the mission spec freezes an image protocol")
+        return None
+    before = len(run.errors)
+    floor = next(f for f in spec.frozen_calibration_floors if f.floor_id == protocol.floor_id)
+    if block.floor_arcsec != floor.value:
+        run.bad(
+            "w3_floor_mismatch",
+            path,
+            f"floor_arcsec {block.floor_arcsec} is not the locked floor {floor.value}",
+        )
+    receipts = {cone.cone_id: cone for cone in submission.cones}
+    designation_column = (
+        submission.science_columns.index("original_ext_source_id")
+        if "original_ext_source_id" in submission.science_columns
+        else None
+    )
+    seed = bytes.fromhex(assignment.derived_seed_sha256)
+    by_cone: dict[str, list] = {}
+    for star in block.stars:
+        by_cone.setdefault(star.cone_id, []).append(star)
+    if [cone_id for cone_id in assigned_cones if cone_id in by_cone] != list(by_cone):
+        run.bad("w3_order_mismatch", path, "stars are not grouped by cone in the drawn order")
+    for cone_id, stars in by_cone.items():
+        receipt = receipts.get(cone_id)
+        if cone_id not in assigned_cones or receipt is None:
+            run.bad("w3_star_not_in_precut", path, f"{cone_id}: stars of a cone with no receipt")
+            continue
+        rows = {row.source_id: row for row in receipt.precut_rows}
+        for star in stars:
+            row = rows.get(star.source_id)
+            if row is None:
+                run.bad(
+                    "w3_star_not_in_precut",
+                    path,
+                    f"{cone_id}: star {star.source_id} is not among the cone's pre-cut rows",
+                )
+            elif (
+                designation_column is not None
+                and row.science_values[designation_column] != star.allwise_designation
+            ):
+                run.bad(
+                    "w3_designation_mismatch",
+                    path,
+                    f"{cone_id}: star {star.source_id} names another AllWISE designation "
+                    "than its pre-cut row",
+                )
+            if not protocol.w3snr_min <= star.w3snr <= protocol.w3snr_max:
+                run.bad(
+                    "w3_snr_out_of_band",
+                    path,
+                    f"{cone_id}: star {star.source_id} has w3snr {star.w3snr} outside the band",
+                )
+            if star.status == "measured" and not mission_math.close_enough(
+                star.offset_arcsec,
+                mission_math.separation_arcsec(
+                    star.gaia_ra_epoch_deg,
+                    star.gaia_dec_epoch_deg,
+                    star.w3_centroid_ra_deg,
+                    star.w3_centroid_dec_deg,
+                ),
+                mission_math.OFFSET_TOLERANCE_ARCSEC,
+            ):
+                run.bad(
+                    "w3_offset_mismatch",
+                    path,
+                    f"{cone_id}: star {star.source_id}: offset_arcsec is not the separation of "
+                    "the propagated Gaia position and the W3 centroid",
+                )
+        order = [mission_math.candidate_order_key(seed, cone_id, s.source_id) for s in stars]
+        if order != sorted(order):
+            run.bad("w3_order_mismatch", path, f"{cone_id}: stars are not in candidate order")
+        if len(stars) > protocol.max_stars_per_cone:
+            run.bad(
+                "w3_cap_exceeded",
+                path,
+                f"{cone_id}: {len(stars)} stars; the cap is {protocol.max_stars_per_cone}",
+            )
+    for cone_id, receipt in receipts.items():
+        if receipt.n_after_cuts != len(by_cone.get(cone_id, [])):
+            run.bad(
+                "w3_selection_count_mismatch",
+                path,
+                f"{cone_id}: n_after_cuts {receipt.n_after_cuts} is not the "
+                f"{len(by_cone.get(cone_id, []))} selected star(s) listed",
+            )
+    if len(block.stars) > protocol.max_stars_total:
+        run.bad(
+            "w3_cap_exceeded",
+            path,
+            f"{len(block.stars)} stars in total; the cap is {protocol.max_stars_total}",
+        )
+    stars_doc = [star.model_dump(mode="json") for star in block.stars]
+    summary = mission_math.w3_summary(
+        stars_doc,
+        floor_arcsec=floor.value,
+        w3_fwhm_arcsec=protocol.w3_fwhm_arcsec,
+        three_sigma_false_alarm=protocol.three_sigma_false_alarm,
+        baseline_flagged=protocol.baseline.n_flagged,
+        baseline_stars=protocol.baseline.n_stars,
+    )
+    if not _same_numbers(block.summary.model_dump(mode="json"), summary):
+        run.bad(
+            "w3_summary_mismatch",
+            path,
+            "the summary is not the counts, exact intervals and decision the stars give",
+        )
+    counts = mission_math.w3_control_summary(stars_doc)
+    if submission.control_summary.model_dump() != counts:
+        run.bad(
+            "w3_control_summary_mismatch",
+            path,
+            f"control_summary is not the counts the stars give: {counts}",
+        )
+    if len(run.errors) != before or summary["decision"] == mission_math.NOT_EVALUABLE:
+        return None
+    return summary["decision"]
+
+
+def _same_numbers(declared: object, computed: object) -> bool:
+    """Structural equality with floats compared to ``INTERVAL_TOLERANCE``."""
+    if isinstance(computed, dict):
+        return (
+            isinstance(declared, dict)
+            and declared.keys() == computed.keys()
+            and all(_same_numbers(declared[key], computed[key]) for key in computed)
+        )
+    if isinstance(computed, list):
+        return (
+            isinstance(declared, list)
+            and len(declared) == len(computed)
+            and all(_same_numbers(a, b) for a, b in zip(declared, computed, strict=True))
+        )
+    if isinstance(computed, float) and isinstance(declared, int | float):
+        return mission_math.close_enough(float(declared), computed, mission_math.INTERVAL_TOLERANCE)
+    return declared == computed
 
 
 def validate_envelope(
@@ -665,6 +931,8 @@ def validate_envelope(
     # 8-9. witness, archival (Tier-1 only) ---------------------------------------
     archival_findings: tuple = ()
     n_assigned_cones: int | None = None
+    # The outcome a mission's own frozen decision rule yields (None: the spec has none).
+    mechanical_decision: str | None = None
     if manifest.tier == "1_archival":
         run.stage = "witness"
         assignment: WitnessedAssignment = documents["witnessed_assignment"]
@@ -685,6 +953,15 @@ def validate_envelope(
         for finding in archival_findings:
             if finding.code not in TRANSPORT_CODES:
                 run.bad(finding.code, paths[payload_role], f"{finding.cone_id}: {finding.detail}")
+        if spec.science_columns is not None and payload.science_columns != spec.science_columns:
+            run.bad(
+                "science_columns_mismatch",
+                paths[payload_role],
+                "science_columns are not the columns the mission spec freezes, in order",
+            )
+        mechanical_decision = _check_w3_centroid(
+            run, spec, payload, assignment, draw.cone_ids, paths[payload_role]
+        )
         transport = [f for f in archival_findings if f.code in TRANSPORT_CODES]
         if not finish(
             "receipts are internally consistent"
@@ -698,6 +975,8 @@ def validate_envelope(
     # 10. controls ---------------------------------------------------------------
     run.stage = "controls"
     _check_contributor_authority(run, ledger, manifest.tier, n_assigned_cones, ledger_path)
+    if manifest.tier == "0_compute":
+        mechanical_decision = _check_compute_grid(run, spec, payload, job_id, paths[payload_role])
     controls = evaluate_controls(
         payload.control_summary,
         rules=spec.recovery_control_rules,
@@ -713,13 +992,27 @@ def validate_envelope(
             f"mechanical verdict is {mechanical_pass}"
             + (f" ({', '.join(sorted(set(reasons)))})" if reasons else ""),
         )
-    if ledger.scientific_outcome in QUALIFIED_OUTCOMES and not mechanical_pass:
+    if ledger.scientific_outcome in CONTROLLED_OUTCOMES and not mechanical_pass:
         run.bad(
             "unqualified_outcome",
             ledger_path,
             f"scientific_outcome '{ledger.scientific_outcome}' needs passing controls and a "
             "complete archive transfer",
         )
+    if (
+        mechanical_decision is not None
+        and mechanical_pass
+        and ledger.scientific_outcome != mechanical_decision
+    ):
+        # The mission freezes its own decision rule: with passing controls the outcome is
+        # whatever that rule yields, never a choice.
+        run.bad(
+            "outcome_decision_mismatch",
+            ledger_path,
+            f"scientific_outcome '{ledger.scientific_outcome}' is not the outcome "
+            f"'{mechanical_decision}' of the mission's frozen decision rule",
+        )
+    run.summary["mechanical_decision"] = mechanical_decision
     run.summary.update(
         control_classification=controls.classification
         if not archival_findings

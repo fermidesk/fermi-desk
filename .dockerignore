@@ -11,7 +11,8 @@
 dist
 build
 
-# Local run receipts and SQLite queues: the image seeds its own runs/queue.sqlite.
+# Local run receipts, boards and SQLite queues: the image rebuilds its own
+# runs/queue.sqlite and runs/board.json (`fermi-desk queue rebuild`).
 runs
 *.sqlite
 *.sqlite3
@@ -36,3 +37,9 @@ Thumbs.db
 Dockerfile
 compose.yaml
 .dockerignore
+
+# Private signing keys never enter an image.
+*.ed25519
+*.pem
+*signing*.key
+intake_private*

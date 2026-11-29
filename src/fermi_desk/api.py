@@ -16,6 +16,13 @@ Design rules:
   merged comparison (HTTP 400), opens the queue database read-only without ever creating,
   migrating or seeding it (HTTP 503 if it was not pre-seeded) and keeps HTTP 403 on
   run / replay. ``prewarm_app_caches`` fills the seed-42 caches before the first request.
+* **Typed queue and board (v0.3.0c).** ``GET /api/queue`` keeps every earlier key and adds,
+  per job, ``lane``, ``spec_sha256``, ``assignment_sha256``, ``evidence_status``,
+  ``issue_url``, ``as_of_commit`` and a structured ``cli_invocation`` (executable, verb,
+  arguments: never a shell string). ``GET /api/board`` returns ``runs/board.json`` as
+  ``fermi-desk queue rebuild`` wrote it. Neither route writes a byte: a read-only server
+  answers HTTP 503 when the board was not prebuilt, and a read-write one assembles the
+  same document in memory.
 * **JSON-safe.** Non-finite floats (``inf`` / ``nan``) are emitted as ``null``; every
   ``gaia_dr3_source_id`` (and any integer beyond +-(2^53 - 1)) is emitted as a decimal
   string, because JavaScript rounds larger JSON numbers silently (ruling v0.2.1-R4).
@@ -54,6 +61,7 @@ from fermi_desk.inference.engine import (
     radiometer,
     run_comparison,
 )
+from fermi_desk.intake import ledger as board_ledger
 from fermi_desk.models import radio
 from fermi_desk.models.expansion import C_KPC_PER_GYR, FINITE_DISK
 from fermi_desk.queue import runners
@@ -81,6 +89,11 @@ MAX_SEED = 2**32 - 1
 DEV_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 JOB_ID_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 RUNS_FEED_LIMIT = 50
+QUEUE_SCHEMA_VERSION = "fermi-desk/v0.3/p1/queue/1"
+# Local state under runs/ that is not a run receipt: the materialised board and the
+# Data-Lane envelopes `fermi-desk submit` assembles.
+RUNS_FEED_EXCLUDED_NAMES = (board_ledger.BOARD_NAME,)
+RUNS_FEED_EXCLUDED_DIRS = ("submissions",)
 READ_ONLY_DETAIL = "Server is running in read-only mode; run or replay jobs locally via CLI."
 # v0.2.3 public-host contract: a read-only server answers these seeds only, so every
 # seeded request stays inside the pre-warmable caches.
@@ -308,6 +321,23 @@ class QueueOut(_Out):
     queue_path: str
     tier1_archival: list[dict]
     tier0_compute: list[dict]
+    # v0.3.0c typed surface (every earlier key above is unchanged)
+    schema_version: str
+    as_of_commit: str
+    generated_at_utc: str | None
+    contract_source: Literal["prebuilt_board", "live"]
+
+
+class BoardOut(_Out):
+    # The board's own "schema" key passes through as an extra field: declaring it here
+    # would shadow a pydantic attribute.
+    as_of_commit: str
+    generated_at_utc: str
+    source: Literal["prebuilt", "live"]
+    missions: list[dict]
+    jobs: list[dict]
+    ledger: list[dict]
+    counts: dict
 
 
 class RunOut(_Out):
@@ -366,6 +396,7 @@ def create_app(
     queue_path: Path | None = None,
     queue_out_dir: Path | None = None,
     runs_dir: Path | None = None,
+    board_path: Path | None = None,
     static_dir: Path | None = None,
     compare_n_mc: int = 20000,
     compare_n_importance: int = 16384,
@@ -393,6 +424,7 @@ def create_app(
     queue_path = queue_path or root / "runs" / "queue.sqlite"
     queue_out_dir = queue_out_dir or queue_path.parent / "queue"
     runs_dir = runs_dir or root / "runs"
+    board_path = board_path or queue_path.parent / board_ledger.BOARD_NAME
     jobs = tuple(seed_jobs) if seed_jobs is not None else JOB_DEFINITIONS
     ir_survey = next(s for s in graph.surveys.values() if s.channel == "infrared")
     radio_survey = next(
@@ -759,6 +791,60 @@ def create_app(
             s.sync_archival_completions(graph, jobs)
         return s
 
+    # ---------------------------------------------- v0.3 typed job contract and board
+    def served_commit(as_of_commit: str) -> str:
+        """A git-less container's ``unknown`` becomes the commit declared at build time.
+
+        The board is stamped strictly git-backed when it is built (ruling v0.2.3-R6), so an
+        image carries ``unknown``; like every other served payload, only that placeholder is
+        replaced here, and only by a valid declared commit.
+        """
+        return runtime_git()[0] if as_of_commit == "unknown" else as_of_commit
+
+    def job_contracts() -> tuple[dict[str, dict], dict]:
+        """Per-job typed v0.3 fields and the snapshot they come from. Reads only.
+
+        A read-only server uses the prebuilt board when there is one, so the queue it lists
+        and the contract it states come from the same rebuild. Otherwise the mission
+        registry and the ledger are read from the tree, in memory.
+        """
+        board = board_ledger.read_board(board_path) if read_only else None
+        if board is not None:
+            commit = served_commit(board["as_of_commit"])
+            keys = board_ledger.job_contract("", "0_compute", None, None, commit).keys()
+            contracts = {
+                job["job_id"]: {**{k: job.get(k) for k in keys}, "as_of_commit": commit}
+                for job in board["jobs"]
+            }
+            return contracts, {
+                "as_of_commit": commit,
+                "generated_at_utc": board["generated_at_utc"],
+                "contract_source": "prebuilt_board",
+            }
+        snapshot = board_ledger.load_snapshot(root)
+        commit = runtime_git()[0]
+        contracts = {
+            job.job_id: board_ledger.job_contract(
+                job.job_id,
+                job.tier,
+                snapshot.missions.get(job.job_id),
+                snapshot.states.get(job.job_id),
+                commit,
+            )
+            for job in jobs
+        }
+        return contracts, {
+            "as_of_commit": commit,
+            "generated_at_utc": None,
+            "contract_source": "live",
+        }
+
+    def contract_for(contracts: dict[str, dict], row: dict, commit: str) -> dict:
+        found = contracts.get(row["job_id"])
+        if found is not None:
+            return found
+        return board_ledger.job_contract(row["job_id"], row["tier"], None, None, commit)
+
     # ------------------------------------------------------------------ routes
     @app.get("/api/health", response_model=HealthOut)
     def health() -> dict:
@@ -898,6 +984,7 @@ def create_app(
                     "scope": ev["scope"],
                 },
             }
+        contracts, meta = job_contracts()
         t1 = []
         for r in arch:
             script = r["archival_script"] or ""
@@ -905,6 +992,7 @@ def create_app(
             t1.append(
                 {
                     **_job_core(r),
+                    **contract_for(contracts, r, meta["as_of_commit"]),
                     "utility_score": r["utility_bits_per_hour"],
                     "eig_prior": json.loads(r["eig_prior_json"]),
                     "eig_basis": r["eig_basis"],
@@ -934,6 +1022,7 @@ def create_app(
         t0 = [
             {
                 **_job_core(r),
+                **contract_for(contracts, r, meta["as_of_commit"]),
                 "diagnostic_priority": r["diagnostic_priority"],
                 "diagnostic_impact": r["diagnostic_impact"],
                 "eig_note": "Tier-0 compute adds no sky photons: EIG = 0.0 bits by construction",
@@ -946,7 +1035,68 @@ def create_app(
             for r in comp
         ]
         return json_safe(
-            {"queue_path": _rel(queue_path, root), "tier1_archival": t1, "tier0_compute": t0}
+            {
+                "queue_path": _rel(queue_path, root),
+                "tier1_archival": t1,
+                "tier0_compute": t0,
+                "schema_version": QUEUE_SCHEMA_VERSION,
+                **meta,
+            }
+        )
+
+    @app.get("/api/board", response_model=BoardOut)
+    def board() -> dict:
+        """The materialised board: missions, queue jobs and ledger records (v0.3.0c).
+
+        Serves ``runs/board.json`` exactly as ``fermi-desk queue rebuild`` wrote it. Never
+        writes: a read-only server without a prebuilt board answers HTTP 503; a read-write
+        one assembles the same document in memory from the tree and the queue.
+        """
+        doc = board_ledger.read_board(board_path)
+        if doc is None:
+            if read_only:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "board_not_prebuilt",
+                        "message": (
+                            f"{board_path.name} does not exist and a read-only server never "
+                            "builds it: run `uv run fermi-desk queue rebuild` where runs/ is "
+                            "writable (image build or a local shell), then serve it read-only"
+                        ),
+                    },
+                )
+            snapshot = board_ledger.load_snapshot(root)
+            s = store()
+            try:
+                rows = s.list()
+            finally:
+                s.close()
+            git_sha, git_head = runtime_git()
+            doc = board_ledger.build_board(
+                snapshot,
+                rows,
+                as_of_commit=git_sha,
+                as_of_head=git_head,
+                generated_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            )
+            return json_safe({**doc, "source": "live", "queue_consistent": None})
+        meta = board_ledger.queue_meta(queue_path)
+        consistent = meta is not None and all(
+            meta.get(key) == doc.get(key) for key in ("as_of_commit", "generated_at_utc")
+        )
+        commit = served_commit(doc["as_of_commit"])
+        return json_safe(
+            {
+                **doc,
+                "as_of_commit": commit,
+                "as_of_commit_built": doc["as_of_commit"],
+                "missions": [{**m, "as_of_commit": commit} for m in doc["missions"]],
+                "jobs": [{**j, "as_of_commit": commit} for j in doc["jobs"]],
+                "source": "prebuilt",
+                # True when queue.sqlite was written by the same rebuild as this board.
+                "queue_consistent": consistent,
+            }
         )
 
     def _require_job(s: JobStore, job_id: str) -> dict:
@@ -1045,6 +1195,8 @@ def create_app(
         # v0.2.3b: the queue's linked evidence (Gate #1 bounds, large-N campaign, background
         # EIG) is seed-independent; warming it makes the first Action Queue visit a cache hit.
         ("queue", queue),
+        # v0.3.0c: the board is a file read (or, read-write, an in-memory assembly).
+        ("board", board),
     ]
     app.state.prewarm_targets = targets
     app.state.prewarm_seed = warm_seed
@@ -1091,7 +1243,14 @@ def list_runs(runs_dir: Path, root: Path, limit: int = RUNS_FEED_LIMIT) -> list[
     """Newest-first summaries of JSON receipts under ``runs_dir`` (never follows symlinks)."""
     if not runs_dir.is_dir():
         return []
-    files = [p for p in runs_dir.rglob("*.json") if p.is_file() and not p.is_symlink()]
+    files = [
+        p
+        for p in runs_dir.rglob("*.json")
+        if p.is_file()
+        and not p.is_symlink()
+        and not (p.parent == runs_dir and p.name in RUNS_FEED_EXCLUDED_NAMES)
+        and p.relative_to(runs_dir).parts[0] not in RUNS_FEED_EXCLUDED_DIRS
+    ]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     out = []
     for p in files[:limit]:

@@ -47,6 +47,10 @@ class JobDefinition:
     # Tier-0 only: rank among compute jobs (1 = resolve first). Tier-0 jobs carry no
     # observational EIG, so they are ranked by what model-validity question they settle.
     diagnostic_priority: int | None = None
+    # v0.3.0c: the job is a registered mission (data/missions/<job_id>/spec.json). A
+    # compute-grid mission leaves ``parameters`` empty: they are derived from the frozen
+    # spec when the job is seeded (``job_parameters``), so the spec is their only source.
+    mission: bool = False
 
 
 JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
@@ -174,6 +178,54 @@ JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
         source="docs/MILESTONE_2.md B3 (planning-specified 6th job)",
         diagnostic_priority=1,
     ),
+    # ------------------------------------------------ v0.3 pilot missions (Data Lane)
+    JobDefinition(
+        job_id=runners.PRIOR_GRID_JOB_ID,
+        tier="0_compute",
+        title=(
+            "Finite-disk prior-sensitivity grid of the verified headline "
+            "(R_gal x disk profile x T prior)"
+        ),
+        target_module="fermi_desk.models.expansion",
+        parameters={},  # derived from data/missions/<job_id>/spec.json (mission=True)
+        # Measured on a desktop CPU (v0.3.0c): 30-47 s per cell, 372 s for the 10 cells of
+        # one pass. The mission is a run plus a replay (the recovery control): about twice.
+        est_cpu_seconds=380.0,
+        est_reviewer_minutes=15.0,
+        source="docs/V0_3_SPEC.md Sec. 7 (Pilot Mission 1; data/missions/)",
+        notes=(
+            "The $0 offline onboarding mission of the v0.3 Data Lane. Its parameters are the "
+            "frozen Phase-0 spec; a submission is validated against that spec byte for byte."
+        ),
+        diagnostic_priority=5,
+        mission=True,
+    ),
+    JobDefinition(
+        job_id=runners.CROWDING_JOB_ID,
+        tier="1_archival",
+        title=(
+            "W3 centroid false-alarm control at low Galactic latitude "
+            "(10 deg < |b| < 30 deg) under the frozen Gate #1 floor"
+        ),
+        target_module="fermi_desk.models.wise_large_n",
+        # n_control_stars is the mission's star cap (6 cones x 24 stars); `fermi-desk
+        # validate` checks it against the frozen spec.
+        parameters={"ir_survey": "hephaistos_wise_mid_ir", "n_control_stars": 144},
+        est_cpu_seconds=900.0,
+        est_reviewer_minutes=240.0,
+        source="docs/V0_3_SPEC.md Sec. 7 (Pilot Mission 2; data/missions/)",
+        notes=(
+            "Witnessed Tier-1 Data-Lane mission: the cones are drawn by a drand quicknet round "
+            "at least 30 minutes after the frozen spec reached main. Never run by the queue; "
+            "a contributor record never closes it (ruling v0.3.0-P6). expected_eig_bits = "
+            "0.0019 bits is the registered illustrative I(C;K) formula of ruling v0.2.3-R4 "
+            "evaluated at n = 144 (the mission's star cap): information about which "
+            "illustrative_calibration false-positive bracket holds, not a forecast of what the "
+            "low-latitude false-alarm rate will teach. est_cpu_seconds is a planning estimate, "
+            "not a measured dry run."
+        ),
+        mission=True,
+    ),
 )
 
 SCHEMA = """
@@ -225,10 +277,33 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def job_parameters(graph: FactorGraph, job: JobDefinition) -> dict:
+    """The parameters a job is registered and run with.
+
+    Explicit ``parameters`` always win (tests shrink a job that way). A mission-backed job
+    that declares none takes them from its frozen spec under ``data/missions/``.
+    """
+    if job.parameters or not job.mission:
+        return dict(job.parameters)
+    # Imported here: the mission registry (strict intake schemas) is needed only for
+    # mission-backed jobs, and never at import time.
+    from fermi_desk.intake.missions import load_mission
+
+    mission = load_mission(graph.root, job.job_id)
+    if mission is None:
+        raise QueueStateError(
+            f"{job.job_id}: no mission spec is registered at data/missions/{job.job_id}/spec.json"
+        )
+    parameters = mission.queue_parameters()
+    if parameters is None:
+        raise QueueStateError(f"{job.job_id}: the mission spec freezes no compute_grid")
+    return parameters
+
+
 def compute_job_eig(graph: FactorGraph, job: JobDefinition):
     if job.tier == "0_compute":
         return runners.tier0_eig()
-    return runners.ARCHIVAL_EIG[job.job_id](graph, job.parameters)
+    return runners.ARCHIVAL_EIG[job.job_id](graph, job_parameters(graph, job))
 
 
 def compute_job_diagnostic(graph: FactorGraph, job: JobDefinition) -> tuple[str | None, int | None]:
@@ -241,7 +316,10 @@ def compute_job_diagnostic(graph: FactorGraph, job: JobDefinition) -> tuple[str 
         raise QueueStateError(f"{job.job_id}: Tier-0 job needs diagnostic_priority >= 1")
     if job.job_id not in runners.TIER0_DIAGNOSTICS:
         raise QueueStateError(f"{job.job_id}: Tier-0 job has no diagnostic_impact statement")
-    return runners.TIER0_DIAGNOSTICS[job.job_id](graph, job.parameters), job.diagnostic_priority
+    return (
+        runners.TIER0_DIAGNOSTICS[job.job_id](graph, job_parameters(graph, job)),
+        job.diagnostic_priority,
+    )
 
 
 def execute_job(graph: FactorGraph, job_id: str, parameters: Mapping, seed: int) -> dict:
@@ -343,6 +421,14 @@ class JobStore:
                 # in v0.2.1; title wording in v0.2.1b). The stored EIG is reused for the
                 # utility score; status, seeds and output hashes are never touched.
                 impact, priority = compute_job_diagnostic(graph, job)
+                row = self.get(job.job_id)
+                if job.mission and row["status"] == "open":
+                    # An untouched mission row follows its frozen spec (a row that was
+                    # claimed or run keeps the parameters it was run with).
+                    self.conn.execute(
+                        "UPDATE jobs SET parameters_json=? WHERE job_id=?",
+                        (json.dumps(job_parameters(graph, job), sort_keys=True), job.job_id),
+                    )
                 self.conn.execute(
                     "UPDATE jobs SET diagnostic_impact=?, diagnostic_priority=?, title=?, source=?, "
                     "archival_script=?, est_cpu_seconds=?, est_reviewer_minutes=?, "
@@ -377,7 +463,7 @@ class JobStore:
                     job.tier,
                     job.title,
                     job.target_module,
-                    json.dumps(job.parameters, sort_keys=True),
+                    json.dumps(job_parameters(graph, job), sort_keys=True),
                     res.bits,
                     json.dumps(res.prior, sort_keys=True),
                     res.basis,

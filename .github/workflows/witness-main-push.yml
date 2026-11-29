@@ -1,0 +1,36 @@
+# Push witness for `main` (docs/V0_3_SPEC.md Section 5.1 step 2; SPEC.md Section 4.6).
+#
+# A frozen Phase-0 mission spec is witnessed by the first trusted upstream `push` run on
+# `main`: GitHub's own server-side record of that run (run id, head SHA, `created_at`, run
+# attempt 1) is the time witness `fermi-desk intake stamp-assignment` reads, and the drand
+# quicknet round is the first one at least 30 minutes after it. This workflow exists only so
+# that every push to `main` has such a run. The evidence is GitHub's run record, not anything
+# this job prints.
+#
+# Trust boundary. It runs on a push to `main` and nothing else: no pull request trigger of
+# any kind, no manual dispatch. It is granted no permission at all, holds no secret, checks
+# out nothing, uses no action, uploads no artifact and has no write access to anything. Its
+# one step echoes GitHub's default environment variables; no workflow expression appears
+# inside the script.
+name: witness-main-push
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  witness-main-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Print the push witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'GITHUB_REPOSITORY=%s\n' "$GITHUB_REPOSITORY"
+          printf 'GITHUB_REF=%s\n' "$GITHUB_REF"
+          printf 'GITHUB_SHA=%s\n' "$GITHUB_SHA"
+          printf 'GITHUB_RUN_ID=%s\n' "$GITHUB_RUN_ID"
+          printf 'GITHUB_RUN_ATTEMPT=%s\n' "$GITHUB_RUN_ATTEMPT"

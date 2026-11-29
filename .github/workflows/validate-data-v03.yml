@@ -8,6 +8,13 @@
 # `main`. It has no write access to `main`; its only output is an unsigned receipt
 # artifact, which the owner re-verifies and signs locally before any import.
 #
+# Stage 6 (v0.3.0c). After the gate has verified the immutable tree and blobs, the admitted
+# blobs alone are validated again inside a container built from the base commit B and run
+# with no network, a read-only root filesystem, 1 GiB of memory, 2 CPUs, 64 processes, no
+# capability, no privilege escalation, a 64 MiB noexec /tmp, a 5 minute wall cap and no
+# environment passed in. The receipt is emitted only if that run passed and consumed
+# exactly the admitted blobs.
+#
 # Dispatch:  gh api repos/OWNER/REPO/dispatches -f event_type=validate-data-v03 \
 #              -F 'client_payload[pr_number]=NUMBER'
 #
@@ -34,7 +41,7 @@ jobs:
   validate:
     name: Validate a Data-Lane pull request by Git tree and blob OIDs
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: read
@@ -86,6 +93,10 @@ jobs:
           set -euo pipefail
           uv sync --locked --no-dev --no-build-package cryptography --no-build-package cffi --no-build-package pyblst
 
+      # Stages 4-5. The receipt is staged, not yet emitted. A refusal is a receipt too: it
+      # is emitted at once and the job stops, because nothing was admitted. On acceptance
+      # the admitted blobs are the only thing handed to stage 6, with every permission
+      # to change them removed.
       - name: Verify the pull request (no fork checkout, no fork code)
         shell: bash
         env:
@@ -93,8 +104,41 @@ jobs:
           FERMI_DESK_PR_NUMBER: ${{ steps.inputs.outputs.pr_number }}
         run: |
           set -euo pipefail
-          mkdir -p "${RUNNER_TEMP}/intake-receipt"
-          uv run --no-sync fermi-desk intake verify-tree --receipt-out "${RUNNER_TEMP}/intake-receipt/receipt.json"
+          mkdir -p "${RUNNER_TEMP}/intake-staging" "${RUNNER_TEMP}/intake-receipt"
+          status=0
+          uv run --no-sync fermi-desk intake verify-tree --receipt-out "${RUNNER_TEMP}/intake-staging/receipt.json" --blobs-out "${RUNNER_TEMP}/intake-blobs" || status=$?
+          if [[ "${status}" -ne 0 ]]; then
+            if [[ -f "${RUNNER_TEMP}/intake-staging/receipt.json" ]]; then
+              mv "${RUNNER_TEMP}/intake-staging/receipt.json" "${RUNNER_TEMP}/intake-receipt/receipt.json"
+            fi
+            exit "${status}"
+          fi
+          chmod -R a-w "${RUNNER_TEMP}/intake-blobs"
+
+      # Stage 6. The validator image is built from the checked-out base commit B: the
+      # build context holds this repository's code only. No token, secret or environment
+      # variable is given to the build or to the container.
+      - name: Build the validator image from the base commit (B)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull --file docker/intake-validator.Dockerfile --tag fermi-desk-intake-validator:base .
+
+      - name: Validate the admitted blobs in a locked no-egress container
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --signal=KILL 300 docker run --rm --network=none --read-only --memory=1g --cpus=2 --pids-limit=64 --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=64m --user 10001:10001 --mount "type=bind,source=${RUNNER_TEMP}/intake-blobs,target=/envelope,readonly" fermi-desk-intake-validator:base > "${RUNNER_TEMP}/intake-staging/verdict.json"
+
+      # The receipt is emitted only now: after the isolated run passed and consumed exactly
+      # the admitted blobs. A timeout, an out-of-memory kill or a missing verdict leaves the
+      # receipt staged, and no receipt is uploaded.
+      - name: Require every admitted blob to have been consumed, then emit the receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync fermi-desk intake confirm-consumption --receipt "${RUNNER_TEMP}/intake-staging/receipt.json" --verdict "${RUNNER_TEMP}/intake-staging/verdict.json"
+          mv "${RUNNER_TEMP}/intake-staging/receipt.json" "${RUNNER_TEMP}/intake-receipt/receipt.json"
 
       - name: Upload the verification receipt
         if: ${{ always() }}

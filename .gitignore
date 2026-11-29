@@ -32,3 +32,12 @@ Thumbs.db
 .idea/
 .env
 .env.local
+
+# Private signing keys (v0.3 intake). A private key never belongs in a repository:
+# `fermi-desk intake keygen` refuses to write one inside a work tree, and these patterns
+# stop an accidental `git add`. The public trust root data/intake/trust_root.pub is not
+# matched and is committed deliberately, through a reviewed change.
+*.ed25519
+*.pem
+*signing*.key
+intake_private*

@@ -1,0 +1,167 @@
+{
+  "protocol_version": "fermi-desk/v0.3/p0",
+  "job_id": "finite_disk_prior_sensitivity_grid",
+  "lane": "data",
+  "tier": "0_compute",
+  "title": "Finite-disk prior-sensitivity grid of the verified headline",
+  "question": "Does any structural prior of the finite-Galaxy engine, taken alone, move the verified headline of frequent_slow_expanders against rare_fast_expanders past the Jeffreys 'substantial' boundary? Ruling v0.2.0-R4 records that the earth_unreached term of that headline is a model term: it depends on Galactic-structure and lookback-prior assumptions (R_gal, disk profile, T prior). This grid maps how far the headline moves when the disk outer radius R_gal, the disk density profile and the bounds of the log-uniform lookback prior are changed, with every other input held at the frozen v0.2.3 engine. It uses no archive and no network. Either answer is a result: a null bounds the structural-prior sensitivity of the headline over this grid, a failed screen names the cells that carry it.",
+  "hypothesis_id": "frequent_slow_expanders",
+  "competing_hypothesis_id": "rare_fast_expanders",
+  "sky_mask": null,
+  "coordinate_frame": null,
+  "epoch": null,
+  "pinned_tables": [],
+  "adql_template": null,
+  "cuts": [],
+  "frozen_calibration_floors": [],
+  "recovery_control_rules": {
+    "description": "Deterministic-replay controls. After the run, the operator re-executes every cell independently (fermi-desk queue replay). One control is injected per replayed cell and is recovered when the replay reproduces the cell's results_sha256 exactly. All 10 cells must be replayed and all 10 must match: a cell that does not replay bit for bit was not computed by the frozen engine.",
+    "min_controls_injected": 10,
+    "min_control_recovery_rate": 1.0
+  },
+  "stopping_rules": [
+    {
+      "rule_id": "single_pass",
+      "description": "One execution of all 10 cells at the frozen engine parameters, then one independent replay of all 10 cells. No cell is added, dropped, reordered or re-run with other parameters, and no seed other than the frozen one is admissible."
+    }
+  ],
+  "qualified_null_criteria": {
+    "description": "A cell is unmasked when earth_unreached, radio and headline_log10_bf are finite and local_approx_status is valid_finite_galaxy; it is effective when it is unmasked and its replay matched. All 10 cells must be unmasked and effective. Then: qualified_null if max |headline_log10_bf| over the 10 cells is strictly below 0.5; qualified_failed_screen if it is 0.5 or more.",
+    "min_n_unmasked": 10,
+    "min_n_effective": 10
+  },
+  "max_cones": 0,
+  "compute_grid": {
+    "runner": "finite_disk_prior_sensitivity_grid",
+    "engine": {
+      "geometry": "finite_disk_3d",
+      "radio_mode": "flat_probability",
+      "headline_policy": "verified_channels_only",
+      "marginalize_lookback": true,
+      "seed": 42,
+      "n_quad": 16,
+      "n_mc": 20000,
+      "n_importance": 16384,
+      "channels": [
+        "radio",
+        "infrared",
+        "solar_system"
+      ]
+    },
+    "cells": [
+      {
+        "cell_id": "rgal12_uniform",
+        "axis": "r_gal_x_disk_profile",
+        "galactic_disk_radius_kpc": 12.0,
+        "disk_profile": "uniform",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.01
+        ]
+      },
+      {
+        "cell_id": "rgal12_exponential",
+        "axis": "r_gal_x_disk_profile",
+        "galactic_disk_radius_kpc": 12.0,
+        "disk_profile": "exponential",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.01
+        ]
+      },
+      {
+        "cell_id": "rgal15_uniform",
+        "axis": "r_gal_x_disk_profile",
+        "galactic_disk_radius_kpc": 15.0,
+        "disk_profile": "uniform",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.01
+        ]
+      },
+      {
+        "cell_id": "rgal15_exponential",
+        "axis": "r_gal_x_disk_profile",
+        "galactic_disk_radius_kpc": 15.0,
+        "disk_profile": "exponential",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.01
+        ]
+      },
+      {
+        "cell_id": "rgal20_uniform",
+        "axis": "r_gal_x_disk_profile",
+        "galactic_disk_radius_kpc": 20.0,
+        "disk_profile": "uniform",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.01
+        ]
+      },
+      {
+        "cell_id": "rgal20_exponential",
+        "axis": "r_gal_x_disk_profile",
+        "galactic_disk_radius_kpc": 20.0,
+        "disk_profile": "exponential",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.01
+        ]
+      },
+      {
+        "cell_id": "tprior_50kyr_1myr_uniform",
+        "axis": "t_prior_x_disk_profile",
+        "galactic_disk_radius_kpc": 15.0,
+        "disk_profile": "uniform",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.001
+        ]
+      },
+      {
+        "cell_id": "tprior_50kyr_1myr_exponential",
+        "axis": "t_prior_x_disk_profile",
+        "galactic_disk_radius_kpc": 15.0,
+        "disk_profile": "exponential",
+        "lookback_prior_bounds_gyr": [
+          5e-05,
+          0.001
+        ]
+      },
+      {
+        "cell_id": "tprior_20kyr_50myr_uniform",
+        "axis": "t_prior_x_disk_profile",
+        "galactic_disk_radius_kpc": 15.0,
+        "disk_profile": "uniform",
+        "lookback_prior_bounds_gyr": [
+          2e-05,
+          0.05
+        ]
+      },
+      {
+        "cell_id": "tprior_20kyr_50myr_exponential",
+        "axis": "t_prior_x_disk_profile",
+        "galactic_disk_radius_kpc": 15.0,
+        "disk_profile": "exponential",
+        "lookback_prior_bounds_gyr": [
+          2e-05,
+          0.05
+        ]
+      }
+    ],
+    "decision_rule": {
+      "statistic": "max_abs_headline_log10_bf",
+      "threshold": 0.5,
+      "null_when": "statistic_strictly_below_threshold",
+      "description": "headline_log10_bf is the lookback-marginalised log10 Bayes factor of hypothesis_id over competing_hypothesis_id under verified_channels_only: the sum of the earth_unreached and radio terms. |log10 BF| = 0.5 is the Jeffreys boundary between 'barely worth mentioning' and 'substantial'. The rule is applied to the recorded cells only; the threshold was fixed before any cell was run and is never revised."
+    },
+    "recorded_per_cell": [
+      "earth_unreached",
+      "radio",
+      "headline_log10_bf",
+      "results_sha256",
+      "local_approx_status"
+    ]
+  }
+}
