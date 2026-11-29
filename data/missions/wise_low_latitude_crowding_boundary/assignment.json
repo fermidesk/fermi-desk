@@ -1,0 +1,25 @@
+{
+  "assigned_cones": [
+    "ll030",
+    "ll058",
+    "ll038",
+    "ll010",
+    "ll050",
+    "ll013"
+  ],
+  "assignment_id": "m2-001",
+  "derived_seed_sha256": "2649b912fd701c867ad3b7fc6d875e7c547afd23a30e07601f663565bf85d839",
+  "drand_chain_hash": "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971",
+  "drand_randomness": "7ee4ec15f2581136c56044570451a8edae096f00ea9f0617a570e5c5e8477ade",
+  "drand_round": 34385204,
+  "drand_scheme_id": "bls-unchained-g1-rfc9380",
+  "drand_signature": "aff12a2531953aa824c5ac12693c009f2aacad5e378f7e42d8c6f3d50a7ed790aef1eaa5bea78eb0de6832069929d5c9",
+  "freeze_sha256": "c3fad9d76514cd9fc36d8ebfd4dd8491771560ff1837c5540e1936832d892abd",
+  "head_sha": "b96ec213c5c39cd4f1e68e058e7e7300221586f4",
+  "job_id": "wise_low_latitude_crowding_boundary",
+  "pool_sha256": "233e1c7d58356d75f33f283549555cc42f38599c349256ccc44fe120b346f398",
+  "protocol_version": "fermi-desk/v0.3/p0",
+  "server_created_at_utc": "2026-11-29T12:59:35Z",
+  "upstream_repo_id": 1471978669,
+  "workflow_run_id": 46265085081
+}
