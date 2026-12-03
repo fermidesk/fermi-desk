@@ -1214,8 +1214,9 @@ def test_read_only_queue_is_served_from_a_0444_database_with_zero_writes(ro_env,
     monkeypatch.setattr(store_mod.sqlite3, "connect", spy_connect)
     for _ in range(2):
         q = _ok(client, "/api/queue")
-        # v0.3.0c: the six built-in jobs plus the two pilot missions.
-        assert len(q["tier1_archival"]) == 3 and len(q["tier0_compute"]) == 5
+        # v0.3.0c: the six built-in jobs plus the two pilot missions. v0.3.0e-prep: plus
+        # the Tier-1 Methods-Lane Gaia DR4 audit (gaia_dr4_bl692_astrometric_audit).
+        assert len(q["tier1_archival"]) == 4 and len(q["tier0_compute"]) == 5
     # Opened through the SQLite URI with mode=ro, and only ever read.
     assert len(opened) == 2
     for database, kwargs in opened:
@@ -1251,7 +1252,7 @@ def test_read_only_job_store_cannot_write(ro_env):
     before = _snapshot(db)
     s = JobStore(db, read_only=True)
     try:
-        assert len(s.list()) == 8 and s.read_only is True
+        assert len(s.list()) == 9 and s.read_only is True  # 9 since v0.3.0e-prep
         for call in (
             lambda: s.claim("disk_scale_height_sweep", "x"),
             lambda: s.reject("disk_scale_height_sweep", "x"),

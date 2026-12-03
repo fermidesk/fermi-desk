@@ -1,0 +1,576 @@
+{
+ "protocol_version": "fermi-desk/v0.3/p0",
+ "job_id": "gaia_dr4_bl692_astrometric_audit",
+ "lane": "methods",
+ "tier": "1_archival",
+ "title": "Gaia DR4 astrometric audit of the 692 Breakthrough Listen primaries",
+ "question": "Do the distances of the 692 Breakthrough Listen primaries (Isaacson et al. 2017 / Enriquez et al. 2017), as the desk holds them in the locked catalog data/catalogs/bl_692_targets.csv, survive Gaia DR4? For each target the audit establishes its Gaia DR4 identity on a three-stage ladder (the DR3 -> DR4 neighbourhood bridge for the 524 known Gaia DR3 ids; a positional match after back-propagating DR4 positions from their reference epoch to J2000.0; the DR4 bright-star table), records the DR4 core, consolidated and bright astrometry and every non-single-star solution side by side with the DR3 values, derives the inverse-parallax distance under one frozen signal-to-noise rule, and reports the ratio (d_DR4 / d_baseline)^2 by which the minimum detectable EIRP of that pointing would change, with one attribution class per target. It is an audit of a fixed target list: every target is queried, nothing is drawn at random and nothing is selected on the outcome. It edits no locked file: the result is a separate SHA-256-pinned overlay, and no likelihood reads it in this milestone. A null (no target with a Gaia DR3 parallax distance moves by a factor of two in EIRP) and a failed screen (the targets that do, each with its attribution) are both results.",
+ "hypothesis_id": "dr3_distances_hold_in_dr4",
+ "competing_hypothesis_id": "dr4_revises_bl692_distances",
+ "sky_mask": null,
+ "coordinate_frame": "icrs",
+ "epoch": "J2017.5",
+ "pinned_tables": [
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.dr3_neighbourhood",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.gaia_source",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.all_source_astrometry",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.all_source_flags",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.bright_source_astrometry",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.nss_acceleration_astro",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.nss_two_body_orbit",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.nss_multiple_orbits",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.nss_vim_fl",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.nss_resolved_pair",
+   "release_tag": "gaiadr4"
+  },
+  {
+   "service_id": "esa_gaia_tap",
+   "table_name": "gaiadr4.nss_multiplicity",
+   "release_tag": "gaiadr4"
+  }
+ ],
+ "adql_template": null,
+ "cuts": [
+  {
+   "cut_id": "identity_stage_a_bridge",
+   "expression": "Stage A, for a target with a Gaia DR3 id (522 catalog ids and the 2 known ids of two-parameter DR3 primaries): all gaiadr4.dr3_neighbourhood rows of that dr3_source_id and all rows of other DR3 ids pointing at the same DR4 sources are kept (angular_distance is in mas and is stored in arcsec). Exactly one row with probable_match true is a match; two or more are ambiguous_match; rows with none probable, or no row, send the target to Stage B. dr3_source_id == source_id is recorded, never assumed."
+  },
+  {
+   "cut_id": "identity_stage_b_position",
+   "expression": "Stage B, for a target Stage A did not resolve: every gaiadr4.all_source_astrometry source within 60 arcsec of the J2000.0 catalog position (with the 14 pinned pointing corrections applied), joined to gaiadr4.gaia_source and gaiadr4.all_source_flags, is moved from its own ref_epoch to J2000.0 by its proper motion (dt = 2000.0 - ref_epoch; a source without proper motion is left in place and flagged). A candidate is plausible within 3.0 arcsec at J2000.0 unless |G - V| > 4.0 mag (G is phot_g_mean_mag, else raw_g_mean_mag; an unknown magnitude does not exclude). One plausible candidate is a match, several are ambiguous_match, none repeats the search once at 180 arcsec. Every candidate within 10 arcsec is recorded."
+  },
+  {
+   "cut_id": "identity_stage_c_bright",
+   "expression": "Stage C: a gaiadr4.bright_source_astrometry row is linked to a resolved target when its matched_source_id or source_id is that DR4 source. A target still unmatched with catalog V <= 4.5 is matched to a bright row within 3.0 arcsec at J2000.0 after the same back-propagation. Stage C never overrules an ambiguity of Stage A or B."
+  },
+  {
+   "cut_id": "dr4_distance",
+   "expression": "d_dr4_pc = 1000 / parallax_mas of the basis layer (gaia_source if the source has a consolidated row, else all_source_astrometry, else bright_source_astrometry) iff the identity is established, parallax and parallax_error are finite and > 0 and the unrounded parallax / parallax_error >= 5.0. Otherwise the legacy distance of the locked catalog is kept (legacy_fallback). No row is dropped for a null ruwe or for its astrometric_params value. tentative_parallax_bias gives a second column, 1000 / (parallax - bias) under the same rule, which never replaces the first."
+  },
+  {
+   "cut_id": "eirp_ratio_and_class",
+   "expression": "eirp_ratio = (d_dr4_pc / dist_pc)^2 against the locked catalog distance, only when d_dr4_pc exists. Major shift: ratio >= 2 or <= 1/2. HIP 1692-class jump: ratio >= 10 or <= 1/10. One outcome_class per target, first that applies: ambiguous_match / unmatched; no_usable_parallax; first_gaia_parallax (the locked distance was not a Gaia parallax); unchanged (no major shift); model_change_nss (major shift and a row in any gaiadr4.nss_* table, matched as primary or as nss_resolved_pair secondary, or a set non_single_star flag); origin_change_consolidated_vs_core (major shift on the consolidated basis that the core solution alone does not show); measurement_shift."
+  }
+ ],
+ "frozen_calibration_floors": [],
+ "recovery_control_rules": {
+  "description": "Known-identity position control; nothing is injected. Every target whose identity was bridged by its Gaia DR3 id (Stage A) and whose DR4 source has a position is a control, because its identity is known without using the sky position. The control is recovered when that DR4 position, back-propagated from its ref_epoch to J2000.0, lies within 3.0 arcsec of the catalog position (with the 14 pinned pointing corrections applied). It tests exactly what the positional stages assume for the targets that have no Gaia id: the catalog epoch, the proper-motion propagation and the match radius. At least 400 controls must exist and at least 90% of them must be recovered. If the control fails, the run's decision is inconclusive and it reports no finding.",
+  "min_controls_injected": 400,
+  "min_control_recovery_rate": 0.9
+ },
+ "stopping_rules": [
+  {
+   "rule_id": "single_pass",
+   "description": "One pass over all 692 targets with the frozen templates and rules. No target is added, dropped or re-queried under other rules, and no rule is changed after a row has been seen."
+  },
+  {
+   "rule_id": "fail_closed_transport",
+   "description": "Every query is sent as one asynchronous TAP job after a COUNT(*) of the same FROM / WHERE, with MAXREC = COUNT(*) + 1 and never TOP. A reply is accepted only with an explicit QUERY_STATUS of OK, no OVERFLOW, ERROR or unknown status anywhere, a cleanly closed VOTable and decoded rows equal to COUNT(*) (ruling v0.3.0-P4). A batch above 25,000 rows or one that times out is bisected. A batch that still fails leaves the run incomplete: no candidate overlay is assembled from partial data."
+  },
+  {
+   "rule_id": "circuit_breaker",
+   "description": "At most one request in flight per endpoint, at least 1.5 s between requests, at most 2 retries with jitter that honour Retry-After on HTTP 429 and 503, no retry on 400 or 403. Three consecutive failed batches stop the run and nothing more is sent; it resumes later from its cache."
+  },
+  {
+   "rule_id": "promotion_gate",
+   "description": "The overlay is promoted only from a run of a clean commit with exactly 692 distinct targets, zero failed batches, zero OVERFLOW and a file strictly below 5 MB, after the whole document has been recomputed offline from its stored per-target inputs."
+  }
+ ],
+ "qualified_null_criteria": {
+  "description": "A target is unmasked when its Gaia DR4 identity is established (matched, not ambiguous and not unmatched). It is effective when it is unmasked, its locked distance is a Gaia DR3 parallax distance and it has a DR4 inverse-parallax distance under the frozen rule. At least 554 targets (80% of 692) must be unmasked and at least 414 (80% of the 517 with a Gaia DR3 parallax distance) effective, and the position control must pass; otherwise the decision is underpowered or inconclusive. Then: qualified_null if no effective target shows a major EIRP shift (ratio >= 2 or <= 1/2); qualified_failed_screen if at least one does. Targets whose locked distance was not a Gaia parallax (first_gaia_parallax) are reported and never counted as DR3 -> DR4 shifts.",
+  "min_n_unmasked": 554,
+  "min_n_effective": 414
+ },
+ "max_cones": 0,
+ "service_endpoints": [
+  {
+   "service_id": "esa_gaia_tap",
+   "url": "https://gea.esac.esa.int/tap-server/tap"
+  },
+  {
+   "service_id": "aip_gaia_tap",
+   "url": "https://gaia.aip.de/tap"
+  }
+ ],
+ "fixed_catalog": {
+  "catalog_input_id": "bl_692_targets",
+  "n_targets": 692,
+  "pinned_inputs": [
+   {
+    "input_id": "bl_692_targets",
+    "path": "data/catalogs/bl_692_targets.csv",
+    "sha256": "c299d61df3cd5f7eb9f2a28111fbcb1ae0c375a1dc7f219b2e86fdb005716ee2",
+    "data_tier": "published_catalog",
+    "role": "The audited target list and its DR3 baseline (positions, V, distances, Gaia DR3 ids and parallaxes). Read only; never edited."
+   },
+   {
+    "input_id": "isaacson_2017_dec_sign_flip",
+    "path": "data/adversary_claims/isaacson_2017_dec_sign_flip.yaml",
+    "sha256": "7d976fe57e93ca1f38020529ae7e7f2fe106074576223c914547568b35027e74",
+    "data_tier": "published_catalog",
+    "role": "The 14 pinned pointing corrections of ruling v0.2.1-R5, applied in memory before any positional match."
+   }
+  ],
+  "primary_service_id": "esa_gaia_tap",
+  "mirror_service_ids": [
+   "aip_gaia_tap"
+  ],
+  "absent_tables": [
+   "gaiadr4.hipparcos2_best_neighbour",
+   "gaiadr4.hipparcos2_neighbourhood"
+  ],
+  "schema_probe_adql": "SELECT t.schema_name, t.table_name, c.column_name FROM tap_schema.tables AS t JOIN tap_schema.columns AS c ON c.table_name = t.table_name WHERE t.schema_name = 'gaiadr4'",
+  "queries": [
+   {
+    "query_id": "bridge_forward",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.dr3_neighbourhood"
+    ],
+    "columns": [
+     "dr3_source_id",
+     "source_id",
+     "angular_distance",
+     "magnitude_difference",
+     "proper_motion_propagation",
+     "probable_match"
+    ],
+    "adql_template": "SELECT dr3_source_id, source_id, angular_distance, magnitude_difference, proper_motion_propagation, probable_match FROM gaiadr4.dr3_neighbourhood WHERE dr3_source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "bridge_reverse",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.dr3_neighbourhood"
+    ],
+    "columns": [
+     "dr3_source_id",
+     "source_id",
+     "angular_distance",
+     "magnitude_difference",
+     "proper_motion_propagation",
+     "probable_match"
+    ],
+    "adql_template": "SELECT dr3_source_id, source_id, angular_distance, magnitude_difference, proper_motion_propagation, probable_match FROM gaiadr4.dr3_neighbourhood WHERE source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "layers_by_id",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.all_source_astrometry",
+     "gaiadr4.gaia_source",
+     "gaiadr4.all_source_flags"
+    ],
+    "columns": [
+     "c_solution_id",
+     "c_source_id",
+     "c_designation",
+     "c_quality_flag",
+     "c_spurious_class",
+     "c_unreliable_astrometry",
+     "c_in_gaia_source",
+     "c_astro_pipeline",
+     "c_ref_epoch",
+     "c_ra",
+     "c_ra_error",
+     "c_dec",
+     "c_dec_error",
+     "c_parallax",
+     "c_parallax_error",
+     "c_parallax_over_error",
+     "c_pmra",
+     "c_pmra_error",
+     "c_pmdec",
+     "c_pmdec_error",
+     "c_pm",
+     "c_astrometric_params",
+     "c_tentative_parallax_bias",
+     "c_blended",
+     "c_astrometric_gof_al",
+     "c_astrometric_excess_noise",
+     "c_ruwe",
+     "c_duplicated_source",
+     "c_astrometric_duplicate_source_id",
+     "c_raw_g_mean_mag",
+     "g_solution_id",
+     "g_designation",
+     "g_source_id",
+     "g_winning_source_id_astro",
+     "g_astrometry_origin",
+     "g_unreliable_astrometry",
+     "g_ref_epoch",
+     "g_ra",
+     "g_ra_error",
+     "g_dec",
+     "g_dec_error",
+     "g_parallax",
+     "g_parallax_error",
+     "g_parallax_over_error",
+     "g_pm",
+     "g_pmra",
+     "g_pmra_error",
+     "g_pmdec",
+     "g_pmdec_error",
+     "g_astrometric_params",
+     "g_tentative_parallax_bias",
+     "g_blended",
+     "g_astrometric_gof_al",
+     "g_astrometric_excess_noise",
+     "g_ruwe",
+     "g_phot_g_mean_mag",
+     "g_bp_rp",
+     "f_source_id",
+     "f_in_gaia_source",
+     "f_non_single_star",
+     "f_sea_env_flag",
+     "f_has_epoch_astrometry"
+    ],
+    "adql_template": "SELECT a.solution_id AS c_solution_id, a.source_id AS c_source_id, a.designation AS c_designation, a.quality_flag AS c_quality_flag, a.spurious_class AS c_spurious_class, a.unreliable_astrometry AS c_unreliable_astrometry, a.in_gaia_source AS c_in_gaia_source, a.astro_pipeline AS c_astro_pipeline, a.ref_epoch AS c_ref_epoch, a.ra AS c_ra, a.ra_error AS c_ra_error, a.dec AS c_dec, a.dec_error AS c_dec_error, a.parallax AS c_parallax, a.parallax_error AS c_parallax_error, a.parallax_over_error AS c_parallax_over_error, a.pmra AS c_pmra, a.pmra_error AS c_pmra_error, a.pmdec AS c_pmdec, a.pmdec_error AS c_pmdec_error, a.pm AS c_pm, a.astrometric_params AS c_astrometric_params, a.tentative_parallax_bias AS c_tentative_parallax_bias, a.blended AS c_blended, a.astrometric_gof_al AS c_astrometric_gof_al, a.astrometric_excess_noise AS c_astrometric_excess_noise, a.ruwe AS c_ruwe, a.duplicated_source AS c_duplicated_source, a.astrometric_duplicate_source_id AS c_astrometric_duplicate_source_id, a.raw_g_mean_mag AS c_raw_g_mean_mag, g.solution_id AS g_solution_id, g.designation AS g_designation, g.source_id AS g_source_id, g.winning_source_id_astro AS g_winning_source_id_astro, g.astrometry_origin AS g_astrometry_origin, g.unreliable_astrometry AS g_unreliable_astrometry, g.ref_epoch AS g_ref_epoch, g.ra AS g_ra, g.ra_error AS g_ra_error, g.dec AS g_dec, g.dec_error AS g_dec_error, g.parallax AS g_parallax, g.parallax_error AS g_parallax_error, g.parallax_over_error AS g_parallax_over_error, g.pm AS g_pm, g.pmra AS g_pmra, g.pmra_error AS g_pmra_error, g.pmdec AS g_pmdec, g.pmdec_error AS g_pmdec_error, g.astrometric_params AS g_astrometric_params, g.tentative_parallax_bias AS g_tentative_parallax_bias, g.blended AS g_blended, g.astrometric_gof_al AS g_astrometric_gof_al, g.astrometric_excess_noise AS g_astrometric_excess_noise, g.ruwe AS g_ruwe, g.phot_g_mean_mag AS g_phot_g_mean_mag, g.bp_rp AS g_bp_rp, f.source_id AS f_source_id, f.in_gaia_source AS f_in_gaia_source, f.non_single_star AS f_non_single_star, f.sea_env_flag AS f_sea_env_flag, f.has_epoch_astrometry AS f_has_epoch_astrometry FROM gaiadr4.all_source_astrometry AS a LEFT JOIN gaiadr4.gaia_source AS g ON g.source_id = a.source_id LEFT JOIN gaiadr4.all_source_flags AS f ON f.source_id = a.source_id WHERE a.source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "layers_by_cone",
+    "kind": "by_cone",
+    "table_names": [
+     "gaiadr4.all_source_astrometry",
+     "gaiadr4.gaia_source",
+     "gaiadr4.all_source_flags"
+    ],
+    "columns": [
+     "c_solution_id",
+     "c_source_id",
+     "c_designation",
+     "c_quality_flag",
+     "c_spurious_class",
+     "c_unreliable_astrometry",
+     "c_in_gaia_source",
+     "c_astro_pipeline",
+     "c_ref_epoch",
+     "c_ra",
+     "c_ra_error",
+     "c_dec",
+     "c_dec_error",
+     "c_parallax",
+     "c_parallax_error",
+     "c_parallax_over_error",
+     "c_pmra",
+     "c_pmra_error",
+     "c_pmdec",
+     "c_pmdec_error",
+     "c_pm",
+     "c_astrometric_params",
+     "c_tentative_parallax_bias",
+     "c_blended",
+     "c_astrometric_gof_al",
+     "c_astrometric_excess_noise",
+     "c_ruwe",
+     "c_duplicated_source",
+     "c_astrometric_duplicate_source_id",
+     "c_raw_g_mean_mag",
+     "g_solution_id",
+     "g_designation",
+     "g_source_id",
+     "g_winning_source_id_astro",
+     "g_astrometry_origin",
+     "g_unreliable_astrometry",
+     "g_ref_epoch",
+     "g_ra",
+     "g_ra_error",
+     "g_dec",
+     "g_dec_error",
+     "g_parallax",
+     "g_parallax_error",
+     "g_parallax_over_error",
+     "g_pm",
+     "g_pmra",
+     "g_pmra_error",
+     "g_pmdec",
+     "g_pmdec_error",
+     "g_astrometric_params",
+     "g_tentative_parallax_bias",
+     "g_blended",
+     "g_astrometric_gof_al",
+     "g_astrometric_excess_noise",
+     "g_ruwe",
+     "g_phot_g_mean_mag",
+     "g_bp_rp",
+     "f_source_id",
+     "f_in_gaia_source",
+     "f_non_single_star",
+     "f_sea_env_flag",
+     "f_has_epoch_astrometry"
+    ],
+    "adql_template": "SELECT a.solution_id AS c_solution_id, a.source_id AS c_source_id, a.designation AS c_designation, a.quality_flag AS c_quality_flag, a.spurious_class AS c_spurious_class, a.unreliable_astrometry AS c_unreliable_astrometry, a.in_gaia_source AS c_in_gaia_source, a.astro_pipeline AS c_astro_pipeline, a.ref_epoch AS c_ref_epoch, a.ra AS c_ra, a.ra_error AS c_ra_error, a.dec AS c_dec, a.dec_error AS c_dec_error, a.parallax AS c_parallax, a.parallax_error AS c_parallax_error, a.parallax_over_error AS c_parallax_over_error, a.pmra AS c_pmra, a.pmra_error AS c_pmra_error, a.pmdec AS c_pmdec, a.pmdec_error AS c_pmdec_error, a.pm AS c_pm, a.astrometric_params AS c_astrometric_params, a.tentative_parallax_bias AS c_tentative_parallax_bias, a.blended AS c_blended, a.astrometric_gof_al AS c_astrometric_gof_al, a.astrometric_excess_noise AS c_astrometric_excess_noise, a.ruwe AS c_ruwe, a.duplicated_source AS c_duplicated_source, a.astrometric_duplicate_source_id AS c_astrometric_duplicate_source_id, a.raw_g_mean_mag AS c_raw_g_mean_mag, g.solution_id AS g_solution_id, g.designation AS g_designation, g.source_id AS g_source_id, g.winning_source_id_astro AS g_winning_source_id_astro, g.astrometry_origin AS g_astrometry_origin, g.unreliable_astrometry AS g_unreliable_astrometry, g.ref_epoch AS g_ref_epoch, g.ra AS g_ra, g.ra_error AS g_ra_error, g.dec AS g_dec, g.dec_error AS g_dec_error, g.parallax AS g_parallax, g.parallax_error AS g_parallax_error, g.parallax_over_error AS g_parallax_over_error, g.pm AS g_pm, g.pmra AS g_pmra, g.pmra_error AS g_pmra_error, g.pmdec AS g_pmdec, g.pmdec_error AS g_pmdec_error, g.astrometric_params AS g_astrometric_params, g.tentative_parallax_bias AS g_tentative_parallax_bias, g.blended AS g_blended, g.astrometric_gof_al AS g_astrometric_gof_al, g.astrometric_excess_noise AS g_astrometric_excess_noise, g.ruwe AS g_ruwe, g.phot_g_mean_mag AS g_phot_g_mean_mag, g.bp_rp AS g_bp_rp, f.source_id AS f_source_id, f.in_gaia_source AS f_in_gaia_source, f.non_single_star AS f_non_single_star, f.sea_env_flag AS f_sea_env_flag, f.has_epoch_astrometry AS f_has_epoch_astrometry FROM gaiadr4.all_source_astrometry AS a LEFT JOIN gaiadr4.gaia_source AS g ON g.source_id = a.source_id LEFT JOIN gaiadr4.all_source_flags AS f ON f.source_id = a.source_id WHERE {cone_predicate}",
+    "cone_term_template": "1 = CONTAINS(POINT('ICRS', a.ra, a.dec), CIRCLE('ICRS', {ra_deg}, {dec_deg}, {radius_deg}))"
+   },
+   {
+    "query_id": "bright_all",
+    "kind": "full_table",
+    "table_names": [
+     "gaiadr4.bright_source_astrometry"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "designation",
+     "ref_epoch",
+     "matched_source_id",
+     "ra",
+     "ra_error",
+     "dec",
+     "dec_error",
+     "parallax",
+     "parallax_error",
+     "parallax_over_error",
+     "pmra",
+     "pmra_error",
+     "pmdec",
+     "pmdec_error",
+     "pm",
+     "astrometric_params",
+     "ruwe"
+    ],
+    "adql_template": "SELECT solution_id, source_id, designation, ref_epoch, matched_source_id, ra, ra_error, dec, dec_error, parallax, parallax_error, parallax_over_error, pmra, pmra_error, pmdec, pmdec_error, pm, astrometric_params, ruwe FROM gaiadr4.bright_source_astrometry",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "nss_acceleration_astro",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.nss_acceleration_astro"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "solution_type",
+     "parallax",
+     "parallax_error",
+     "ruwe",
+     "tuwe",
+     "significance",
+     "gof",
+     "flags"
+    ],
+    "adql_template": "SELECT solution_id, source_id, solution_type, parallax, parallax_error, ruwe, tuwe, significance, gof, flags FROM gaiadr4.nss_acceleration_astro WHERE source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "nss_two_body_orbit",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.nss_two_body_orbit"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "solution_type",
+     "original_solution_types",
+     "subtype",
+     "parallax",
+     "parallax_error",
+     "period",
+     "eccentricity",
+     "semi_major_axis",
+     "significance",
+     "gof",
+     "tuwe",
+     "flags"
+    ],
+    "adql_template": "SELECT solution_id, source_id, solution_type, original_solution_types, subtype, parallax, parallax_error, period, eccentricity, semi_major_axis, significance, gof, tuwe, flags FROM gaiadr4.nss_two_body_orbit WHERE source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "nss_multiple_orbits",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.nss_multiple_orbits"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "solution_type",
+     "subtype",
+     "parallax",
+     "parallax_error",
+     "period",
+     "period2",
+     "significance",
+     "gof",
+     "tuwe",
+     "flags"
+    ],
+    "adql_template": "SELECT solution_id, source_id, solution_type, subtype, parallax, parallax_error, period, period2, significance, gof, tuwe, flags FROM gaiadr4.nss_multiple_orbits WHERE source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "nss_vim_fl",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.nss_vim_fl"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "solution_type",
+     "parallax",
+     "parallax_error",
+     "significance",
+     "gof",
+     "tuwe",
+     "flags"
+    ],
+    "adql_template": "SELECT solution_id, source_id, solution_type, parallax, parallax_error, significance, gof, tuwe, flags FROM gaiadr4.nss_vim_fl WHERE source_id IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "nss_resolved_pair",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.nss_resolved_pair"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "source_id_secondary",
+     "solution_type",
+     "parallax",
+     "parallax_error",
+     "separation",
+     "separation_au",
+     "tuwe_primary",
+     "tuwe_secondary",
+     "flags"
+    ],
+    "adql_template": "SELECT solution_id, source_id, source_id_secondary, solution_type, parallax, parallax_error, separation, separation_au, tuwe_primary, tuwe_secondary, flags FROM gaiadr4.nss_resolved_pair WHERE source_id IN ({id_list}) OR source_id_secondary IN ({id_list})",
+    "cone_term_template": null
+   },
+   {
+    "query_id": "nss_multiplicity",
+    "kind": "by_id",
+    "table_names": [
+     "gaiadr4.nss_multiplicity"
+    ],
+    "columns": [
+     "solution_id",
+     "source_id",
+     "number_of_pairs",
+     "related_sources"
+    ],
+    "adql_template": "SELECT solution_id, source_id, number_of_pairs, related_sources FROM gaiadr4.nss_multiplicity WHERE source_id IN ({id_list})",
+    "cone_term_template": null
+   }
+  ],
+  "rules": {
+   "rule_version": "gaia-dr4-bl692-audit-v1",
+   "target_epoch": "J2000.0",
+   "match_radius_arcsec": 3.0,
+   "cone_radius_arcsec": 60.0,
+   "escalated_cone_radius_arcsec": 180.0,
+   "candidate_record_radius_arcsec": 10.0,
+   "magnitude_tolerance_mag": 4.0,
+   "bright_vmag": 4.5,
+   "min_parallax_snr": 5.0,
+   "major_eirp_ratio": 2.0,
+   "hip1692_class_eirp_ratio": 10.0,
+   "min_position_controls": 400,
+   "min_position_control_recovery": 0.9,
+   "min_established_identities": 554,
+   "min_evaluable_dr3_baseline": 414
+  },
+  "sentinels": [
+   {
+    "target_name": "HIP 1692",
+    "role": "dr3_distance_reference",
+    "dr3_source_id": "2430036837596487424"
+   },
+   {
+    "target_name": "HIP 34104",
+    "role": "two_parameter_dr3",
+    "dr3_source_id": "3046530292874936448"
+   },
+   {
+    "target_name": "HIP 77349",
+    "role": "two_parameter_dr3",
+    "dr3_source_id": "6268621389764361344"
+   },
+   {
+    "target_name": "HIP 14669",
+    "role": "dr3_id_legacy_fallback",
+    "dr3_source_id": null
+   },
+   {
+    "target_name": "HIP 28614",
+    "role": "dr3_id_legacy_fallback",
+    "dr3_source_id": null
+   },
+   {
+    "target_name": "HIP 36850",
+    "role": "dr3_id_legacy_fallback",
+    "dr3_source_id": null
+   },
+   {
+    "target_name": "HIP 76603",
+    "role": "dr3_id_legacy_fallback",
+    "dr3_source_id": null
+   },
+   {
+    "target_name": "HIP 77052",
+    "role": "dr3_id_legacy_fallback",
+    "dr3_source_id": null
+   }
+  ],
+  "transport": {
+   "protocol": "tap_async_uws",
+   "id_batch_size": 100,
+   "pos_batch_size": 20,
+   "max_rows_per_query": 25000,
+   "min_request_interval_s": 1.5,
+   "max_retries": 2,
+   "breaker_threshold": 3,
+   "max_in_flight_per_endpoint": 1
+  },
+  "output_path": "data/catalogs/bl_692_gaia_dr4_overlay.json",
+  "output_data_tier": "reproduced_archive",
+  "output_max_bytes": 4999999
+ }
+}

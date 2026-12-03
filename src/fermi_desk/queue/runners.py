@@ -33,7 +33,7 @@ from fermi_desk.inference.ir_drilldown import LEGACY, MEASURED, registration_flo
 from fermi_desk.intake import mission_math
 from fermi_desk.models import hephaistos, radio
 from fermi_desk.models.expansion import C_KPC_PER_GYR
-from fermi_desk.registry import FactorGraph, load_large_n
+from fermi_desk.registry import FactorGraph, load_gaia_dr4_overlay, load_large_n
 from fermi_desk.schemas import ParameterRegistry
 
 LOCAL_VALIDITY_KPC = 8.0
@@ -205,6 +205,7 @@ def run_hephaistos_blend_recovery_grid(graph: FactorGraph, p: Mapping, seed: int
 
 PRIOR_GRID_JOB_ID = "finite_disk_prior_sensitivity_grid"
 CROWDING_JOB_ID = "wise_low_latitude_crowding_boundary"
+GAIA_DR4_AUDIT_JOB_ID = "gaia_dr4_bl692_astrometric_audit"
 
 
 def graph_with_lookback_prior(graph: FactorGraph, bounds_gyr: tuple[float, float]) -> FactorGraph:
@@ -710,9 +711,29 @@ def control_fields_evidence(graph: FactorGraph, p: Mapping) -> dict | None:
     }
 
 
+def gaia_dr4_audit_completion(graph: FactorGraph) -> dict | None:
+    """Verified completion record of the Gaia DR4 audit, or None until its overlay is pinned.
+
+    Like the other Tier-1 jobs it is completed by its promoted, SHA-256-pinned artifact:
+    loading it re-runs the pin / strict schema / 692-target / offline-recomputation check.
+    The audit draws nothing at random, so no seed is recorded.
+    """
+    overlay = load_gaia_dr4_overlay(graph)
+    if overlay is None:
+        return None
+    return {
+        "output_sha256": overlay.file_sha256,
+        "output_path": overlay.path,
+        "code_git_sha": overlay.record.code_git_sha,
+        "completed_at": overlay.record.assembled_at_utc,
+        "rng_seed": None,
+    }
+
+
 ARCHIVAL_COMPLETIONS: dict[str, Callable[[FactorGraph], dict | None]] = {
     BACKGROUND_JOB_ID: background_extension_completion,
     CONTROL_FIELDS_JOB_ID: control_fields_completion,
+    GAIA_DR4_AUDIT_JOB_ID: gaia_dr4_audit_completion,
 }
 
 
@@ -742,7 +763,29 @@ def eig_control_fields(graph: FactorGraph, p: Mapping) -> eig.EIGResult:
     )
 
 
+def eig_astrometric_audit(graph: FactorGraph, p: Mapping) -> eig.EIGResult:
+    """No bits are claimed for the Gaia DR4 astrometric audit.
+
+    The registry holds no prior over how Gaia DR4 parallaxes differ from DR3 ones and no
+    likelihood links a distance revision to a hypothesis, so there is no registered
+    I(H; outcome) to evaluate. Inventing a prior to get a number would be a fabricated
+    prediction; the audit's value is the distance audit itself.
+    """
+    return eig.EIGResult(
+        bits=0.0,
+        prior={"type": "none"},
+        basis=(
+            "Astrometric audit of a fixed target list: no prior over DR3 -> DR4 parallax "
+            "revisions is registered and no hypothesis likelihood reads the overlay, so no "
+            "expected information is claimed (0 bits by construction, not a forecast that "
+            "nothing will change)"
+        ),
+        details={"n_targets": int(p["n_targets"]), "survey": p["survey"]},
+    )
+
+
 ARCHIVAL_EIG: dict[str, Callable[[FactorGraph, Mapping], eig.EIGResult]] = {
+    GAIA_DR4_AUDIT_JOB_ID: eig_astrometric_audit,
     "wlodarczyk_sroka_288k_background_extension": eig_background_extension,
     "wise_independent_control_fields": eig_control_fields,
     # v0.3 Mission 2 measures the same screen's false-positive count on low-latitude

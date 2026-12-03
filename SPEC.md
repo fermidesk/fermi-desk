@@ -1201,6 +1201,89 @@ failed attempts and then sends nothing. Raw replies and FITS cutouts stay in a g
 cache under `data/cache/` with a SHA-256 manifest, bound to one (spec, assignment, role).
 The live modes were not exercised against the archives in v0.3.0d.
 
+**`v0.3.0e-prep` additions (proposed; Pilot Mission 3, Part A; offline only).** Mission
+`gaia_dr4_bl692_astrometric_audit` (`data/missions/`, spec SHA-256 `c33e24367b000e45...`)
+asks whether the distances of the 692 Breakthrough Listen primaries survive Gaia DR4. It is
+the first **fixed-catalog** mission: a Tier-1 archival job in the **Methods Lane**.
+
+- *Schema.* `Phase0MissionSpec` gains one optional block, `fixed_catalog`
+  (`catalog_input_id`, `n_targets`, SHA-256 `pinned_inputs`, `primary_service_id`,
+  `mirror_service_ids`, `absent_tables`, `schema_probe_adql`, `queries`, `rules`,
+  `sentinels`, `transport`, `output_path`, `output_data_tier`, `output_max_bytes`). A spec
+  that carries it
+  must be `tier: 1_archival` and `lane: methods` with `sky_mask: null`, `max_cones: 0` and
+  `adql_template: null`; it has no witnessed assignment (`assignment_status:
+  not_applicable`), `fermi-desk intake stamp-assignment` refuses it, `fermi-desk queue claim`
+  explains that there is nothing to claim, and its typed `cli_steps` hold the `show` step
+  only. Every rule for a spec without the block (every `lane: data` mission) is unchanged.
+  Each query is `by_id`, `by_cone` or `full_table`; `TOP` is refused; its `table_names` must
+  be exactly the tables after `FROM` / `JOIN` and all of them pinned on the primary service.
+  `sentinels` pre-registers the targets the audit reports by name, each with a role
+  (`dr3_distance_reference`, `two_parameter_dr3`, `dr3_id_legacy_fallback`) and, for the
+  first two roles, its Gaia DR3 id as a decimal string. This mission freezes eight: HIP 1692
+  (reference), HIP 34104 and HIP 77349 (two-parameter DR3 primaries; the spec supplies the
+  DR3 ids the locked catalog does not carry) and the five DR3-id legacy-fallback rows
+  HIP 14669, 28614, 36850, 76603 and 77052. They are spec data on purpose: no target name
+  appears in `models/` (Law 2, `test_no_hypothesis_specific_branches_in_kernels`), the kernel
+  takes them as an input, checks each against the locked catalog row and applies the same
+  rules to every target.
+- *Kernel* (`models/gaia_dr4_audit.py`, rule version `gaia-dr4-bl692-audit-v1`; pure, no
+  file or network access). Identity ladder: **A**, the `gaiadr4.dr3_neighbourhood` bridge for
+  the 524 Gaia DR3 ids (522 from the locked catalog plus the two two-parameter DR3
+  primaries the spec's `sentinels` supply), every edge kept, `angular_distance` read as **mas**, topology named
+  (`one_to_one`, `split`, `merge`, `split_and_merge`, `disappeared`), exactly one
+  `probable_match` edge required; **B**, for a target Stage A did not resolve, every DR4
+  source of a 60 arcsec cone (180 arcsec once more if unmatched) back-propagated from its own
+  `ref_epoch` to J2000.0 by proper motion and matched within 3 arcsec and 4 mag of the
+  catalog `V`; **C**, `gaiadr4.bright_source_astrometry` by id link, or by position for
+  `V <= 4.5`. An ambiguity is reported, never resolved by a later stage. The 14 pinned
+  pointing corrections (ruling `v0.2.1-R5`) are applied in memory before any match. Distance:
+  `1000 / parallax` when `parallax > 0` and the unrounded `parallax / parallax_error >= 5`,
+  otherwise the pinned legacy distance (`legacy_fallback`); the basis layer is declared by
+  row presence (consolidated `gaia_source`, else core `all_source_astrometry`, else bright);
+  `tentative_parallax_bias` only feeds a separate sensitivity column. EIRP ratio
+  `(d_DR4 / d_baseline)^2`; a major shift is a ratio `>= 2` or `<= 1/2`, a HIP 1692-class
+  jump `>= 10` or `<= 1/10`. `outcome_class`: `unchanged`, `measurement_shift`,
+  `model_change_nss`, `origin_change_consolidated_vs_core`, `first_gaia_parallax`,
+  `no_usable_parallax`, `ambiguous_match`, `unmatched`. Decision rule: `inconclusive` if
+  fewer than 400 Stage A identities, or fewer than 90% of them, lie within 3 arcsec of the
+  catalog position at J2000.0 (the known-identity position control; nothing is injected);
+  `underpowered` below 554 established identities or 414 evaluable DR3-parallax baselines;
+  otherwise `qualified_null` with no major shift among them and `qualified_failed_screen`
+  with at least one. Every 64-bit identifier is an exact decimal string from the VOTable
+  cell to the overlay; an `int` or `float` id is a schema error.
+- *Overlay* (`GaiaDr4Bl692OverlayFile`, `data/catalogs/bl_692_gaia_dr4_overlay.json`,
+  `reproduced_archive`; **not written in this milestone**). A non-destructive overlay pinned
+  on the survey by `gaia_dr4_overlay_path` / `gaia_dr4_overlay_sha256`. `fermi-desk validate`
+  row `gaia_dr4_overlay_promotion` passes with a note while no survey pins it and otherwise
+  enforces: SHA-256, strict schema, a clean 40-hex `code_git_sha`, 692 distinct targets in
+  catalog order, every query batch `ok` under ruling `v0.3.0-P4` with
+  `maxrec == count_star + 1`, per-target inputs equal to the locked catalog row (with the 14
+  corrections), and a full offline recomputation of every derived value and of
+  `content_sha256` from the stored per-target inputs. No likelihood reads the overlay.
+- *Runner* (`scripts/run_gaia_dr4_bl692_audit.py`, the job's `archival_script`; `/api/queue`
+  offers `--dry-run` only). Modes `--dry-run`, `--fetch [--max-batches N]`,
+  `--verify-mirror --candidate <path>`, `--promote-from <path>`. Every query is one
+  asynchronous TAP job (`POST /async` with `PHASE=RUN`, poll `/phase`, `GET
+  /results/result`, `DELETE`), one job at a time per endpoint, after a `COUNT(*)` of the same
+  `FROM` / `WHERE`, with `MAXREC = COUNT(*) + 1` and never `TOP`; batches of at most 100 ids
+  or 20 cones, bisected above 25,000 rows or on a job timeout; at least 1.5 s between
+  requests, at most 2 retries with seeded jitter honouring `Retry-After` on 429 / 5xx, none
+  on another 4xx, and a breaker after 3 consecutive failed batches. A schema probe of
+  `TAP_SCHEMA` runs first and stops the run if a pinned table or column is not published.
+  Primary `esa_gaia_tap`, mirror `aip_gaia_tap`; an ESA login is taken only from
+  `GAIA_ARCHIVE_USER` / `GAIA_ARCHIVE_PASSWORD` and recorded only as `authenticated`.
+  `--promote-from` refuses a dirty or unknown commit, anything but 692 distinct targets, a
+  failed batch, any `OVERFLOW`, more than the spec's `output_max_bytes` (4,999,999), and a
+  document that fails the offline recomputation; it prints the SHA-256 pin and edits no
+  survey file.
+- *Queue.* A ninth built-in job (Tier-1, `mission: true`). Its EIG is registered as 0 bits
+  with an explicit basis: no prior over DR3 to DR4 parallax revisions exists in the registry.
+
+No live query was sent in `v0.3.0e-prep`: the dry run and every test use a seeded in-memory
+`synthetic_proxy` TAP service that answers the exact frozen ADQL. The live fetch, the mirror
+verification, the promotion and any UI wiring belong to Part B.
+
 ---
 
 ## 5. Three-Vertical Roadmap & Launch Gate

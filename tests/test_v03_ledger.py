@@ -548,7 +548,7 @@ def test_rebuild_writes_a_matching_board_and_queue_from_one_snapshot(desk, submi
     assert job["evidence_status"] == "offline_replayed" and job["lane"] == "data"
     store = JobStore(queue_path, read_only=True)
     row = store.get(PRIOR_GRID_JOB)
-    assert len(store.list()) == 8
+    assert len(store.list()) == 9  # v0.3.0e-prep: + gaia_dr4_bl692_astrometric_audit
     store.close()
     assert row["status"] == "completed" and row["rng_seed"] == 42
     assert row["output_sha256"] == submitted.payload["output_sha256"]
@@ -565,9 +565,11 @@ def test_rebuild_writes_a_matching_board_and_queue_from_one_snapshot(desk, submi
     assert record["output_sha256"] == submitted.payload["output_sha256"]
     assert record["referenced_by"] == []
     assert board["counts"] == {
-        "missions": 3,  # the fast Mission 1, the real Mission 2 spec, the synthetic Tier-1
+        # The fast Mission 1, the real Mission 2 spec, the synthetic Tier-1 and, since
+        # v0.3.0e-prep, the Methods-Lane Gaia DR4 audit (3 -> 4 missions, 8 -> 9 jobs).
+        "missions": 4,
         "missions_completed": 1,
-        "jobs": 8,
+        "jobs": 9,
         "jobs_completed": 3,  # the two artifact-completed Tier-1 jobs and Mission 1
         "ledger_records": 1,
         "ledger_records_active": 1,
@@ -892,7 +894,8 @@ def test_api_queue_keeps_every_legacy_key_and_adds_the_typed_contract(api, desk,
     assert doc["schema_version"] == "fermi-desk/v0.3/p1/queue/1"
     assert doc["contract_source"] == "live" and doc["generated_at_utc"] is None
     assert doc["as_of_commit"] == git(desk, "rev-parse", "HEAD")
-    assert len(doc["tier1_archival"]) == 3 and len(doc["tier0_compute"]) == 5
+    # v0.3.0e-prep: + the Tier-1 Methods-Lane Gaia DR4 audit (3 -> 4 archival jobs).
+    assert len(doc["tier1_archival"]) == 4 and len(doc["tier0_compute"]) == 5
     for job in doc["tier1_archival"]:
         assert set(job) == LEGACY_T1_KEYS | TYPED_KEYS, job["job_id"]
         assert set(job["commands"]) == {"claim", "script", "report"}
@@ -951,9 +954,10 @@ def test_api_board_is_assembled_in_memory_when_read_write_and_writes_nothing(api
     assert {m["job_id"] for m in doc["missions"]} == {
         PRIOR_GRID_JOB,
         CROWDING_JOB,
+        "gaia_dr4_bl692_astrometric_audit",  # v0.3.0e-prep: Pilot Mission 3 (Methods Lane)
         "synthetic_cone_mission",
     }
-    assert len(doc["jobs"]) == 8 and len(doc["ledger"]) == 1
+    assert len(doc["jobs"]) == 9 and len(doc["ledger"]) == 1
     assert sorted(str(p.relative_to(tmp)) for p in tmp.rglob("*")) == before  # no board written
     assert not (tmp / "board.json").exists()
 

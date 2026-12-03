@@ -230,6 +230,33 @@ JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
         ),
         mission=True,
     ),
+    JobDefinition(
+        job_id=runners.GAIA_DR4_AUDIT_JOB_ID,
+        tier="1_archival",
+        title=(
+            "Gaia DR4 astrometric audit of the 692 Breakthrough Listen primaries "
+            "(identity, parallax distance and EIRP ratio against the locked baseline)"
+        ),
+        target_module="fermi_desk.models.gaia_dr4_audit",
+        # `fermi-desk validate` checks both values against the frozen spec.
+        parameters={"survey": "bl_enriquez_2017_692", "n_targets": 692},
+        est_cpu_seconds=1800.0,
+        est_reviewer_minutes=180.0,
+        source="SPEC.md Sec. 4.6 (v0.3.0e-prep, Pilot Mission 3; data/missions/)",
+        # The opt-in runner. `--dry-run` is offline; `--fetch`, `--verify-mirror` and
+        # `--promote-from` are run by a maintainer. The queue itself never runs it.
+        archival_script="scripts/run_gaia_dr4_bl692_audit.py",
+        notes=(
+            "Tier-1 Methods-Lane audit of a fixed locked catalog: no cone is drawn, so there "
+            "is no witnessed assignment (assignment_status not_applicable), no claim and no "
+            "Data-Lane record. Completed only by a promoted, SHA-256-pinned overlay "
+            "(data/catalogs/bl_692_gaia_dr4_overlay.json), which does not exist yet. "
+            "expected_eig_bits = 0 because no prior over DR3 -> DR4 parallax revisions is "
+            "registered; it is not a forecast that nothing changes. est_cpu_seconds is a "
+            "planning estimate of the rate-limited fetch, not a measured run."
+        ),
+        mission=True,
+    ),
 )
 
 SCHEMA = """

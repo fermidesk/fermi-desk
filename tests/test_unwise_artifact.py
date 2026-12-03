@@ -240,8 +240,9 @@ def test_validate_reverifies_the_promotion_end_to_end():
         assert needle in row.detail, needle
     assert all(r.ok for r in res.values()), [r.name for r in res.values() if not r.ok]
     # v0.2.3: 43 with large_n_wise_promotion. v0.3.0c: + citation:CITATION.cff,
-    # mission_registry, the two pilot missions and ledger.
-    assert len(res) == 48
+    # mission_registry, the two pilot missions and ledger. v0.3.0e-prep: +
+    # gaia_dr4_overlay_promotion and mission:gaia_dr4_bl692_astrometric_audit.
+    assert len(res) == 50
 
 
 def test_summary_reports_the_promoted_measurement_verbatim(gate, raw):

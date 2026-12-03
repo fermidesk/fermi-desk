@@ -47,7 +47,7 @@ from urllib.parse import quote
 
 from pydantic import ValidationError
 
-from fermi_desk.errors import FermiDeskError, LedgerIntegrityError
+from fermi_desk.errors import FermiDeskError, LedgerIntegrityError, MissionRegistryError
 from fermi_desk.intake.json_guard import validate_guarded_model
 from fermi_desk.intake.missions import Mission, load_missions
 from fermi_desk.intake.paths import LEDGER_ROOT, MAX_FILE_BYTES_EXCLUSIVE
@@ -405,10 +405,12 @@ def cli_step(
 
 def cli_steps(job_id: str, tier: str, mission: Mission | None, seed: int = 42) -> list[dict]:
     """The ordered contributor loop of a job (docs/V0_3_SPEC.md Section 3.5)."""
-    steps = [
-        cli_step("show", ("queue", "show"), {"job_id": job_id}),
-        cli_step("claim", ("queue", "claim"), {"job_id": job_id}, ("by",)),
-    ]
+    steps = [cli_step("show", ("queue", "show"), {"job_id": job_id})]
+    if mission is not None and mission.is_fixed_catalog:
+        # A Methods-Lane audit of a fixed catalog: nothing is drawn, so nothing is claimed;
+        # it is run by a maintainer with the job's opt-in script.
+        return steps
+    steps.append(cli_step("claim", ("queue", "claim"), {"job_id": job_id}, ("by",)))
     if tier == "0_compute":
         if mission is not None and mission.spec.compute_grid is not None:
             seed = mission.spec.compute_grid.engine.seed
@@ -480,6 +482,10 @@ def claim_request(mission: Mission, operator: str) -> dict[str, Any]:
     It names what is being claimed; it grants nothing. A maintainer answers the first
     eligible request on the issue with a grant (docs/V0_3_SPEC.md Section 6).
     """
+    if mission.assignment is None:
+        raise MissionRegistryError(
+            f"{mission.job_id} has no witnessed assignment: there are no drawn cones to claim"
+        )
     fields = issue_fields(mission.job_id, mission)
     body = "\n".join(
         [

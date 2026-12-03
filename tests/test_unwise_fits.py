@@ -1107,8 +1107,9 @@ def test_validate_reports_not_promoted_yet_while_unpinned(data_copy):
     assert all(r.ok for r in res.values()), [r for r in res.values() if not r.ok]
     # v0.2.3: 43 with large_n_wise_promotion. v0.3.0c: + citation:CITATION.cff,
     # mission_registry, the Tier-0 pilot mission and ledger (the Tier-1 mission is
-    # absent from this pre-promotion tree, see _unpin).
-    assert len(res) == 47
+    # absent from this pre-promotion tree, see _unpin). v0.3.0e-prep: + the Gaia DR4 audit
+    # mission row and gaia_dr4_overlay_promotion (47 -> 49).
+    assert len(res) == 49
 
 
 def test_survey_pin_fields_are_optional_and_checked(data_copy):

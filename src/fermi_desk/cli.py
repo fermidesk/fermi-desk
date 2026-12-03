@@ -2303,6 +2303,17 @@ def _print_claim_request(mission, operator: str) -> None:
 
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", operator) is None:
         raise typer.BadParameter("--by must be a GitHub login for a Tier-1 claim request")
+    if mission.is_fixed_catalog:
+        console.print(
+            escape(
+                f"{mission.job_id} is a Methods-Lane audit of a fixed catalog "
+                f"({mission.spec.fixed_catalog.n_targets} targets): no cones are drawn, so "
+                "there is nothing to claim and no Data-Lane record to submit. It is run by a "
+                "maintainer with the job's opt-in script (see `fermi-desk queue list`); "
+                "propose a change to it through an issue and methods review."
+            )
+        )
+        raise typer.Exit(code=1)
     if mission.assignment is None:
         console.print(
             escape(
@@ -2416,6 +2427,27 @@ def queue_show(
                 ("assignment_id", mission.assignment.assignment_id),
                 ("drand round", str(mission.assignment.drand_round)),
                 ("drawn cones", ", ".join(mission.assigned_cones)),
+            ]
+        elif mission.is_fixed_catalog:
+            fixed = spec.fixed_catalog
+            rows += [
+                (
+                    "assignment",
+                    f"not applicable: fixed catalog of {fixed.n_targets} targets "
+                    f"({fixed.catalog_input_id}); no cone is drawn",
+                ),
+                (
+                    "pinned inputs",
+                    "; ".join(f"{i.path} sha256 {i.sha256[:16]}..." for i in fixed.pinned_inputs),
+                ),
+                (
+                    "archive",
+                    f"{len(spec.pinned_tables)} pinned tables, {len(fixed.queries)} frozen ADQL "
+                    f"templates; primary {fixed.primary_service_id}, mirrors "
+                    f"{', '.join(fixed.mirror_service_ids) or 'none'}; reference epoch "
+                    f"{spec.epoch}",
+                ),
+                ("output (once promoted)", f"{fixed.output_path} ({fixed.output_data_tier})"),
             ]
         elif mission.tier == "1_archival":
             rows.append(

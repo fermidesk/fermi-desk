@@ -10,7 +10,7 @@ Each check returns a one-line detail and raises a ``FermiDeskError`` on failure,
 - the pilot missions keep their own invariants (the queue job that runs Mission 1 takes
   its parameters from the spec; Mission 2's candidate pool is the canonical construction
   and its baseline, floor and injection-control PSF are the numbers of the pinned
-  artifacts);
+  artifacts; Mission 3's frozen rules, tables, columns and inputs are the audit kernel's);
 - the committed ``ledger/`` is internally consistent.
 
 Imported lazily by ``run_validation``: nothing here is loaded by ``compare`` or
@@ -32,14 +32,16 @@ from fermi_desk.intake.missions import (
     list_mission_ids,
     load_mission,
 )
-from fermi_desk.models import wise_low_latitude
+from fermi_desk.models import gaia_dr4_audit, wise_low_latitude
 from fermi_desk.queue import runners
 from fermi_desk.queue.store import JOB_DEFINITIONS, job_parameters
 from fermi_desk.registry import (
     FactorGraph,
+    gaia_dr4_sentinels,
     gate1_prior_patches,
     large_n_prior_patches,
     load_fits_gate2,
+    load_gaia_dr4_audit_inputs,
     load_large_n,
     load_sigma_sys_calibration,
     load_unwise_gate,
@@ -195,9 +197,115 @@ def check_crowding_boundary(graph: FactorGraph, mission: Mission) -> str:
     )
 
 
+def check_gaia_dr4_audit(graph: FactorGraph, mission: Mission) -> str:
+    """Pilot Mission 3: the frozen spec and the audit kernel are one thing.
+
+    A fixed-catalog Methods-Lane audit: no cone pool, no assignment. Every number the spec
+    freezes is the kernel's own, every template returns exactly the columns the kernel
+    reads, and the two pinned inputs are the files the kernel names.
+    """
+    spec, fixed = mission.spec, mission.spec.fixed_catalog
+    kernel = gaia_dr4_audit
+    _require(
+        fixed is not None and spec.tier == "1_archival" and spec.lane == "methods",
+        "the spec is not a Tier-1 Methods-Lane fixed-catalog audit",
+    )
+    _require(
+        mission.assignment is None and mission.assignment_status == "not_applicable",
+        "a fixed-catalog audit has no witnessed assignment",
+    )
+    _require(
+        fixed.rules.model_dump(mode="json") == kernel.frozen_rules(),
+        f"fixed_catalog.rules are not the frozen rules of {kernel.RULE_VERSION}",
+    )
+    _require(
+        spec.epoch == f"J{kernel.DR4_REFERENCE_EPOCH.to_value(u.yr):.1f}"
+        and spec.coordinate_frame == "icrs",
+        "the spec's reference epoch is not the Gaia DR4 reference epoch",
+    )
+    _require(
+        [t.table_name for t in spec.pinned_tables] == list(kernel.PINNED_TABLES)
+        and {t.release_tag for t in spec.pinned_tables} == {kernel.RELEASE},
+        "pinned_tables are not the audit's gaiadr4 tables",
+    )
+    _require(
+        tuple(fixed.absent_tables) == kernel.ABSENT_HIPPARCOS2_TABLES,
+        "absent_tables are not the Hipparcos-2 tables gaiadr4 does not publish",
+    )
+    queries = {query.query_id: query for query in fixed.queries}
+    _require(
+        set(queries) == set(kernel.QUERY_COLUMNS),
+        "fixed_catalog.queries are not the audit's queries: "
+        f"{sorted(set(queries) ^ set(kernel.QUERY_COLUMNS))}",
+    )
+    for query_id, columns in kernel.QUERY_COLUMNS.items():
+        _require(
+            tuple(queries[query_id].columns) == columns,
+            f"query {query_id} does not return the columns the kernel reads",
+        )
+    pair = queries[kernel.NSS_QUERY_IDS["gaiadr4.nss_resolved_pair"]].adql_template
+    _require(
+        "source_id IN ({id_list})" in pair and "source_id_secondary IN ({id_list})" in pair,
+        "nss_resolved_pair must be queried on both source_id and source_id_secondary",
+    )
+    _require(
+        all(column in fixed.schema_probe_adql for column in kernel.SCHEMA_PROBE_COLUMNS),
+        "schema_probe_adql does not return schema_name, table_name and column_name",
+    )
+    _require(
+        (fixed.primary_service_id, tuple(fixed.mirror_service_ids))
+        == (kernel.PRIMARY_SERVICE_ID, (kernel.MIRROR_SERVICE_ID,))
+        and fixed.output_path == kernel.OUTPUT_PATH,
+        "the services or the output path are not the audit's",
+    )
+    pins = {(item.path, item.sha256) for item in fixed.pinned_inputs}
+    _require(
+        pins
+        == {
+            (kernel.LOCKED_CATALOG_PATH, kernel.LOCKED_CATALOG_SHA256),
+            (kernel.POINTING_OVERLAY_PATH, kernel.POINTING_OVERLAY_SHA256),
+        },
+        "pinned_inputs are not the locked catalog and the pinned pointing overlay",
+    )
+    rules, criteria = spec.recovery_control_rules, spec.qualified_null_criteria
+    _require(
+        (rules.min_controls_injected, rules.min_control_recovery_rate)
+        == (kernel.MIN_POSITION_CONTROLS, kernel.MIN_POSITION_CONTROL_RECOVERY)
+        and (criteria.min_n_unmasked, criteria.min_n_effective)
+        == (kernel.MIN_ESTABLISHED_IDENTITIES, kernel.MIN_EVALUABLE_DR3_BASELINE),
+        "the control and qualified-null thresholds are not the kernel's decision rule",
+    )
+    # The spec's sentinels are checked against the locked catalog row by row here.
+    inputs = load_gaia_dr4_audit_inputs(graph, gaia_dr4_sentinels(fixed))
+    n_supplied = sum(t.bridge_id_origin == "known_two_parameter_dr3" for t in inputs.targets)
+    _require(
+        n_supplied == sum(s.role == kernel.ROLE_TWO_PARAMETER for s in fixed.sentinels),
+        "a two-parameter sentinel does not supply the bridge id of its target",
+    )
+    job = _job(mission.job_id)
+    _require(job.tier == "1_archival", "the queue job is not Tier-1")
+    _require(
+        job.parameters == {"survey": inputs.survey_id, "n_targets": fixed.n_targets}
+        and fixed.n_targets == len(inputs.targets) == kernel.N_TARGETS,
+        "the queue job's survey and n_targets are not the audited catalog's",
+    )
+    n_bridge = sum(t.bridge_dr3_source_id is not None for t in inputs.targets)
+    return (
+        f"fixed catalog of {fixed.n_targets} targets ({kernel.RULE_VERSION}): "
+        f"{n_bridge} bridge by Gaia DR3 id, {fixed.n_targets - n_bridge} by position, "
+        f"{inputs.n_corrections} pointing corrections applied in memory; "
+        f"{len(fixed.sentinels)} pre-registered sentinels fit the locked catalog; "
+        f"{len(spec.pinned_tables)} {kernel.RELEASE} tables and {len(queries)} ADQL templates "
+        f"return exactly the kernel's columns; rules, control and decision thresholds match "
+        f"the kernel; primary {fixed.primary_service_id}, mirror "
+        f"{', '.join(fixed.mirror_service_ids)}; no sky draw"
+    )
+
+
 MISSION_INVARIANTS: dict[str, Callable[[FactorGraph, Mission], str]] = {
     runners.PRIOR_GRID_JOB_ID: check_prior_grid,
     runners.CROWDING_JOB_ID: check_crowding_boundary,
+    runners.GAIA_DR4_AUDIT_JOB_ID: check_gaia_dr4_audit,
 }
 
 

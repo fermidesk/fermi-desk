@@ -587,6 +587,231 @@ class ImageCentroidProtocol(_Strict):
         return self
 
 
+# ------------------------- Tier-1 fixed-catalog Methods-Lane audit (v0.3.0e-prep)
+FIXED_QUERY_KINDS = ("by_id", "by_cone", "full_table")
+FIXED_QUERY_PLACEHOLDER = {"by_id": "{id_list}", "by_cone": "{cone_predicate}", "full_table": None}
+FixedQueryKind = Literal["by_id", "by_cone", "full_table"]
+_TOP_RE = re.compile(r"\bTOP\b", re.IGNORECASE)
+_FROM_TABLE_RE = re.compile(r"\b(?:FROM|JOIN)\s+([a-z][a-z0-9_]{0,63}\.[a-z][a-z0-9_]{0,63})\b")
+
+
+class PinnedInput(_Strict):
+    """One locked repository file a fixed-catalog audit reads: path, SHA-256, tier, role."""
+
+    input_id: Slug
+    path: EnvelopePath
+    sha256: Sha256Hex
+    data_tier: FloorDataTier
+    role: ShortText
+
+
+class FixedCatalogQuery(_Strict):
+    """One frozen ADQL template of a fixed-catalog audit.
+
+    ``by_id`` templates contain ``{id_list}`` (a comma-separated list of decimal ids, one
+    batch), ``by_cone`` templates contain ``{cone_predicate}`` (``cone_term_template``, one
+    per target of the batch, joined with ``OR``), ``full_table`` templates have no
+    placeholder. ``columns`` are the reply's columns, in order. A template never says
+    ``TOP``: the row bound is the ``MAXREC`` sent with the query, sized from its
+    ``COUNT(*)`` twin.
+    """
+
+    query_id: Slug
+    kind: FixedQueryKind
+    table_names: list[TableName] = Field(min_length=1, max_length=4)
+    columns: list[ColumnName] = Field(min_length=1, max_length=64)
+    adql_template: Text
+    cone_term_template: Text | None = None
+
+    @model_validator(mode="after")
+    def _checks(self) -> FixedCatalogQuery:
+        what = f"fixed_catalog query {self.query_id}"
+        _unique(self.table_names, f"{what} table")
+        _unique(self.columns, f"{what} column")
+        template = self.adql_template
+        head, sep, body = template.partition(" FROM ")
+        if not head.startswith("SELECT ") or not sep:
+            raise IntakeSchemaError(f"{what}: the template must be SELECT ... FROM ...")
+        if _TOP_RE.search(template):
+            raise IntakeSchemaError(
+                f"{what}: a template never uses TOP; the row bound is MAXREC = COUNT(*) + 1"
+            )
+        placeholder = FIXED_QUERY_PLACEHOLDER[self.kind]
+        rest = template if placeholder is None else template.replace(placeholder, "")
+        if placeholder is not None and placeholder not in body:
+            raise IntakeSchemaError(f"{what}: a {self.kind} template must contain {placeholder}")
+        if "{" in rest or "}" in rest:
+            raise IntakeSchemaError(f"{what}: unknown placeholder or brace")
+        if (self.kind == "by_cone") != (self.cone_term_template is not None):
+            raise IntakeSchemaError(
+                f"{what}: cone_term_template is given for a by_cone query and for no other"
+            )
+        if self.cone_term_template is not None:
+            _check_adql_template(self.cone_term_template, f"{what} cone_term_template")
+        used = set(_FROM_TABLE_RE.findall(sep + body))
+        if used != set(self.table_names):
+            raise IntakeSchemaError(
+                f"{what}: table_names {sorted(self.table_names)} are not the tables the "
+                f"template reads {sorted(used)}"
+            )
+        select_list = [item.strip() for item in head[len("SELECT ") :].split(",")]
+        produced = [re.split(r"\s+AS\s+|\.", item)[-1] for item in select_list]
+        if produced != self.columns:
+            raise IntakeSchemaError(f"{what}: columns are not the template's select list, in order")
+        return self
+
+
+class AstrometricAuditRules(_Strict):
+    """Every numeric rule of a fixed-catalog astrometric audit, frozen before any query."""
+
+    rule_version: ShortText
+    target_epoch: Epoch
+    match_radius_arcsec: float = Field(gt=0.0)
+    cone_radius_arcsec: float = Field(gt=0.0)
+    escalated_cone_radius_arcsec: float = Field(gt=0.0)
+    candidate_record_radius_arcsec: float = Field(gt=0.0)
+    magnitude_tolerance_mag: float = Field(gt=0.0)
+    bright_vmag: float
+    min_parallax_snr: float = Field(gt=0.0)
+    major_eirp_ratio: float = Field(gt=1.0)
+    hip1692_class_eirp_ratio: float = Field(gt=1.0)
+    min_position_controls: int = Field(ge=1)
+    min_position_control_recovery: float = Field(gt=0.0, le=1.0)
+    min_established_identities: int = Field(ge=1)
+    min_evaluable_dr3_baseline: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _checks(self) -> AstrometricAuditRules:
+        for name in type(self).model_fields:
+            value = getattr(self, name)
+            if isinstance(value, float):
+                _finite(value, f"fixed_catalog rules {name}")
+        if not (
+            self.match_radius_arcsec
+            <= self.candidate_record_radius_arcsec
+            <= self.cone_radius_arcsec
+            < self.escalated_cone_radius_arcsec
+        ):
+            raise IntakeSchemaError(
+                "fixed_catalog rules: match radius <= candidate record radius <= cone radius "
+                "< escalated cone radius"
+            )
+        if self.hip1692_class_eirp_ratio < self.major_eirp_ratio:
+            raise IntakeSchemaError(
+                "fixed_catalog rules: the HIP 1692-class ratio is not below the major ratio"
+            )
+        return self
+
+
+# A positive signed 64-bit Gaia id as the audit kernel reads it (``require_id``). Its own
+# name: ``GaiaSourceId`` above is the Data-Lane receipt type and is not changed.
+SentinelDr3Id = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,18}$")]
+
+
+class FixedCatalogSentinel(_Strict):
+    """One target a fixed-catalog audit reports by name, frozen before any query.
+
+    Pre-registered data, never a rule: the audit applies the same rules to every target and
+    only reports these by name. ``dr3_source_id`` is a decimal string (a 64-bit id does not
+    survive a JSON number): the Gaia DR3 id the reference target must still carry in the
+    locked catalog, or the id supplied for a two-parameter primary whose catalog row has
+    none. It is null for a legacy-fallback row, whose own catalog id is used.
+    """
+
+    target_name: ShortText
+    role: Literal["dr3_distance_reference", "two_parameter_dr3", "dr3_id_legacy_fallback"]
+    dr3_source_id: SentinelDr3Id | None
+
+    @model_validator(mode="after")
+    def _checks(self) -> FixedCatalogSentinel:
+        if (self.dr3_source_id is None) != (self.role == "dr3_id_legacy_fallback"):
+            raise IntakeSchemaError(
+                f"fixed_catalog sentinel {self.target_name}: dr3_source_id is required for "
+                "the reference and the two-parameter roles and null for a legacy fallback"
+            )
+        return self
+
+
+class FixedCatalogTransport(_Strict):
+    """Transport discipline of a fixed-catalog audit (V0_3_SPEC Section 5.2), frozen."""
+
+    protocol: Literal["tap_async_uws"]
+    id_batch_size: int = Field(ge=1, le=1000)
+    pos_batch_size: int = Field(ge=1, le=100)
+    max_rows_per_query: int = Field(ge=1, le=1_000_000)
+    min_request_interval_s: float = Field(ge=1.0, le=3600.0)
+    max_retries: int = Field(ge=0, le=2)
+    breaker_threshold: int = Field(ge=1, le=10)
+    max_in_flight_per_endpoint: Literal[1]
+
+
+class FixedCatalogProtocol(_Strict):
+    """A Tier-1 audit of a fixed, locked target catalog (Methods Lane; no sky draw).
+
+    Where a Data-Lane Tier-1 mission freezes a candidate cone pool and draws from it, a
+    fixed-catalog audit queries every target of one pinned catalog. There is nothing to
+    draw, so there is no witnessed assignment. It freezes instead: the locked inputs by
+    SHA-256, the archive tables and every ADQL template, the primary archive service and
+    its verification mirrors, the numeric rules, the transport discipline, and the one
+    artifact it may produce.
+    """
+
+    catalog_input_id: Slug
+    n_targets: int = Field(ge=1, le=100_000)
+    pinned_inputs: list[PinnedInput] = Field(min_length=1, max_length=8)
+    primary_service_id: ServiceId
+    mirror_service_ids: list[ServiceId] = Field(max_length=4)
+    absent_tables: list[TableName] = Field(max_length=8)
+    # One TAP_SCHEMA query sent before any science query: the release's tables and columns
+    # as the service publishes them. A pinned table or column that is not there stops the
+    # run before a single science row is asked for.
+    schema_probe_adql: Text
+    queries: list[FixedCatalogQuery] = Field(min_length=1, max_length=16)
+    rules: AstrometricAuditRules
+    # The targets the audit reports by name. Data, so no target name lives in the kernel.
+    sentinels: list[FixedCatalogSentinel] = Field(max_length=32)
+    transport: FixedCatalogTransport
+    output_path: EnvelopePath
+    output_data_tier: Literal["reproduced_archive"]
+    output_max_bytes: int = Field(ge=1, lt=MAX_FILE_BYTES_EXCLUSIVE)
+
+    @model_validator(mode="after")
+    def _checks(self) -> FixedCatalogProtocol:
+        _unique([i.input_id for i in self.pinned_inputs], "fixed_catalog input_id")
+        _unique([i.path for i in self.pinned_inputs], "fixed_catalog input path")
+        _unique([q.query_id for q in self.queries], "fixed_catalog query_id")
+        _unique([self.primary_service_id, *self.mirror_service_ids], "fixed_catalog service")
+        _unique(self.absent_tables, "fixed_catalog absent table")
+        _unique([s.target_name for s in self.sentinels], "fixed_catalog sentinel")
+        _unique(
+            [s.dr3_source_id for s in self.sentinels if s.dr3_source_id is not None],
+            "fixed_catalog sentinel dr3_source_id",
+        )
+        if self.catalog_input_id not in {i.input_id for i in self.pinned_inputs}:
+            raise IntakeSchemaError(
+                f"fixed_catalog.catalog_input_id '{self.catalog_input_id}' is not a pinned input"
+            )
+        queried = {table for query in self.queries for table in query.table_names}
+        overlap = sorted(queried & set(self.absent_tables))
+        if overlap:
+            raise IntakeSchemaError(f"fixed_catalog queries read absent tables {overlap}")
+        if self.output_path in {i.path for i in self.pinned_inputs}:
+            raise IntakeSchemaError("fixed_catalog.output_path is one of the pinned inputs")
+        probe = self.schema_probe_adql
+        if (
+            not probe.startswith("SELECT ")
+            or " FROM tap_schema." not in probe
+            or "{" in probe
+            or "}" in probe
+            or _TOP_RE.search(probe)
+        ):
+            raise IntakeSchemaError(
+                "fixed_catalog.schema_probe_adql must be a plain SELECT ... FROM tap_schema... "
+                "query (no placeholder, no TOP)"
+            )
+        return self
+
+
 class Phase0MissionSpec(_Strict):
     """Frozen Phase-0 registration. Its exact bytes are hashed into ``freeze_sha256``.
 
@@ -597,6 +822,11 @@ class Phase0MissionSpec(_Strict):
     need them: ``title`` / ``question`` (prose for the handoff), ``compute_grid`` (Tier-0
     only), ``adql_service_id`` / ``auxiliary_queries`` / ``image_centroid_protocol``
     (Tier-1 only).
+
+    v0.3.0e-prep adds ``fixed_catalog`` (Tier-1, Methods Lane only): an audit of a fixed
+    locked catalog. Such a spec has no ``sky_mask``, ``max_cones`` 0 and no single
+    ``adql_template``; it can never carry a witnessed assignment or a Data-Lane record. A
+    Data-Lane spec (``lane == "data"``) is checked exactly as before and may not carry it.
     """
 
     protocol_version: ProtocolVersion
@@ -624,6 +854,7 @@ class Phase0MissionSpec(_Strict):
     science_columns: list[ColumnName] | None = Field(default=None, max_length=32)
     auxiliary_queries: list[AuxiliaryQuery] = Field(default_factory=list, max_length=8)
     image_centroid_protocol: ImageCentroidProtocol | None = None
+    fixed_catalog: FixedCatalogProtocol | None = None
 
     @model_validator(mode="after")
     def _checks(self) -> Phase0MissionSpec:
@@ -637,11 +868,79 @@ class Phase0MissionSpec(_Strict):
         _unique([e.service_id for e in self.service_endpoints], "service endpoint")
         if self.science_columns is not None:
             _unique(self.science_columns, "science column")
-        if self.tier == "1_archival":
+        if self.fixed_catalog is not None:
+            self._check_fixed_catalog()
+        elif self.tier == "1_archival":
             self._check_archival()
         else:
             self._check_compute()
         return self
+
+    def _check_fixed_catalog(self) -> None:
+        """A fixed-catalog audit: Tier-1, Methods Lane, no sky draw, every table pinned."""
+        protocol = self.fixed_catalog
+        assert protocol is not None
+        if self.tier != "1_archival" or self.lane != "methods":
+            raise IntakeSchemaError(
+                "a fixed_catalog spec is a 1_archival Methods-Lane mission: a Data-Lane or "
+                "0_compute spec may not carry fixed_catalog"
+            )
+        if self.sky_mask is not None or self.max_cones != 0 or self.adql_template is not None:
+            raise IntakeSchemaError(
+                "a fixed_catalog spec draws no cones: sky_mask and adql_template must be "
+                "null and max_cones 0 (its templates are fixed_catalog.queries)"
+            )
+        if self.coordinate_frame is None or self.epoch is None or not self.pinned_tables:
+            raise IntakeSchemaError(
+                "a fixed_catalog spec must freeze coordinate_frame, epoch and its "
+                "release-qualified pinned_tables"
+            )
+        if (
+            self.compute_grid is not None
+            or self.adql_service_id is not None
+            or self.science_columns is not None
+            or self.auxiliary_queries
+            or self.image_centroid_protocol is not None
+        ):
+            raise IntakeSchemaError(
+                "a fixed_catalog spec has no compute_grid, adql_service_id, science_columns, "
+                "auxiliary_queries or image_centroid_protocol"
+            )
+        services = {table.service_id for table in self.pinned_tables}
+        if services != {protocol.primary_service_id}:
+            raise IntakeSchemaError(
+                "every pinned table of a fixed_catalog spec is pinned on its primary service "
+                f"'{protocol.primary_service_id}'"
+            )
+        pinned = {table.table_name for table in self.pinned_tables}
+        queried = {table for query in protocol.queries for table in query.table_names}
+        if pinned != queried:
+            raise IntakeSchemaError(
+                "pinned_tables must be exactly the tables the fixed_catalog queries read: "
+                f"unpinned {sorted(queried - pinned)}, unused {sorted(pinned - queried)}"
+            )
+        named = {protocol.primary_service_id, *protocol.mirror_service_ids}
+        endpoints = {endpoint.service_id for endpoint in self.service_endpoints}
+        if named != endpoints:
+            raise IntakeSchemaError(
+                "service_endpoints must pin exactly the primary service and its mirrors: "
+                f"missing {sorted(named - endpoints)}, unused {sorted(endpoints - named)}"
+            )
+        if protocol.rules.target_epoch == self.epoch:
+            raise IntakeSchemaError(
+                "fixed_catalog rules: target_epoch is the catalog's epoch and epoch the "
+                "archive's reference epoch; an audit that propagates between them needs both"
+            )
+        criteria = self.qualified_null_criteria
+        if (
+            self.recovery_control_rules.min_controls_injected > protocol.n_targets
+            or criteria.min_n_unmasked > protocol.n_targets
+            or criteria.min_n_effective > protocol.n_targets
+        ):
+            raise IntakeSchemaError(
+                "a fixed_catalog spec cannot require more controls or targets than the "
+                "catalog holds"
+            )
 
     def _check_archival(self) -> None:
         if self.sky_mask is None or self.coordinate_frame is None or self.epoch is None:

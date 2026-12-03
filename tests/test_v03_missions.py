@@ -409,11 +409,15 @@ def test_image_protocol_needs_a_measured_floor_and_consistent_caps():
 
 # ====================================================================== registry
 def test_registry_loads_both_pilot_missions_with_their_file_digests(missions):
-    assert sorted(missions) == [PRIOR_GRID_JOB, CROWDING_JOB]
+    # v0.3.0e-prep: + Pilot Mission 3, the only Methods-Lane mission. The two Data-Lane
+    # missions are pinned exactly as before.
+    gaia_audit = "gaia_dr4_bl692_astrometric_audit"
+    assert sorted(missions) == [PRIOR_GRID_JOB, gaia_audit, CROWDING_JOB]
     for job_id, mission in missions.items():
         raw = (ROOT / "data" / "missions" / job_id / "spec.json").read_bytes()
         assert mission.spec_bytes == raw and mission.spec_sha256 == sha256_hex(raw)
-        assert mission.lane == "data" and mission.spec.job_id == job_id
+        assert mission.lane == ("methods" if job_id == gaia_audit else "data")
+        assert mission.spec.job_id == job_id
         assert raw.endswith(b"\n") and b"\r" not in raw and raw.isascii()
         names = sorted(p.name for p in (ROOT / "data" / "missions" / job_id).iterdir())
         assert names == (

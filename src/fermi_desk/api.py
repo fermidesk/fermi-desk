@@ -1008,6 +1008,7 @@ def create_app(
                                 runners.BACKGROUND_JOB_ID,
                                 runners.CONTROL_FIELDS_JOB_ID,
                                 runners.CROWDING_JOB_ID,
+                                runners.GAIA_DR4_AUDIT_JOB_ID,
                             )
                             else f"uv run python {script}"
                         )

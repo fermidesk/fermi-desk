@@ -1,0 +1,2758 @@
+"""Offline tests of Pilot Mission 3 (v0.3.0e-prep): the Gaia DR4 astrometric audit.
+
+Covers the pure kernel ``fermi_desk.models.gaia_dr4_audit``, the overlay schema, the
+fixed-catalog mission registration and ``scripts/run_gaia_dr4_bl692_audit.py``.
+
+Everything runs against the real committed registry (the frozen ``spec.json``, the locked
+692-target catalog, the pinned pointing overlay). The archive is the script's seeded
+in-memory SYNTHETIC asynchronous TAP service (``synthetic_proxy``): no test opens a socket,
+and the live modes are driven through an injected opener. Nothing here is a measurement of
+Gaia DR4.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import re
+import sys
+
+import astropy.units as u
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from conftest import ROOT
+from fermi_desk.api import create_app
+from fermi_desk.cli import app as cli_app
+from fermi_desk.errors import (
+    FermiDeskError,
+    MissionRegistryError,
+    ProvenanceError,
+    SchemaValidationError,
+    UnitValidationError,
+)
+from fermi_desk.intake.ledger import claim_request, cli_steps
+from fermi_desk.intake.mission_checks import MISSION_INVARIANTS
+from fermi_desk.intake.missions import load_mission, load_missions, parse_mission
+from fermi_desk.models import gaia_dr4_audit as audit
+from fermi_desk.queue import runners
+from fermi_desk.queue.store import JOB_DEFINITIONS
+from fermi_desk.registry import (
+    _check_gaia_dr4_overlay_promotion,
+    load_factor_graph,
+    load_gaia_dr4_audit_inputs,
+    load_gaia_dr4_overlay,
+    run_validation,
+)
+from fermi_desk.schemas import (
+    GAIA_DR4_OVERLAY_PATH,
+    GaiaDr4Bl692OverlayFile,
+    GaiaDr4Bl692RehearsalFile,
+)
+
+JOB = "gaia_dr4_bl692_astrometric_audit"
+SPEC_SHA256 = "c33e24367b000e45dcc4c7dd4947c0038204faeae04d3871ae99c01c6c8885a7"
+# The sentinels the frozen spec pre-registers (the brief's table). They are spec data: the
+# kernel holds no target name (tests/test_models.py, AGENTS.md law 2).
+HIP1692_REFERENCE = ("HIP 1692", "2430036837596487424")
+TWO_PARAMETER_DR3_IDS = {
+    "HIP 34104": "3046530292874936448",
+    "HIP 77349": "6268621389764361344",
+}
+SENTINEL_ROLES = {
+    HIP1692_REFERENCE[0]: "dr3_distance_reference",
+    **dict.fromkeys(TWO_PARAMETER_DR3_IDS, "two_parameter_dr3"),
+    **dict.fromkeys(
+        ("HIP 14669", "HIP 28614", "HIP 36850", "HIP 76603", "HIP 77052"),
+        "dr3_id_legacy_fallback",
+    ),
+}
+SCRIPT = "scripts/run_gaia_dr4_bl692_audit.py"
+SURVEY_YAML = "data/surveys/bl_enriquez_2017_692.yaml"
+CLEAN_SHA = "a" * 40
+ESA, AIP = audit.PRIMARY_SERVICE_ID, audit.MIRROR_SERVICE_ID
+ID_KEYS = frozenset(
+    {
+        "source_id",
+        "dr3_source_id",
+        "dr4_source_id",
+        "layer_source_id",
+        "bright_source_id",
+        "matched_source_id",
+        "source_id_secondary",
+        "solution_id",
+        "winning_source_id_astro",
+        "astrometric_duplicate_source_id",
+        "gaia_dr3_source_id",
+    }
+)
+SID = "9100000000000000001"  # 19 digits: not representable in float64
+
+
+def _load_script():
+    spec = importlib.util.spec_from_file_location("run_gaia_dr4_bl692_audit", ROOT / SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses resolve their module by name
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _copy(doc):
+    return json.loads(json.dumps(doc))
+
+
+def _sha(path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture(scope="module")
+def mod():
+    return _load_script()
+
+
+@pytest.fixture(scope="module")
+def frozen(mod):
+    return mod.load_frozen(ROOT)
+
+
+@pytest.fixture(scope="module")
+def tables(mod, frozen):
+    return mod.SyntheticTables(frozen)
+
+
+@pytest.fixture(scope="module")
+def rehearsal(mod, frozen, tables):
+    """One complete SYNTHETIC pass on the primary endpoint (read-only for the tests)."""
+    doc, archive, server = mod.rehearse(frozen, tables)
+    return {
+        "doc": doc,
+        "archive": archive,
+        "server": server,
+        "by_name": {t["target_name"]: t for t in doc["targets"]},
+    }
+
+
+def _case(rehearsal, tables, case):
+    return rehearsal["by_name"][tables.cases[case]]
+
+
+def _patch_live(mod, frozen, tables, mp, tmp, *, sha=CLEAN_SHA, faults=(), login=None):
+    """Point the live modes at SYNTHETIC services and temporary directories."""
+    servers = {
+        mirror: mod.SyntheticTapServer(
+            frozen,
+            tables,
+            frozen.endpoints[mirror],
+            qualified_table_names=mirror == ESA,
+            faults=faults,
+        )
+        for mirror in (ESA, AIP)
+    }
+
+    def opener(method, url, data):
+        if login is not None and url in (mod.ESA_LOGIN_URL, mod.ESA_LOGOUT_URL):
+            return login(method, url, data)
+        for server in servers.values():
+            if url.startswith(server.base_url + "/"):
+                return server.open(method, url, data)
+        raise mod.HttpFailure(404, "SYNTHETIC: no such endpoint")
+
+    mp.setattr(mod, "git_state", lambda root: (sha, CLEAN_SHA))
+    mp.setattr(mod, "urllib_opener", lambda *a, **k: opener)
+    mp.setattr(mod.time, "sleep", lambda seconds: None)
+    mp.setattr(mod, "RUNS_DIR", tmp / "runs")
+    mp.setattr(mod, "CACHE_DIR", tmp / "cache")
+    mp.setattr(mod, "VERIFIER_CACHE_DIR", tmp / "verifier_cache")
+    mp.delenv(mod.ENV_USER, raising=False)
+    mp.delenv(mod.ENV_PASSWORD, raising=False)
+    return servers
+
+
+def _run(mod, argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = mod.main(argv)
+    return code, out.getvalue()
+
+
+@pytest.fixture(scope="module")
+def live(mod, frozen, tables, tmp_path_factory):
+    """``--fetch`` on ESA then ``--verify-mirror`` on Gaia@AIP, both against SYNTHETIC
+    services through the injected opener. The candidate is a stand-in for a live one: it
+    exists only under a temporary directory."""
+    tmp = tmp_path_factory.mktemp("gaia_dr4_live")
+    with pytest.MonkeyPatch.context() as mp:
+        servers = _patch_live(mod, frozen, tables, mp, tmp)
+        fetch_code, fetch_out = _run(mod, ["--fetch"])
+        (candidate,) = sorted((tmp / "runs").glob("candidate_*.json"))
+        (receipt,) = sorted((tmp / "runs").glob("receipt_*.json"))
+        verify_code, verify_out = _run(mod, ["--verify-mirror", "--candidate", str(candidate)])
+        (report,) = sorted((tmp / "runs").glob("mirror_verification_*.json"))
+    return {
+        "tmp": tmp,
+        "servers": servers,
+        "fetch_code": fetch_code,
+        "fetch_out": fetch_out,
+        "candidate": candidate,
+        "doc": json.loads(candidate.read_bytes()),
+        "receipt": json.loads(receipt.read_bytes()),
+        "verify_code": verify_code,
+        "verify_out": verify_out,
+        "report": report,
+    }
+
+
+def _reforge(doc, **changes):
+    """A self-consistent variant: every derived block recomputed, then re-sealed."""
+    targets = [audit.rebuild_target_record(t) for t in doc["targets"]]
+    summary, controls = audit.summarize(targets), audit.control_summary(targets)
+    return audit.seal_overlay(
+        {
+            **doc,
+            "targets": targets,
+            "n_targets": len(targets),
+            "summary": summary,
+            "controls": controls,
+            "decision": audit.decide(summary, controls),
+            "sentinels": audit.sentinel_audit(targets),
+            **changes,
+        }
+    )
+
+
+# ============================================================== 64-bit identifiers
+@pytest.mark.parametrize("bad", [9100000000000000001, 9.1e18, 12345, 1.0, True, None, b"12"])
+def test_an_id_that_is_not_a_string_is_refused(bad):
+    with pytest.raises(SchemaValidationError):
+        audit.require_id(bad, "source_id")
+
+
+@pytest.mark.parametrize("bad", ["", "0", "012", "-5", "1.0", "1e18", " 12", "12 ", str(2**63)])
+def test_an_id_string_that_is_not_a_positive_64_bit_decimal_is_refused(bad):
+    with pytest.raises(SchemaValidationError):
+        audit.require_id(bad, "source_id")
+
+
+def test_a_19_digit_id_survives_exactly_and_would_not_survive_a_float():
+    assert audit.require_id(SID, "source_id") == SID
+    assert audit.require_id(str(2**63 - 1), "source_id") == str(2**63 - 1)
+    assert str(int(float(SID))) != SID  # the trap the string rule exists for
+    assert audit.optional_id("", "x") is None and audit.optional_id(None, "x") is None
+
+
+def test_archive_cells_are_text_and_numeric_ids_are_refused_at_the_boundary():
+    cells = {
+        "dr3_source_id": "2430036837596487424",
+        "source_id": SID,
+        "angular_distance": "12.0",
+        "magnitude_difference": "0.01",
+        "proper_motion_propagation": "true",
+        "probable_match": "true",
+    }
+    assert audit.edge_from_cells(cells)["source_id"] == SID
+    for key in ("dr3_source_id", "source_id"):
+        for bad in (int(cells[key]), float(cells[key])):
+            with pytest.raises(SchemaValidationError):
+                audit.edge_from_cells({**cells, key: bad})
+    with pytest.raises(SchemaValidationError):
+        audit.cell_float(12.0, "a number that is not text")
+
+
+def _walk_ids(obj, path="$"):
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in ID_KEYS:
+                yield f"{path}.{key}", value
+            else:
+                yield from _walk_ids(value, f"{path}.{key}")
+    elif isinstance(obj, list):
+        for index, value in enumerate(obj):
+            yield from _walk_ids(value, f"{path}[{index}]")
+
+
+def test_every_id_of_the_overlay_is_a_decimal_string_end_to_end(mod, rehearsal):
+    doc = rehearsal["doc"]
+    raw = audit.overlay_bytes(doc)
+    again = json.loads(raw)
+    assert again == doc
+    ids = list(_walk_ids(again))
+    assert len(ids) > 5000
+    for path, value in ids:
+        assert value is None or (type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value)), (
+            path
+        )
+    # No bare 16+ digit JSON number anywhere in the serialised document.
+    assert re.search(rb"[:\[,]-?[0-9]{16,}", raw) is None
+    assert all(type(i) is str for i in again["summary"]["shared_dr4_source_ids"])
+    # The SYNTHETIC ids are 19 digits: a float64 round trip would have corrupted them.
+    assert all(
+        int(t["identity"]["dr4_source_id"]) > mod.SYNTHETIC_ID_BASE
+        for t in again["targets"]
+        if t["identity"]["dr4_source_id"]
+    )
+
+
+def _first(doc, *path):
+    """Index of the first target where ``path`` holds a non-null value."""
+    for index, record in enumerate(doc["targets"]):
+        node = record
+        for key in path:
+            node = node.get(key) if isinstance(node, dict) else None
+            if isinstance(node, list):
+                node = node[0] if node else None
+        if node is not None:
+            return index
+    raise AssertionError(path)
+
+
+def _set(record, path, value):
+    node = record
+    for key in path[:-1]:
+        node = node[key]
+        if isinstance(node, list):
+            node = node[0]
+    node[path[-1]] = value
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("identity", "dr4_source_id"),
+        ("identity", "layer_source_id"),
+        ("identity", "bright_source_id"),
+        ("baseline", "gaia_dr3_source_id"),
+        ("stage_a", "dr3_source_id"),
+        ("stage_a", "forward_edges", "source_id"),
+        ("stage_b", "candidates", "source_id"),
+        ("stage_c", "candidates", "matched_source_id"),
+        ("dr4", "core", "source_id"),
+        ("dr4", "core", "solution_id"),
+        ("dr4", "consolidated", "winning_source_id_astro"),
+        ("dr4", "bright", "source_id"),
+        ("nss", "source_id"),
+        ("nss", "source_id_secondary"),
+        ("nss", "solution_id"),
+    ],
+)
+@pytest.mark.parametrize("convert", [int, float])
+def test_the_overlay_schema_refuses_a_numeric_id_in_any_field(rehearsal, path, convert):
+    doc = _copy(rehearsal["doc"])
+    index = _first(doc, *path)
+    node = doc["targets"][index]
+    for key in path:
+        node = node[key]
+        if isinstance(node, list):
+            node = node[0]
+    _set(doc["targets"][index], path, convert(node))
+    with pytest.raises(ValidationError):
+        GaiaDr4Bl692RehearsalFile.model_validate(doc)
+
+
+def test_the_kernel_refuses_a_numeric_id_when_it_rebuilds_a_record(rehearsal):
+    for path in (("stage_a", "dr3_source_id"), ("dr4", "core", "source_id"), ("nss", "source_id")):
+        doc = _copy(rehearsal["doc"])
+        record = doc["targets"][_first(doc, *path)]
+        node = record
+        for key in path:
+            node = node[key]
+            if isinstance(node, list):
+                node = node[0]
+        _set(record, path, int(node))
+        with pytest.raises(SchemaValidationError):
+            audit.rebuild_target_record(record)
+
+
+# ====================================================== Stage A: the DR3 -> DR4 bridge
+def _edge(dr3, source_id, *, probable=True, mas=12.0):
+    return audit.bridge_edge(
+        dr3_source_id=dr3,
+        source_id=source_id,
+        angular_distance=mas * u.mas,
+        magnitude_difference=0.01 * u.mag,
+        proper_motion_propagation=True,
+        probable_match=probable,
+    )
+
+
+def test_angular_distance_is_milliarcseconds_and_needs_its_unit():
+    cells = {
+        "dr3_source_id": "11",
+        "source_id": "22",
+        "angular_distance": "1650.0",  # the archive column is in mas
+        "magnitude_difference": None,
+        "proper_motion_propagation": "T",
+        "probable_match": "0",
+    }
+    edge = audit.edge_from_cells(cells)
+    assert edge["angular_distance_arcsec"] == pytest.approx(1.65, rel=1e-12)
+    assert edge["probable_match"] is False and edge["magnitude_difference_mag"] is None
+    assert _edge("11", "22", mas=1650.0)["angular_distance_arcsec"] == pytest.approx(1.65)
+    same = audit.bridge_edge(
+        dr3_source_id="11",
+        source_id="22",
+        angular_distance=1.65 * u.arcsec,
+        magnitude_difference=None,
+        proper_motion_propagation=None,
+        probable_match=None,
+    )
+    assert same["angular_distance_arcsec"] == pytest.approx(1.65)
+    for bare in (1650.0, 1650):
+        with pytest.raises(UnitValidationError):
+            audit.bridge_edge(
+                dr3_source_id="11",
+                source_id="22",
+                angular_distance=bare,
+                magnitude_difference=None,
+                proper_motion_propagation=None,
+                probable_match=None,
+            )
+    with pytest.raises(UnitValidationError):
+        _ = audit.bridge_edge(
+            dr3_source_id="11",
+            source_id="22",
+            angular_distance=3.0 * u.pc,
+            magnitude_difference=None,
+            proper_motion_propagation=None,
+            probable_match=None,
+        )
+
+
+def test_stage_a_names_every_topology_from_the_raw_edges():
+    one = audit.resolve_stage_a("11", "catalog", [_edge("11", "22")], [])
+    assert (one["status"], one["topology"], one["dr4_source_id"]) == ("matched", "one_to_one", "22")
+    assert one["id_changed"] is True
+    same_id = audit.resolve_stage_a("11", "catalog", [_edge("11", "11")], [])
+    assert same_id["id_changed"] is False  # recorded, never assumed
+
+    split = audit.resolve_stage_a(
+        "11", "catalog", [_edge("11", "22"), _edge("11", "23", probable=False)], []
+    )
+    assert (split["status"], split["topology"]) == ("matched", "split")
+    assert (split["n_forward_edges"], split["n_probable_forward"]) == (2, 1)
+    assert [e["source_id"] for e in split["forward_edges"]] == ["22", "23"]  # both kept
+
+    two = audit.resolve_stage_a("11", "catalog", [_edge("11", "22"), _edge("11", "23")], [])
+    assert (two["status"], two["topology"], two["dr4_source_id"]) == (
+        "ambiguous_match",
+        "split",
+        None,
+    )
+
+    merge = audit.resolve_stage_a("11", "catalog", [_edge("11", "22")], [_edge("12", "22")])
+    assert (merge["status"], merge["topology"], merge["n_reverse_edges"]) == ("matched", "merge", 1)
+    assert merge["reverse_edges"][0]["dr3_source_id"] == "12"
+
+    both = audit.resolve_stage_a(
+        "11", "catalog", [_edge("11", "22"), _edge("11", "23", probable=False)], [_edge("12", "22")]
+    )
+    assert both["topology"] == "split_and_merge"
+
+    gone = audit.resolve_stage_a("11", "known_two_parameter_dr3", [], [])
+    assert (gone["status"], gone["topology"], gone["dr4_source_id"]) == (
+        "disappeared",
+        "disappeared",
+        None,
+    )
+    none = audit.resolve_stage_a("11", "catalog", [_edge("11", "22", probable=False)], [])
+    assert (none["status"], none["topology"]) == ("no_probable_match", "one_to_one")
+    assert audit.needs_stage_b(gone) and audit.needs_stage_b(none) and audit.needs_stage_b(None)
+    assert not audit.needs_stage_b(one) and not audit.needs_stage_b(two)
+
+
+def test_stage_a_refuses_edges_that_do_not_belong_to_the_id():
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_stage_a("11", "catalog", [_edge("12", "22")], [])
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_stage_a("11", "catalog", [_edge("11", "22"), _edge("11", "22")], [])
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_stage_a("11", "catalog", [_edge("11", "22")], [_edge("12", "99")])
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_stage_a("11", "guessed", [_edge("11", "22")], [])
+
+
+def test_splits_merges_and_disappearances_survive_the_whole_pipeline(rehearsal, tables):
+    split = _case(rehearsal, tables, "split_one_probable")
+    assert split["stage_a"]["topology"] == "split" and split["stage_a"]["n_forward_edges"] == 2
+    assert split["identity"]["identity_status"] == "matched" and split["stage_b"] is None
+
+    two = _case(rehearsal, tables, "split_two_probable")
+    assert two["stage_a"]["status"] == "ambiguous_match"
+    assert two["identity"] == {
+        "identity_status": "ambiguous_match",
+        "resolution_stage": "A",
+        "dr4_source_id": None,
+        "layer_source_id": None,
+        "bright_source_id": None,
+    }
+    assert two["dr4"] == {"core": None, "consolidated": None, "flags": None, "bright": None}
+    assert two["result"]["outcome_class"] == "ambiguous_match"
+    assert two["result"]["d_dr4_pc"] is None and two["nss"] == []
+
+    merge = _case(rehearsal, tables, "merge")
+    assert merge["stage_a"]["topology"] == "merge" and merge["stage_a"]["n_reverse_edges"] == 1
+    assert merge["stage_a"]["reverse_edges"][0]["source_id"] == merge["identity"]["dr4_source_id"]
+
+    back = _case(rehearsal, tables, "disappeared_recovered")
+    assert back["stage_a"]["status"] == "disappeared" and back["stage_a"]["forward_edges"] == []
+    assert back["stage_b"]["status"] == "matched" and back["identity"]["resolution_stage"] == "B"
+
+    gone = _case(rehearsal, tables, "disappeared_unmatched")
+    assert gone["stage_a"]["topology"] == "disappeared"
+    assert gone["stage_b"]["status"] == "unmatched" and gone["stage_b"]["escalated"] is True
+    assert gone["stage_b"]["cone_radius_arcsec"] == 180.0
+    assert gone["identity"]["identity_status"] == "unmatched"
+    assert gone["result"]["outcome_class"] == "unmatched"
+
+    weak = _case(rehearsal, tables, "no_probable_recovered")
+    assert weak["stage_a"]["status"] == "no_probable_match"
+    assert weak["stage_a"]["n_forward_edges"] == 1 and weak["identity"]["resolution_stage"] == "B"
+
+    summary = rehearsal["doc"]["summary"]
+    assert summary["stage_a_topology"] == {
+        "one_to_one": 519,
+        "split": 2,
+        "merge": 1,
+        "split_and_merge": 0,
+        "disappeared": 2,
+    }
+    assert summary["n_bridge_dr3_ids"] == 524 and summary["n_bridge_known_two_parameter"] == 2
+    # No synthetic DR4 id equals the DR3 id it bridges: nothing rests on the ids being equal.
+    assert summary["n_dr4_id_changed"] == summary["stage_a_status"]["matched"]
+
+
+# ===================================================== back-propagation and Stage B
+def test_back_propagation_recovers_a_2_arcsec_per_year_star_over_17_5_years():
+    ra0, dec0 = 152.84 * u.deg, 49.45 * u.deg
+    pm = 2000.0 / math.sqrt(2.0) * u.mas / u.yr  # 2.0 arcsec/yr in total
+    ra1, dec1, moved = audit.back_propagate(ra0, dec0, pm, pm, 2000.0 * u.yr, 2017.5 * u.yr)
+    assert moved is True
+    travelled = audit.angular_separation(ra0, dec0, ra1, dec1)
+    assert travelled.to_value(u.arcsec) == pytest.approx(35.0, abs=1e-3)
+    ra2, dec2, _ = audit.back_propagate(ra1, dec1, pm, pm, 2017.5 * u.yr)  # to J2000.0
+    assert audit.angular_separation(ra2, dec2, ra0, dec0).to_value(u.arcsec) < 0.02
+
+    target = {"target_name": "T", "ra_j2000_deg": 152.84, "dec_j2000_deg": 49.45, "vmag": 9.0}
+    row = {
+        "source_id": SID,
+        "ref_epoch_yr": 2017.5,
+        "ra_deg": float(ra1.to_value(u.deg)),
+        "dec_deg": float(dec1.to_value(u.deg)),
+        "pmra_mas_yr": float(pm.value),
+        "pmdec_mas_yr": float(pm.value),
+        "g_mag": 8.7,
+        "g_mag_origin": "phot_g_mean_mag",
+    }
+    stage = audit.resolve_stage_b(target, [row], cone_radius=60 * u.arcsec, escalated=False)
+    (candidate,) = stage["candidates"]
+    assert stage["status"] == "matched" and stage["dr4_source_id"] == SID
+    assert candidate["separation_epoch_arcsec"] == pytest.approx(35.0, abs=1e-3)
+    assert candidate["separation_j2000_arcsec"] < 0.02 and candidate["pm_propagated"] is True
+    # Without its proper motion the same row is 35 arcsec away: not a match, not even kept.
+    still = audit.resolve_stage_b(
+        target,
+        [{**row, "pmra_mas_yr": None, "pmdec_mas_yr": None}],
+        cone_radius=60 * u.arcsec,
+        escalated=False,
+    )
+    assert still["status"] == "unmatched" and still["candidates"] == []
+    assert still["n_cone_rows"] == 1  # the cone itself is still bound by count and digest
+
+
+def test_back_propagation_is_unit_checked_and_regular():
+    ra, dec, moved = audit.back_propagate(10 * u.deg, 20 * u.deg, None, None, 2017.5 * u.yr)
+    assert moved is False and ra.to_value(u.deg) == pytest.approx(10.0)
+    assert dec.to_value(u.deg) == pytest.approx(20.0)
+    with pytest.raises(UnitValidationError):
+        audit.back_propagate(10.0, 20 * u.deg, None, None, 2017.5 * u.yr)
+    with pytest.raises(UnitValidationError):
+        audit.back_propagate(10 * u.deg, 20 * u.deg, 5 * u.mas, 5 * u.mas / u.yr, 2017.5 * u.yr)
+    # pmra is mu_alpha*: the same 1 arcsec/yr moves 17.5 arcsec on the sky at any declination.
+    for dec_deg in (0.0, 60.0, 89.0):
+        ra1, dec1, _ = audit.back_propagate(
+            40 * u.deg, dec_deg * u.deg, 1000 * u.mas / u.yr, 0 * u.mas / u.yr, 2017.5 * u.yr
+        )
+        moved_by = audit.angular_separation(40 * u.deg, dec_deg * u.deg, ra1, dec1)
+        assert moved_by.to_value(u.arcsec) == pytest.approx(17.5, rel=1e-6)
+    # Radians in, same answer.
+    a = audit.angular_separation(0 * u.deg, 0 * u.deg, 0 * u.deg, 1 * u.arcsec)
+    b = audit.angular_separation(0 * u.rad, 0 * u.rad, 0 * u.rad, (1 * u.arcsec).to(u.rad))
+    assert a.to_value(u.arcsec) == pytest.approx(1.0) and b.to_value(u.arcsec) == pytest.approx(1.0)
+
+
+def test_high_proper_motion_targets_are_recovered_by_the_pipeline(rehearsal, tables):
+    fast = _case(rehearsal, tables, "high_pm_2arcsec")
+    (candidate,) = [c for c in fast["stage_b"]["candidates"] if c["plausible"]]
+    assert fast["stage_b"]["escalated"] is False and fast["stage_b"]["status"] == "matched"
+    assert math.hypot(candidate["pmra_mas_yr"], candidate["pmdec_mas_yr"]) == pytest.approx(2000.0)
+    assert candidate["separation_epoch_arcsec"] == pytest.approx(35.0, abs=1.0)
+    assert candidate["separation_j2000_arcsec"] < 1.0
+    assert fast["result"]["identity_position_consistent"] is True
+
+    faster = _case(rehearsal, tables, "very_high_pm_escalated")  # 6 arcsec/yr: 105 arcsec
+    assert faster["stage_b"]["escalated"] is True and faster["stage_b"]["status"] == "matched"
+    assert faster["stage_b"]["cone_radius_arcsec"] == 180.0
+    (candidate,) = [c for c in faster["stage_b"]["candidates"] if c["plausible"]]
+    assert candidate["separation_epoch_arcsec"] == pytest.approx(105.0, abs=1.0)
+
+    pair = _case(rehearsal, tables, "ambiguous_pair")
+    assert pair["stage_b"]["status"] == "ambiguous_match" and pair["stage_b"]["n_plausible"] == 2
+    assert pair["identity"]["identity_status"] == "ambiguous_match"
+
+    interloper = _case(rehearsal, tables, "magnitude_interloper")
+    assert interloper["stage_b"]["status"] == "matched"
+    faint = [c for c in interloper["stage_b"]["candidates"] if not c["plausible"]]
+    assert faint and faint[0]["magnitude_consistent"] is False
+    assert faint[0]["separation_j2000_arcsec"] < 3.0  # kept in the record, not chosen
+
+    static = _case(rehearsal, tables, "no_proper_motion")
+    assert static["stage_b"]["candidates"][0]["pm_propagated"] is False
+    assert static["result"]["outcome_class"] == "no_usable_parallax"
+
+    lost = _case(rehearsal, tables, "unmatched_faint")
+    assert (
+        lost["stage_b"]["escalated"] is True and lost["identity"]["identity_status"] == "unmatched"
+    )
+    assert rehearsal["doc"]["summary"]["n_escalated_cones"] == sum(
+        bool(t["stage_b"] and t["stage_b"]["escalated"]) for t in rehearsal["doc"]["targets"]
+    )
+
+
+# ============================================== pointing overlay (ruling v0.2.1-R5)
+def test_the_14_pointing_corrections_are_applied_before_any_match(mod, frozen, rehearsal):
+    inputs = frozen.inputs
+    corrected = [t for t in inputs.targets if t.pointing_corrected]
+    assert inputs.n_corrections == len(corrected) == audit.N_POINTING_CORRECTIONS == 14
+    for target in corrected:
+        moved = audit.angular_separation(
+            target.catalog_ra_deg * u.deg,
+            target.catalog_dec_deg * u.deg,
+            target.ra_j2000_deg * u.deg,
+            target.dec_j2000_deg * u.deg,
+        )
+        assert moved.to_value(u.arcsec) > 60.0  # a declination sign error, not a nudge
+        record = rehearsal["by_name"][target.target_name]
+        assert record["pointing_corrected"] is True
+        assert (record["catalog_ra_deg"], record["catalog_dec_deg"]) == (
+            target.catalog_ra_deg,
+            target.catalog_dec_deg,
+        )
+        assert (record["ra_j2000_deg"], record["dec_j2000_deg"]) == (
+            target.ra_j2000_deg,
+            target.dec_j2000_deg,
+        )
+        # A DR4 source at the true position matches the corrected pointing only.
+        row = {
+            "source_id": SID,
+            "ref_epoch_yr": 2000.0,
+            "ra_deg": target.ra_j2000_deg,
+            "dec_deg": target.dec_j2000_deg,
+            "pmra_mas_yr": 0.0,
+            "pmdec_mas_yr": 0.0,
+            "g_mag": None,
+            "g_mag_origin": None,
+        }
+        block = target.target_block()
+        assert audit.positional_candidate(block, **row)["plausible"] is True
+        verbatim = {
+            **block,
+            "ra_j2000_deg": target.catalog_ra_deg,
+            "dec_j2000_deg": target.catalog_dec_deg,
+        }
+        assert audit.positional_candidate(verbatim, **row)["plausible"] is False
+    unchanged = [t for t in inputs.targets if not t.pointing_corrected]
+    assert len(unchanged) == 678
+    assert all(
+        (t.ra_j2000_deg, t.dec_j2000_deg) == (t.catalog_ra_deg, t.catalog_dec_deg)
+        for t in unchanged
+    )
+    # Every cone the pipeline sent for a corrected, id-less target is centred on the truth.
+    sent = "\n".join(rehearsal["server"].adql_log)
+    for target in corrected:
+        if target.bridge_dr3_source_id is None:
+            ra, dec = mod.cone_centre(target)
+            assert f"CIRCLE('ICRS', {ra}, {dec}," in sent
+            assert f"{target.catalog_dec_deg:.7f}," not in sent
+    assert rehearsal["doc"]["summary"]["n_pointing_corrected"] == 14
+
+
+def test_the_locked_inputs_are_read_and_never_written(frozen, graph):
+    inputs = load_gaia_dr4_audit_inputs(graph)
+    assert inputs.catalog_sha256 == audit.LOCKED_CATALOG_SHA256
+    assert _sha(ROOT / audit.LOCKED_CATALOG_PATH) == audit.LOCKED_CATALOG_SHA256
+    assert _sha(ROOT / audit.POINTING_OVERLAY_PATH) == audit.POINTING_OVERLAY_SHA256
+    assert len(inputs.targets) == audit.N_TARGETS == 692
+    assert sum(t.bridge_dr3_source_id is not None for t in inputs.targets) == 524
+    assert sum(t.gaia_dr3_source_id is not None for t in inputs.targets) == 522
+    # The sentinels are the frozen spec's data: the kernel holds no target name.
+    roles = {t.target_name: t.sentinel_role for t in inputs.targets if t.sentinel_role}
+    assert roles == SENTINEL_ROLES and len(roles) == len(inputs.sentinels) == 8
+    assert inputs.sentinels == frozen.inputs.sentinels
+    assert {(s.target_name, s.role) for s in inputs.sentinels} == set(SENTINEL_ROLES.items())
+    for name, dr3_id in TWO_PARAMETER_DR3_IDS.items():
+        (target,) = [t for t in inputs.targets if t.target_name == name]
+        assert target.gaia_dr3_source_id is None  # the locked catalog still has no id for it
+        assert (target.bridge_dr3_source_id, target.bridge_id_origin) == (
+            dr3_id,
+            "known_two_parameter_dr3",
+        )
+    assert frozen.inputs.targets == inputs.targets
+
+
+def _catalog_row(t):
+    return {
+        "target_name": t.target_name,
+        "ra_deg": repr(t.catalog_ra_deg),
+        "dec_deg": repr(t.catalog_dec_deg),
+        "vmag": None if t.vmag is None else repr(t.vmag),
+        "dist_pc": repr(t.dist_pc),
+        "dist_source": t.dist_source,
+        "dist_legacy_pc": None if t.dist_legacy_pc is None else repr(t.dist_legacy_pc),
+        "gaia_dr3_source_id": t.gaia_dr3_source_id,
+        "gaia_parallax_mas": None if t.gaia_parallax_mas is None else repr(t.gaia_parallax_mas),
+        "gaia_parallax_err_mas": (
+            None if t.gaia_parallax_err_mas is None else repr(t.gaia_parallax_err_mas)
+        ),
+        "gaia_ruwe": None if t.gaia_ruwe is None else repr(t.gaia_ruwe),
+    }
+
+
+def test_prepare_targets_refuses_a_catalog_that_is_not_the_audited_one(frozen):
+    rows = [_catalog_row(t) for t in frozen.inputs.targets]
+    positions = {
+        t.target_name: (t.ra_j2000_deg, t.dec_j2000_deg)
+        for t in frozen.inputs.targets
+        if t.pointing_corrected
+    }
+    sentinels = frozen.inputs.sentinels
+    assert audit.prepare_targets(rows, positions, sentinels) == frozen.inputs.targets
+    with pytest.raises(ProvenanceError, match="expected 692"):
+        audit.prepare_targets(rows[:-1], {}, sentinels)
+    with pytest.raises(ProvenanceError, match="distinct"):
+        audit.prepare_targets([*rows[:-1], rows[0]], {}, sentinels)
+    with pytest.raises(ProvenanceError, match="unknown targets"):
+        audit.prepare_targets(rows, {"NOT A TARGET": (1.0, 2.0)}, sentinels)
+    with_id = next(i for i, r in enumerate(rows) if r["gaia_dr3_source_id"])
+    numeric = [dict(r) for r in rows]
+    numeric[with_id]["gaia_dr3_source_id"] = int(numeric[with_id]["gaia_dr3_source_id"])
+    with pytest.raises(SchemaValidationError):
+        audit.prepare_targets(numeric, positions, sentinels)
+    hip1692 = next(i for i, r in enumerate(rows) if r["target_name"] == "HIP 1692")
+    drifted = [dict(r) for r in rows]
+    drifted[hip1692]["gaia_dr3_source_id"] = "2430036837596487425"
+    with pytest.raises(ProvenanceError, match="HIP 1692"):
+        audit.prepare_targets(drifted, positions, sentinels)
+
+
+def test_sentinels_are_input_data_and_must_fit_the_catalog(frozen):
+    """No target name lives in the kernel: sentinels come in as data and are checked."""
+    with open(audit.__file__, encoding="utf-8") as handle:
+        kernel_source = handle.read()
+    assert not re.search(r"HIP \d", kernel_source)
+    by_name = {t.target_name: t for t in frozen.inputs.targets}
+    rows = [_catalog_row(t) for t in frozen.inputs.targets]
+    positions = {
+        t.target_name: (t.ra_j2000_deg, t.dec_j2000_deg)
+        for t in frozen.inputs.targets
+        if t.pointing_corrected
+    }
+    # Without sentinels nothing is tagged and the two id-less primaries get no bridge id.
+    bare = audit.prepare_targets(rows, positions)
+    assert all(t.sentinel_role is None for t in bare)
+    assert sum(t.bridge_dr3_source_id is not None for t in bare) == 522
+    plain = next(t for t in bare if t.gaia_dr3_source_id and t.dist_source != audit.BASELINE_LEGACY)
+    idless = next(n for n in TWO_PARAMETER_DR3_IDS)
+    S = audit.Sentinel
+    reference, two_par, fallback = audit.SENTINEL_ROLE_ORDER
+    refused = [
+        ([S("NOT A TARGET", reference, "5")], "not in the catalog"),
+        ([S(plain.target_name, reference, "5")], "no longer carries"),
+        ([S(plain.target_name, reference, None)], "sentinel"),
+        ([S(plain.target_name, two_par, "5")], "id-less"),
+        ([S(idless, two_par, None)], "sentinel"),
+        ([S(idless, two_par, 5)], "decimal string"),  # a numeric id is refused, never coerced
+        ([S(idless, fallback, None)], "DR3-id legacy-distance"),
+        ([S(plain.target_name, fallback, None)], "DR3-id legacy-distance"),
+        ([S(plain.target_name, "favourite", None)], "unknown sentinel role"),
+        ([S(idless, two_par, "5"), S(idless, two_par, "6")], "listed twice"),
+        # two targets may never bridge the same DR3 id
+        ([S(idless, two_par, plain.gaia_dr3_source_id)], "same Gaia DR3 id"),
+    ]
+    for sentinels, message in refused:
+        with pytest.raises((ProvenanceError, SchemaValidationError), match=message):
+            audit.prepare_targets(rows, positions, sentinels)
+    assert by_name[idless].bridge_id_origin == "known_two_parameter_dr3"
+    with pytest.raises(SchemaValidationError, match="unknown sentinel role"):
+        audit.sentinel_verdict("favourite", "unchanged")
+
+
+# ================================================ distance rule and EIRP (pure kernel)
+TARGET = {
+    "target_index": 0,
+    "target_name": "TEST STAR",
+    "catalog_ra_deg": 10.0,
+    "catalog_dec_deg": 20.0,
+    "ra_j2000_deg": 10.0,
+    "dec_j2000_deg": 20.0,
+    "pointing_corrected": False,
+    "vmag": 8.0,
+    "sentinel_role": None,
+}
+IDENTITY = {
+    "identity_status": "matched",
+    "resolution_stage": "A",
+    "dr4_source_id": SID,
+    "layer_source_id": SID,
+    "bright_source_id": None,
+}
+
+
+def _baseline(dist_pc=100.0, source=audit.BASELINE_DR3_PARALLAX, legacy=95.0):
+    dr3 = source == audit.BASELINE_DR3_PARALLAX
+    return {
+        "gaia_dr3_source_id": "123456789",
+        "gaia_parallax_mas": 1000.0 / dist_pc if dr3 else None,
+        "gaia_parallax_err_mas": 0.02 if dr3 else None,
+        "gaia_ruwe": 1.0 if dr3 else None,
+        "dist_pc": dist_pc,
+        "dist_source": source,
+        "dist_legacy_pc": legacy,
+    }
+
+
+def _layer(parallax, error, **extra):
+    return {
+        "source_id": SID,
+        "ref_epoch_yr": 2017.5,
+        "ra_deg": 10.0,
+        "dec_deg": 20.0,
+        "pmra_mas_yr": 0.0,
+        "pmdec_mas_yr": 0.0,
+        "parallax_mas": parallax,
+        "parallax_error_mas": error,
+        "parallax_over_error": None,
+        "tentative_parallax_bias_mas": None,
+        "ruwe": 1.0,
+        "astrometric_params": 31,
+        **extra,
+    }
+
+
+def _dr4(consolidated=None, core=None, flags=None, bright=None):
+    return {"core": core, "consolidated": consolidated, "flags": flags, "bright": bright}
+
+
+def _result(dr4, *, baseline=None, identity=IDENTITY, nss=(), target=TARGET):
+    return audit.derive_result(target, baseline or _baseline(), identity, dr4, list(nss))
+
+
+def test_inverse_parallax_distance_snr_and_eirp_ratio_are_exact_and_unit_checked():
+    assert audit.inverse_parallax_distance(10.0 * u.mas).to_value(u.pc) == 100.0
+    assert audit.inverse_parallax_distance(0.01 * u.arcsec).to_value(u.pc) == pytest.approx(100.0)
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(UnitValidationError):
+            audit.inverse_parallax_distance(bad * u.mas)
+    assert audit.parallax_snr(10.0 * u.mas, 2.0 * u.mas) == 5.0
+    assert audit.eirp_ratio(20.0 * u.pc, 10.0 * u.pc) == 4.0
+    assert audit.eirp_ratio(10.0 * u.pc, 20.0 * u.pc) == 0.25
+    assert audit.eirp_ratio(1.0 * u.kpc, 500.0 * u.pc) == pytest.approx(4.0, rel=1e-12)
+    assert type(audit.eirp_ratio(3.0 * u.pc, 2.0 * u.pc)) is float
+    for bad in ((20.0, 10.0 * u.pc), (20.0 * u.pc, 10.0), (20.0 * u.mas, 10.0 * u.pc)):
+        with pytest.raises(UnitValidationError):
+            audit.eirp_ratio(*bad)
+    with pytest.raises(UnitValidationError):
+        audit.eirp_ratio(0.0 * u.pc, 10.0 * u.pc)
+    with pytest.raises(UnitValidationError):
+        audit.parallax_snr(10.0, 2.0 * u.mas)
+
+
+def test_the_parallax_rule_is_snr_at_least_5_on_the_unrounded_ratio():
+    at = _result(_dr4(consolidated=_layer(5.0, 1.0)), baseline=_baseline(200.0))
+    assert at["parallax_snr"] == 5.0 and at["d_dr4_pc"] == 200.0
+    assert at["dr4_dist_source"] == audit.DR4_DISTANCE_SOURCE == "gaia_dr4_inverse_parallax"
+    assert at["dr4_adopted_dist_pc"] == 200.0 and at["outcome_class"] == "unchanged"
+
+    below = _result(_dr4(consolidated=_layer(4.9999, 1.0)), baseline=_baseline(200.0, legacy=190.0))
+    assert below["parallax_snr"] == 4.9999 and below["d_dr4_pc"] is None
+    assert below["dr4_dist_source"] == audit.LEGACY_FALLBACK == "legacy_fallback"
+    assert below["dr4_adopted_dist_pc"] == 190.0  # the pinned legacy distance, kept
+    assert below["eirp_ratio_dr4_vs_baseline"] is None
+    assert below["outcome_class"] == "no_usable_parallax"
+    assert below["is_major_eirp_shift"] is False and below["is_hip1692_class_jump"] is False
+
+    # The archive's own rounded parallax_over_error is recorded and never consulted.
+    rounded = _result(
+        _dr4(consolidated=_layer(4.9999, 1.0, parallax_over_error=5.0)), baseline=_baseline(200.0)
+    )
+    assert rounded["d_dr4_pc"] is None
+    generous = _result(
+        _dr4(consolidated=_layer(5.0, 1.0, parallax_over_error=4.99)), baseline=_baseline(200.0)
+    )
+    assert generous["d_dr4_pc"] == 200.0
+
+    for layer in (_layer(-3.0, 0.1), _layer(None, 0.1), _layer(5.0, None), _layer(5.0, 0.0)):
+        result = _result(_dr4(consolidated=layer), baseline=_baseline(200.0, legacy=None))
+        assert result["d_dr4_pc"] is None and result["outcome_class"] == "no_usable_parallax"
+        assert result["dr4_adopted_dist_pc"] == 200.0  # no legacy column: the locked distance
+
+
+def test_the_tentative_bias_column_never_replaces_the_canonical_distance():
+    plain = _result(_dr4(consolidated=_layer(10.0, 0.02)))
+    biased = _result(_dr4(consolidated=_layer(10.0, 0.02, tentative_parallax_bias_mas=-0.5)))
+    assert plain["d_dr4_pc"] == biased["d_dr4_pc"] == 100.0
+    assert plain["eirp_ratio_dr4_vs_baseline"] == biased["eirp_ratio_dr4_vs_baseline"] == 1.0
+    assert biased["dr4_adopted_dist_pc"] == 100.0
+    assert plain["d_dr4_bias_corrected_pc"] is None and plain["tentative_parallax_bias_mas"] is None
+    assert biased["d_dr4_bias_corrected_pc"] == pytest.approx(1000.0 / 10.5, rel=1e-12)
+    assert biased["tentative_parallax_bias_mas"] == -0.5
+    # A bias that would flip the classification still does not.
+    huge = _result(_dr4(consolidated=_layer(10.0, 0.02, tentative_parallax_bias_mas=7.0)))
+    assert huge["outcome_class"] == "unchanged" and huge["d_dr4_pc"] == 100.0
+    assert huge["d_dr4_bias_corrected_pc"] == pytest.approx(1000.0 / 3.0)
+
+
+def test_the_eirp_ratio_of_a_record_is_the_squared_distance_ratio_exactly(rehearsal):
+    checked = 0
+    for record in rehearsal["doc"]["targets"]:
+        result = record["result"]
+        if result["d_dr4_pc"] is None:
+            assert result["eirp_ratio_dr4_vs_baseline"] is None
+            continue
+        basis = record["dr4"][result["dr4_basis"]]
+        assert result["d_dr4_pc"] == 1000.0 / basis["parallax_mas"]
+        assert result["d_old_pc"] == record["baseline"]["dist_pc"]
+        assert (
+            result["eirp_ratio_dr4_vs_baseline"] == (result["d_dr4_pc"] / result["d_old_pc"]) ** 2
+        )
+        assert result["parallax_snr"] == basis["parallax_mas"] / basis["parallax_error_mas"]
+        assert result["parallax_snr"] >= audit.MIN_PARALLAX_SNR
+        checked += 1
+    assert checked == rehearsal["doc"]["summary"]["dr4_dist_source"]["gaia_dr4_inverse_parallax"]
+
+
+def test_major_shift_and_hip1692_class_thresholds_are_inclusive_both_ways():
+    assert audit.is_major_eirp_shift(2.0) and audit.is_major_eirp_shift(0.5)
+    assert not audit.is_major_eirp_shift(1.9999999) and not audit.is_major_eirp_shift(0.5000001)
+    assert audit.is_hip1692_class_jump(10.0) and audit.is_hip1692_class_jump(0.1)
+    assert not audit.is_hip1692_class_jump(9.99) and not audit.is_hip1692_class_jump(0.11)
+    assert type(audit.is_major_eirp_shift(np.float64(3.0))) is bool
+
+
+# ============================================================== classification
+def test_outcome_classes_follow_the_fixed_order():
+    unchanged = _result(_dr4(consolidated=_layer(10.0, 0.02), core=_layer(10.0, 0.02)))
+    assert unchanged["outcome_class"] == "unchanged" and unchanged["is_major_eirp_shift"] is False
+    assert unchanged["consolidated_differs_from_core"] is False
+
+    shifted = _dr4(consolidated=_layer(5.0, 0.02), core=_layer(5.0, 0.02))
+    measured = _result(shifted)
+    assert measured["eirp_ratio_dr4_vs_baseline"] == 4.0 and measured["is_major_eirp_shift"] is True
+    assert measured["outcome_class"] == "measurement_shift"
+    assert measured["parallax_shift_sigma_vs_dr3"] == pytest.approx(5.0 / math.hypot(0.02, 0.02))
+
+    nss_row = {"table": audit.NSS_TABLES[0], "matched_role": "primary", "source_id": SID}
+    assert _result(shifted, nss=[nss_row])["outcome_class"] == "model_change_nss"
+    flagged = {**shifted, "flags": {"source_id": SID, "non_single_star": "2"}}
+    assert _result(flagged)["outcome_class"] == "model_change_nss"
+    clear = {**shifted, "flags": {"source_id": SID, "non_single_star": "0"}}
+    assert _result(clear)["outcome_class"] == "measurement_shift"
+    # NSS evidence without a major shift is recorded and changes no class.
+    quiet = _result(_dr4(consolidated=_layer(10.0, 0.02)), nss=[nss_row])
+    assert quiet["outcome_class"] == "unchanged" and quiet["has_nss_evidence"] is True
+
+    origin = _result(_dr4(consolidated=_layer(5.0, 0.02), core=_layer(10.0, 0.02)))
+    assert origin["outcome_class"] == "origin_change_consolidated_vs_core"
+    assert origin["consolidated_differs_from_core"] is True
+    assert origin["eirp_ratio_core_vs_baseline"] == 1.0 and origin["d_dr4_core_pc"] == 100.0
+    # The same shift with NSS evidence is attributed to the model first.
+    assert (
+        _result(_dr4(consolidated=_layer(5.0, 0.02), core=_layer(10.0, 0.02)), nss=[nss_row])[
+            "outcome_class"
+        ]
+        == "model_change_nss"
+    )
+
+    jump = _result(_dr4(consolidated=_layer(2.5, 0.02)))
+    assert jump["eirp_ratio_dr4_vs_baseline"] == 16.0 and jump["is_hip1692_class_jump"] is True
+    assert jump["outcome_class"] == "measurement_shift"
+    closer = _result(_dr4(consolidated=_layer(40.0, 0.02)))
+    assert (
+        closer["eirp_ratio_dr4_vs_baseline"] == 0.0625 and closer["is_hip1692_class_jump"] is True
+    )
+
+
+def test_a_first_gaia_parallax_is_never_a_dr3_to_dr4_jump():
+    legacy = _baseline(100.0, source=audit.BASELINE_LEGACY, legacy=None)
+    first = _result(_dr4(consolidated=_layer(1.0, 0.02)), baseline=legacy)
+    assert first["eirp_ratio_dr4_vs_baseline"] == 100.0 and first["d_dr4_pc"] == 1000.0
+    assert first["outcome_class"] == "first_gaia_parallax"
+    assert first["parallax_shift_sigma_vs_dr3"] is None
+    record = {
+        "result": first,
+        "identity": IDENTITY,
+        "stage_a": None,
+        "stage_b": None,
+        "stage_c": None,
+        "dr4": _dr4(consolidated=_layer(1.0, 0.02)),
+        "nss": [],
+        "target_name": "TEST STAR",
+        "pointing_corrected": False,
+    }
+    summary = audit.summarize([record])
+    assert summary["dr3_parallax_baseline"] == {
+        "n_targets": 0,
+        "n_with_dr4_distance": 0,
+        "n_major_eirp_shift": 0,
+        "n_hip1692_class_jump": 0,
+    }
+    assert summary["legacy_distance_baseline"]["n_major_eirp_shift"] == 1
+    assert summary["outcome_class"]["first_gaia_parallax"] == 1
+
+
+def test_an_unresolved_identity_reports_no_dr4_number():
+    for status in ("ambiguous_match", "unmatched"):
+        identity = {**IDENTITY, "identity_status": status, "dr4_source_id": None}
+        result = _result(_dr4(), identity=identity)
+        assert result["outcome_class"] == status
+        assert result["d_dr4_pc"] is None and result["parallax_mas"] is None
+        assert result["dr4_basis"] is None and result["dr4_dist_source"] == audit.LEGACY_FALLBACK
+        assert result["dr4_adopted_dist_pc"] == 95.0
+        assert result["identity_position_consistent"] is None
+
+
+def test_the_basis_is_declared_by_layer_presence_not_by_quality():
+    core_only = _result(_dr4(core=_layer(10.0, 0.02)))
+    assert core_only["dr4_basis"] == "core"
+    assert core_only["dr4_basis_table"] == "gaiadr4.all_source_astrometry"
+    assert core_only["d_dr4_pc"] == 100.0 and core_only["consolidated_differs_from_core"] is None
+    bright = _result(_dr4(bright=_layer(10.0, 0.25)))
+    assert bright["dr4_basis"] == "bright"
+    assert bright["dr4_basis_table"] == "gaiadr4.bright_source_astrometry"
+    # A consolidated row with no usable parallax is still the basis: the better core
+    # solution is counted, not silently substituted.
+    kept = _result(_dr4(consolidated=_layer(10.0, 5.0), core=_layer(10.0, 0.02)))
+    assert kept["dr4_basis"] == "consolidated" and kept["d_dr4_pc"] is None
+    assert kept["alternative_usable_layers"] == ["core"]
+    assert kept["outcome_class"] == "no_usable_parallax"
+
+
+def test_no_rule_treats_a_sentinel_differently_from_any_other_target(tables):
+    dr4 = _dr4(consolidated=_layer(2.5, 0.02), core=_layer(2.5, 0.02))
+    plain = _result(dr4)
+    for name, role in SENTINEL_ROLES.items():
+        named = _result(dr4, target={**TARGET, "target_name": name, "sentinel_role": role})
+        assert named == plain
+    assert not set(tables.cases.values()) & set(SENTINEL_ROLES)  # none is scripted
+
+
+def test_null_ruwe_and_unusual_astrometric_params_are_preserved_not_filtered(
+    frozen, rehearsal, tables
+):
+    null_ruwe = _case(rehearsal, tables, "ruwe_null")
+    basis = null_ruwe["dr4"][null_ruwe["result"]["dr4_basis"]]
+    assert basis["ruwe"] is None and null_ruwe["dr4"]["core"]["ruwe"] is None
+    assert null_ruwe["result"]["d_dr4_pc"] is not None
+    assert null_ruwe["result"]["outcome_class"] == "unchanged"
+
+    six = _case(rehearsal, tables, "astrometric_params_63")
+    assert six["dr4"]["consolidated"]["astrometric_params"] == 63
+    assert six["dr4"]["core"]["astrometric_params"] == 63
+    assert six["result"]["d_dr4_pc"] is not None
+
+    two = _case(rehearsal, tables, "no_proper_motion")
+    assert two["dr4"]["core"]["astrometric_params"] == 3
+    assert two["dr4"]["core"]["parallax_mas"] is None
+
+    summary = rehearsal["doc"]["summary"]
+    assert summary["n_basis_ruwe_null"] == 1
+    # No frozen template selects on quality: nothing can be filtered server-side.
+    for query in frozen.queries.values():
+        where = query.adql_template.partition(" WHERE ")[2].lower()
+        for column in ("ruwe", "astrometric_params", "parallax", "quality_flag", "spurious"):
+            assert column not in where, (query.query_id, column)
+    assert "astrometric_params_solved" not in json.dumps(
+        [q.adql_template for q in frozen.queries.values()]
+    )
+
+
+def test_core_only_sources_are_retained(rehearsal, tables):
+    record = _case(rehearsal, tables, "core_only")
+    assert record["dr4"]["consolidated"] is None and record["dr4"]["core"] is not None
+    assert record["dr4"]["flags"]["in_gaia_source"] == "false"
+    assert record["result"]["dr4_basis"] == "core" and record["result"]["d_dr4_pc"] is not None
+    assert record["identity"]["identity_status"] == "matched"
+    assert rehearsal["doc"]["summary"]["n_core_only"] == 1
+    assert rehearsal["doc"]["summary"]["dr4_basis"]["core"] == 1
+
+    origin = _case(rehearsal, tables, "origin_change")
+    assert origin["result"]["outcome_class"] == "origin_change_consolidated_vs_core"
+    assert origin["dr4"]["consolidated"]["astrometry_origin"] == "nss"
+    assert origin["dr4"]["core"]["parallax_mas"] != origin["dr4"]["consolidated"]["parallax_mas"]
+
+
+# ============================================================ non-single stars
+def test_nss_resolved_pair_is_matched_on_both_id_columns(mod, frozen, rehearsal, tables):
+    template = frozen.queries["nss_resolved_pair"].adql_template
+    assert "source_id IN ({id_list})" in template
+    assert "source_id_secondary IN ({id_list})" in template
+    spec_text = (ROOT / "data/missions" / JOB / "spec.json").read_text("utf-8")
+    assert "nss_solution_type" not in spec_text
+    for table in audit.NSS_TABLES:
+        columns = audit.TABLE_COLUMNS[table]
+        assert "nss_solution_type" not in columns
+        assert ("solution_type" in columns) == (not table.endswith("nss_multiplicity"))
+
+    pair = _case(rehearsal, tables, "nss_resolved_pair_secondary")
+    (row,) = pair["nss"]
+    assert row["table"] == "gaiadr4.nss_resolved_pair" and row["matched_role"] == "secondary"
+    assert row["source_id_secondary"] == pair["identity"]["dr4_source_id"]
+    assert row["source_id"] != pair["identity"]["dr4_source_id"]  # the primary is another source
+    assert row["solution_type"] == "ResolvedPair" and row["separation_mas"] == 820.0
+    assert pair["result"]["has_nss_evidence"] is True
+    assert pair["result"]["outcome_class"] == "model_change_nss"
+    # The query that found it named the id in both columns.
+    sent = [q for q in rehearsal["server"].adql_log if "gaiadr4.nss_resolved_pair" in q]
+    assert sent and all(q.count(pair["identity"]["dr4_source_id"]) in (0, 2) for q in sent)
+    assert any(q.count(pair["identity"]["dr4_source_id"]) == 2 for q in sent)
+
+    orbit = _case(rehearsal, tables, "nss_two_body_shift")
+    assert {r["table"] for r in orbit["nss"]} == {
+        "gaiadr4.nss_two_body_orbit",
+        "gaiadr4.nss_multiplicity",
+    }
+    assert {r["matched_role"] for r in orbit["nss"]} == {"primary"}
+    assert orbit["dr4"]["flags"]["non_single_star"] == "2"
+    assert orbit["result"]["outcome_class"] == "model_change_nss"
+    (two_body,) = [r for r in orbit["nss"] if r["table"].endswith("two_body_orbit")]
+    assert two_body["solution_type"] == "Orbital" and two_body["period_days"] == 412.5
+
+    calm = _case(rehearsal, tables, "nss_acceleration_unchanged")
+    assert calm["result"]["has_nss_evidence"] is True
+    assert calm["result"]["outcome_class"] == "unchanged"
+    assert rehearsal["doc"]["summary"]["n_with_nss_evidence"] == 3
+    assert rehearsal["doc"]["summary"]["n_nss_rows"] == 4
+
+
+def test_nss_rows_keep_string_ids_and_refuse_unknown_tables():
+    table = "gaiadr4.nss_resolved_pair"
+    cells = dict.fromkeys(audit.TABLE_COLUMNS[table])
+    cells.update(source_id="77", source_id_secondary=SID, solution_type="ResolvedPair")
+    row = audit.nss_row(table, cells, "secondary")
+    assert (row["source_id"], row["source_id_secondary"]) == ("77", SID)
+    with pytest.raises(SchemaValidationError):
+        audit.nss_row(table, {**cells, "source_id_secondary": int(SID)}, "secondary")
+    with pytest.raises(SchemaValidationError):
+        audit.nss_row("gaiadr4.nss_non_linear_spectro", cells, "primary")
+    with pytest.raises(SchemaValidationError):
+        audit.nss_row(table, cells, "tertiary")
+    incomplete = {k: v for k, v in cells.items() if k != "solution_type"}
+    with pytest.raises(SchemaValidationError, match="solution_type"):
+        audit.nss_row(table, incomplete, "primary")
+
+
+# ========================================================== Stage C: bright stars
+def _bright_row(ra=10.0, dec=20.0, matched=None, source_id="55"):
+    return {
+        "source_id": source_id,
+        "matched_source_id": matched,
+        "ref_epoch_yr": 2017.5,
+        "ra_deg": ra,
+        "dec_deg": dec,
+        "pmra_mas_yr": 0.0,
+        "pmdec_mas_yr": 0.0,
+    }
+
+
+def test_the_bright_table_matches_by_position_only_at_v_4_5_or_brighter():
+    row = _bright_row()
+    for vmag, expected in ((1.0, True), (4.5, True), (4.5001, False), (8.0, False), (None, False)):
+        stage = audit.resolve_stage_c({**TARGET, "vmag": vmag}, [row], None)
+        assert (stage["status"] == "matched_by_position") is expected, vmag
+        assert stage["candidates"][0]["positional"] is expected
+    # An id link holds at any magnitude, by matched_source_id or by the row's own id.
+    linked = audit.resolve_stage_c(TARGET, [_bright_row(ra=10.5, matched=SID)], SID)
+    assert linked["status"] == "matched_by_id" and linked["matched_source_id"] == SID
+    own = audit.resolve_stage_c(TARGET, [_bright_row(ra=10.5, source_id=SID)], SID)
+    assert own["status"] == "matched_by_id" and own["bright_source_id"] == SID
+    two = [_bright_row(source_id="55"), _bright_row(dec=20.0002, source_id="56")]
+    assert audit.resolve_stage_c({**TARGET, "vmag": 2.0}, two, None)["status"] == "ambiguous"
+    far = audit.resolve_stage_c({**TARGET, "vmag": 2.0}, [_bright_row(dec=20.01)], None)
+    assert far["status"] == "none" and far["candidates"] == []
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_stage_c(TARGET, [_bright_row(matched=int(SID))], SID)
+
+
+def test_stage_c_never_overrules_an_earlier_ambiguity():
+    ambiguous_a = audit.resolve_stage_a("11", "catalog", [_edge("11", "22"), _edge("11", "23")], [])
+    by_position = audit.resolve_stage_c({**TARGET, "vmag": 2.0}, [_bright_row()], None)
+    identity = audit.resolve_identity(ambiguous_a, None, by_position)
+    assert identity["identity_status"] == "ambiguous_match" and identity["bright_source_id"] is None
+    # Stage B is present exactly when Stage A resolved nothing.
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_identity(None, None, by_position)
+    matched_a = audit.resolve_stage_a("11", "catalog", [_edge("11", "22")], [])
+    empty_b = audit.resolve_stage_b(TARGET, [], cone_radius=60 * u.arcsec, escalated=False)
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_identity(matched_a, empty_b, None)
+    found = audit.resolve_identity(None, empty_b, by_position)
+    assert found == {
+        "identity_status": "matched",
+        "resolution_stage": "C",
+        "dr4_source_id": "55",
+        "layer_source_id": None,
+        "bright_source_id": "55",
+    }
+    assert audit.identity_source_ids(found) == ("55",)
+
+
+def test_bright_targets_are_resolved_by_the_pipeline(frozen, rehearsal, tables):
+    record = _case(rehearsal, tables, "bright_position")
+    assert record["vmag"] <= audit.BRIGHT_VMAG == 4.5
+    assert record["stage_a"] is None and record["stage_b"]["status"] == "unmatched"
+    assert record["stage_c"]["status"] == "matched_by_position"
+    assert record["identity"]["resolution_stage"] == "C"
+    assert record["identity"]["layer_source_id"] is None
+    assert record["dr4"]["core"] is None and record["dr4"]["bright"] is not None
+    assert record["result"]["dr4_basis"] == "bright" and record["result"]["d_dr4_pc"] is not None
+    assert record["result"]["outcome_class"] == "first_gaia_parallax"
+
+    cross = _case(rehearsal, tables, "bright_matched_source")
+    assert cross["identity"]["resolution_stage"] == "C"
+    assert cross["identity"]["layer_source_id"] == cross["stage_c"]["matched_source_id"]
+    assert cross["dr4"]["core"]["source_id"] == cross["identity"]["layer_source_id"]
+    assert cross["dr4"]["bright"]["matched_source_id"] == cross["identity"]["layer_source_id"]
+    assert cross["result"]["dr4_basis"] == "consolidated"  # the declared priority
+
+    linked = _case(rehearsal, tables, "bright_id_link")
+    assert linked["identity"]["resolution_stage"] == "A"
+    assert linked["stage_c"]["status"] == "matched_by_id"
+    assert linked["dr4"]["bright"]["matched_source_id"] == linked["identity"]["dr4_source_id"]
+
+    absent = _case(rehearsal, tables, "bright_absent")
+    assert absent["identity"]["identity_status"] == "unmatched"
+    assert absent["stage_c"]["status"] == "none"
+
+    bright = [
+        t
+        for t in frozen.inputs.targets
+        if t.bridge_dr3_source_id is None and t.vmag is not None and t.vmag <= audit.BRIGHT_VMAG
+    ]
+    stages = [rehearsal["by_name"][t.target_name]["identity"]["resolution_stage"] for t in bright]
+    assert len(bright) == 45 and stages.count("C") == 41 and stages.count(None) == 3
+
+
+# ============================================= record integrity and recomputation
+def test_layers_must_belong_to_the_resolved_identity(rehearsal, tables):
+    record = _copy(_case(rehearsal, tables, "measurement_shift"))
+    assert audit.rebuild_target_record(record) == record
+    other = _copy(record)
+    other["dr4"]["core"]["source_id"] = "424242"
+    with pytest.raises(ProvenanceError, match="another source"):
+        audit.rebuild_target_record(other)
+    unresolved = _copy(_case(rehearsal, tables, "split_two_probable"))
+    unresolved["dr4"]["core"] = record["dr4"]["core"]
+    with pytest.raises(ProvenanceError, match="no identity"):
+        audit.rebuild_target_record(unresolved)
+    stray = _copy(_case(rehearsal, tables, "nss_two_body_shift"))
+    stray["nss"][0]["source_id"] = "424242"
+    with pytest.raises(ProvenanceError, match="NSS row"):
+        audit.rebuild_target_record(stray)
+
+
+def test_the_rehearsal_document_is_recomputed_from_its_stored_inputs(mod, frozen, rehearsal):
+    doc = rehearsal["doc"]
+    record = GaiaDr4Bl692RehearsalFile.model_validate(doc)
+    assert record.data_tier == "synthetic_proxy" and doc["code_git_sha"] == "synthetic"
+    assert doc["description"].startswith("SYNTHETIC REHEARSAL")
+    assert audit.overlay_mismatches(doc) == []
+    recomputed = audit.recompute_gaia_dr4_overlay(doc)
+    assert recomputed["content_sha256"] == doc["content_sha256"]
+    assert recomputed["n_distinct_targets"] == 692
+    assert doc["rules"] == audit.frozen_rules()
+    assert doc["mission_spec_sha256"] == SPEC_SHA256 == frozen.spec_sha256
+    assert doc["reference_epoch"] == "J2017.5" and doc["hipparcos2_tables_present"] is False
+    assert [t["table_name"] for t in doc["pinned_tables"]] == list(audit.PINNED_TABLES)
+    assert len(audit.overlay_bytes(doc)) < frozen.output_max_bytes == 4_999_999
+    _, detail = mod.check_document(frozen, doc)
+    assert "692 distinct targets (14 corrected pointings), 524 DR3 ids bridged" in detail
+
+    # A stored derived value that was edited is caught, sealed again or not.
+    for path, value in (
+        (("result", "d_dr4_pc"), 1.0),
+        (("result", "outcome_class"), "unchanged"),
+        (("identity", "identity_status"), "matched"),
+        (("stage_a", "topology"), "one_to_one"),
+    ):
+        forged = _copy(doc)
+        index = next(
+            i
+            for i, t in enumerate(forged["targets"])
+            if t[path[0]] is not None and t[path[0]][path[1]] != value
+        )
+        forged["targets"][index][path[0]][path[1]] = value
+        forged = audit.seal_overlay(forged)
+        assert audit.overlay_mismatches(forged), path
+        with pytest.raises(ProvenanceError, match="offline recomputation"):
+            mod.check_document(frozen, forged)
+    counted = audit.seal_overlay({**doc, "summary": {**doc["summary"], "n_core_only": 0}})
+    assert any(m.startswith("summary.n_core_only") for m in audit.overlay_mismatches(counted))
+    decided = audit.seal_overlay(
+        {**doc, "decision": {**doc["decision"], "outcome": "qualified_null"}}
+    )
+    assert any(m.startswith("decision.outcome") for m in audit.overlay_mismatches(decided))
+    unsealed = {**doc, "fetched_at_utc": "2026-01-01T00:00:00Z"}
+    assert audit.overlay_mismatches(unsealed) == [
+        "content_sha256: the document does not hash to its own seal"
+    ]
+
+
+def test_the_document_is_bound_to_the_locked_catalog_row_by_row(mod, frozen, rehearsal):
+    doc = rehearsal["doc"]
+    # A self-consistent forgery of a baseline distance still fails: it is not the catalog's.
+    forged = _copy(doc)
+    index = next(i for i, t in enumerate(forged["targets"]) if t["result"]["d_dr4_pc"])
+    forged["targets"][index]["baseline"]["dist_pc"] *= 3.0
+    with pytest.raises(ProvenanceError, match="baseline is not the locked"):
+        mod.check_document(frozen, _reforge(forged))
+    moved = _copy(doc)
+    moved["targets"][index]["ra_j2000_deg"] += 1e-6
+    with pytest.raises(ProvenanceError, match="not the locked catalog's"):
+        mod.check_document(frozen, _reforge(moved))
+    # Dropping a target's DR3 bridge (to send it through the positional stage) is caught.
+    idless = _copy(doc)
+    index = next(i for i, t in enumerate(idless["targets"]) if t["stage_a"] is None)
+    donor = next(t for t in doc["targets"] if t["stage_a"] and t["stage_a"]["status"] == "matched")
+    idless["targets"][index]["stage_a"] = {**donor["stage_a"]}
+    with pytest.raises((ProvenanceError, SchemaValidationError)):
+        mod.check_document(frozen, audit.seal_overlay(idless))
+    for key in ("bl_692_csv_sha256", "isaacson_overlay_sha256", "mission_spec_sha256"):
+        with pytest.raises(ProvenanceError, match=key):
+            mod.check_document(frozen, audit.seal_overlay({**doc, key: "0" * 64}))
+    with pytest.raises(ProvenanceError, match="frozen rules"):
+        rules = {**doc["rules"], "min_parallax_snr": 3.0}
+        mod.check_document(frozen, audit.seal_overlay({**doc, "rules": rules}))
+
+
+def test_decision_rule_and_sentinel_verdicts():
+    def summary(matched, evaluable, shifted):
+        return {
+            "identity_status": {"matched": matched},
+            "dr3_parallax_baseline": {
+                "n_with_dr4_distance": evaluable,
+                "n_major_eirp_shift": shifted,
+            },
+        }
+
+    ok, failed = {"controls_passed": True}, {"controls_passed": False}
+    assert audit.decide(summary(692, 517, 0), ok)["outcome"] == "qualified_null"
+    assert audit.decide(summary(692, 517, 1), ok)["outcome"] == "qualified_failed_screen"
+    assert audit.decide(summary(554, 414, 0), ok)["outcome"] == "qualified_null"
+    assert audit.decide(summary(553, 517, 0), ok)["outcome"] == "underpowered"
+    assert audit.decide(summary(692, 413, 3), ok)["outcome"] == "underpowered"
+    # A failed control reports no finding, whatever the counts say.
+    assert audit.decide(summary(692, 517, 0), failed)["outcome"] == "inconclusive"
+    assert audit.decide(summary(692, 517, 40), failed)["outcome"] == "inconclusive"
+    assert set(audit.DECISIONS) == {
+        "qualified_null",
+        "qualified_failed_screen",
+        "inconclusive",
+        "underpowered",
+    }
+    hip = audit.ROLE_DISTANCE_REFERENCE
+    assert audit.sentinel_verdict(hip, "unchanged") == "dr3_distance_confirmed"
+    for revised in ("measurement_shift", "model_change_nss", "origin_change_consolidated_vs_core"):
+        assert audit.sentinel_verdict(hip, revised) == "dr3_distance_revised"
+    assert audit.sentinel_verdict(hip, "unmatched") == "not_evaluable"
+    for role in (audit.ROLE_TWO_PARAMETER, audit.ROLE_LEGACY_FALLBACK):
+        assert audit.sentinel_verdict(role, "first_gaia_parallax") == "graduated_to_dr4_parallax"
+        assert audit.sentinel_verdict(role, "no_usable_parallax") == "not_graduated"
+
+
+def test_rehearsal_counts_control_and_sentinel_table(rehearsal, tables):
+    doc = rehearsal["doc"]
+    summary, controls = doc["summary"], doc["controls"]
+    assert summary["n_targets"] == summary["n_distinct_targets"] == doc["n_targets"] == 692
+    assert sum(summary["outcome_class"].values()) == 692
+    assert sum(summary["identity_status"].values()) == 692
+    assert summary["identity_status"] == {"matched": 685, "ambiguous_match": 2, "unmatched": 5}
+    assert summary["dr3_parallax_baseline"] == {
+        "n_targets": 517,
+        "n_with_dr4_distance": 514,
+        "n_major_eirp_shift": 5,
+        "n_hip1692_class_jump": 1,
+    }
+    assert summary["legacy_distance_baseline"]["n_targets"] == 175
+    assert summary["outcome_class"]["first_gaia_parallax"] == 168
+    # The one inconsistent Stage A identity is the scripted one: the control sees it.
+    odd = _case(rehearsal, tables, "position_inconsistent")
+    assert odd["result"]["identity_position_consistent"] is False
+    assert odd["result"]["identity_position_separation_arcsec"] == pytest.approx(8.0, abs=0.7)
+    assert (controls["n_controls"], controls["n_controls_recovered"]) == (520, 519)
+    assert controls["controls_passed"] is True
+    assert doc["decision"]["outcome"] == "qualified_failed_screen"
+    assert doc["decision"]["n_major_eirp_shift_dr3_baseline"] == 5
+
+    jump = _case(rehearsal, tables, "hip1692_class_jump")
+    assert jump["result"]["is_hip1692_class_jump"] is True
+    assert jump["result"]["eirp_ratio_dr4_vs_baseline"] == pytest.approx(16.0, rel=0.05)
+    low = _case(rehearsal, tables, "low_snr_fallback")
+    assert low["result"]["parallax_snr"] == pytest.approx(3.0)
+    assert low["result"]["dr4_dist_source"] == "legacy_fallback"
+    assert _case(rehearsal, tables, "bias_null")["result"]["d_dr4_bias_corrected_pc"] is None
+
+    rows = doc["sentinels"]
+    # One row per pre-registered sentinel: by role, then catalog order.
+    assert {r["target_name"]: r["role"] for r in rows} == SENTINEL_ROLES
+    index = {t["target_name"]: t["target_index"] for t in doc["targets"]}
+    order = [(audit.SENTINEL_ROLE_ORDER.index(r["role"]), index[r["target_name"]]) for r in rows]
+    assert order == sorted(order) and len(rows) == 8
+    assert all(r["verdict"] == audit.sentinel_verdict(r["role"], r["outcome_class"]) for r in rows)
+    assert (rows[0]["target_name"], rows[0]["dr3_source_id"]) == HIP1692_REFERENCE
+    assert {r["dr3_source_id"] for r in rows[1:3]} == set(TWO_PARAMETER_DR3_IDS.values())
+
+
+# ============================================================== overlay schema
+def test_the_promoted_schema_accepts_only_a_clean_complete_reproduced_run(live, rehearsal):
+    doc = live["doc"]
+    record = GaiaDr4Bl692OverlayFile.model_validate(doc)
+    assert record.data_tier == "reproduced_archive" and record.code_git_sha == CLEAN_SHA
+    assert record.n_targets == 692 and record.primary_mirror == ESA
+    with pytest.raises(ValidationError):
+        GaiaDr4Bl692OverlayFile.model_validate(rehearsal["doc"])  # synthetic_proxy
+    with pytest.raises(ValidationError):
+        GaiaDr4Bl692RehearsalFile.model_validate(doc)
+    for sha in ("dirty", "unknown", "a" * 39, "A" * 40, "synthetic"):
+        with pytest.raises((ValidationError, FermiDeskError)):
+            GaiaDr4Bl692OverlayFile.model_validate({**doc, "code_git_sha": sha})
+    with pytest.raises((ValidationError, FermiDeskError)):
+        GaiaDr4Bl692OverlayFile.model_validate({**doc, "unexpected": 1})
+    short = {**doc, "targets": doc["targets"][:-1], "n_targets": 691}
+    short["summary"] = {**doc["summary"], "n_targets": 691}
+    with pytest.raises((ValidationError, FermiDeskError)):
+        GaiaDr4Bl692OverlayFile.model_validate(short)
+    twice = _copy(doc)
+    twice["targets"][1]["target_name"] = twice["targets"][0]["target_name"]
+    with pytest.raises((ValidationError, FermiDeskError)):
+        GaiaDr4Bl692OverlayFile.model_validate(twice)
+    failed = _copy(doc)
+    failed["query_batches"][3].update(status="failed", failure="ReplyRefused: overflow")
+    with pytest.raises((ValidationError, FermiDeskError)):
+        GaiaDr4Bl692OverlayFile.model_validate(failed)
+    for change in (
+        {"query_status_trailing": "OVERFLOW"},
+        {"query_status_leading": None},
+        {"query_status_leading": "ERROR"},
+        {"votable_complete": False},
+        {"n_rows": 10**6},
+        {"maxrec": 5},
+    ):
+        accepted = _copy(doc)
+        accepted["query_batches"][3].update(change)
+        with pytest.raises((ValidationError, FermiDeskError)):
+            GaiaDr4Bl692OverlayFile.model_validate(accepted)
+    foreign = _copy(doc)
+    foreign["query_batches"][0]["mirror"] = AIP
+    with pytest.raises((ValidationError, FermiDeskError)):
+        GaiaDr4Bl692OverlayFile.model_validate(foreign)
+    with pytest.raises((ValidationError, FermiDeskError)):
+        GaiaDr4Bl692OverlayFile.model_validate({**doc, "verifier_mirror": AIP})
+
+
+# =============================================================== VOTable reading
+def test_votable_cells_stay_text_and_statuses_are_read_on_both_sides(mod):
+    raw = mod.render_votable(("source_id", "parallax"), [(SID, "12.5"), ("7", None)])
+    reply = mod.parse_votable(raw)
+    assert reply.columns == ("source_id", "parallax")
+    assert reply.rows == ((SID, "12.5"), ("7", None))
+    assert all(type(cell) is str for cell in reply.rows[0])
+    assert (reply.query_status_leading, reply.query_status_trailing) == ("OK", None)
+    assert reply.votable_complete and reply.raw_sha256 == hashlib.sha256(raw).hexdigest()
+    assert mod.reply_problems(reply, 2, ("source_id", "parallax")) == []
+    assert mod.reply_problems(reply, 3) == ["row_count_mismatch"]
+    assert mod.reply_problems(reply, 2, ("source_id", "plx")) == ["unexpected_columns"]
+
+    def problems(count=1, **kwargs):
+        return mod.reply_problems(
+            mod.parse_votable(mod.render_votable(("a",), [("1",)], **kwargs)), count
+        )
+
+    assert problems(trailing="OVERFLOW") == ["overflow"]
+    assert problems(status="OVERFLOW") == ["overflow"]
+    assert problems(status="ERROR") == ["query_error"]
+    assert problems(status=None) == ["missing_query_status"]
+    assert problems(status="PARTIAL") == ["unknown_query_status:PARTIAL"]
+    assert problems(truncate=True) == ["votable_incomplete"]
+    assert problems(nrows=True) == [] and problems(count=2, nrows=True) == ["row_count_mismatch"]
+    # nrows says one row but the stream holds none.
+    declared = mod.render_votable(("a",), [("1",)], nrows=True).replace(
+        b"<TR><TD>1</TD></TR>\n", b""
+    )
+    assert "row_count_mismatch" in mod.reply_problems(mod.parse_votable(declared), 1)
+    ragged = raw.replace(b"<TD>12.5</TD>", b"")
+    assert "row_count_mismatch" in mod.reply_problems(mod.parse_votable(ragged), 2)
+    with pytest.raises(mod.ArchiveReplyError, match="BINARY2"):
+        mod.parse_votable(
+            raw.replace(b"<TABLEDATA>", b"<BINARY2><STREAM>AAAA</STREAM></BINARY2><TABLEDATA>")
+        )
+    with pytest.raises(mod.ArchiveReplyError, match="document type"):
+        mod.parse_votable(b'<!DOCTYPE x [<!ENTITY e "boom">]>' + raw)
+    assert mod.parse_votable(b"not xml at all").votable_complete is False
+    assert mod.count_star_adql("SELECT a, b FROM t WHERE a IN (1)") == (
+        "SELECT COUNT(*) AS n FROM t WHERE a IN (1)"
+    )
+    with pytest.raises(mod.RunnerError):
+        mod.count_star_adql("DELETE FROM t")
+
+
+# ============================================================ rate-limit discipline
+class _Script:
+    """An opener that replays scripted replies / failures and records every call."""
+
+    def __init__(self, *steps):
+        self.steps, self.calls = list(steps), []
+
+    def __call__(self, method, url, data):
+        self.calls.append((method, url, data))
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+BASE = "https://gea.esac.esa.int/tap-server/tap"
+
+
+def _client(mod, opener, seed=7, **kwargs):
+    clock = mod.VirtualTime()
+    client = mod.RateLimitedClient(
+        opener,
+        allowed_prefixes=(BASE,),
+        rng=np.random.default_rng(seed),
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        **kwargs,
+    )
+    return client, clock
+
+
+def test_requests_are_spaced_and_retried_with_seeded_jitter_honouring_retry_after(mod):
+    ok = mod.HttpReply(200, {}, b"ok")
+    opener = _Script(ok, ok, mod.HttpFailure(503, "busy", 120.0), mod.HttpFailure(429, "slow"), ok)
+    client, clock = _client(mod, opener)
+    client.request("GET", f"{BASE}/async/a/phase")
+    client.request("GET", f"{BASE}/async/a/phase")
+    assert clock.slept == [1.5]  # at least 1.5 s between requests to one endpoint
+    assert client.request("GET", f"{BASE}/async/a/phase").body == b"ok"
+    assert client.n_attempts == 5 and len(opener.calls) == 5
+    spacing, first_retry, second_retry = clock.slept[1:]
+    assert spacing == 1.5
+    assert first_retry == 120.0  # the server's Retry-After, longer than the back-off
+    assert 10.0 <= second_retry <= 15.0  # 5 s * 2**1 with up to 50% jitter
+    again, clock2 = _client(
+        mod, _Script(ok, ok, mod.HttpFailure(503, "busy", 120.0), mod.HttpFailure(429, "slow"), ok)
+    )
+    for _ in range(3):
+        again.request("GET", f"{BASE}/async/a/phase")
+    assert clock2.slept == clock.slept  # the jitter is seeded, not wall-clock noise
+
+    # At most two retries; then the failure is reported with its status.
+    opener = _Script(*[mod.HttpFailure(429, "slow")] * 4)
+    client, clock = _client(mod, opener)
+    with pytest.raises(mod.TransportError) as caught:
+        client.request("GET", f"{BASE}/async")
+    assert caught.value.status == 429 and len(opener.calls) == 3 and len(clock.slept) == 2
+    # A connection failure is retried the same way.
+    opener = _Script(mod.HttpFailure(None, "reset"), ok)
+    client, _ = _client(mod, opener)
+    assert client.request("GET", f"{BASE}/async").status == 200
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_a_refusal_is_never_retried(mod, status):
+    opener = _Script(mod.HttpFailure(status, "refused"), mod.HttpReply(200, {}, b""))
+    client, clock = _client(mod, opener)
+    with pytest.raises(mod.TransportError) as caught:
+        client.request("POST", f"{BASE}/async", b"x")
+    assert caught.value.status == status and len(opener.calls) == 1 and clock.slept == []
+
+
+def test_the_client_refuses_what_the_discipline_forbids(mod):
+    opener = _Script()
+    client, _ = _client(mod, opener)
+    for url in (
+        "https://example.org/tap/async",
+        "http://gea.esac.esa.int/tap-server/tap/async",
+        "https://gea.esac.esa.int/tap-server/login",
+    ):
+        with pytest.raises(mod.RunnerError, match="frozen endpoints"):
+            client.request("GET", url)
+    assert opener.calls == []
+    with pytest.raises(ValueError):
+        _client(mod, opener, min_interval=0.5)
+    with pytest.raises(ValueError):
+        _client(mod, opener, max_retries=3)
+    with pytest.raises(TypeError):
+        mod.RateLimitedClient(opener, allowed_prefixes=(BASE,), rng=None)
+    # A Retry-After beyond the cap stops the run instead of sleeping through it.
+    opener = _Script(mod.HttpFailure(503, "maintenance", 7200.0))
+    client, clock = _client(mod, opener)
+    with pytest.raises(mod.TransportError, match="resume later"):
+        client.request("GET", f"{BASE}/async")
+    assert clock.slept == [] and len(opener.calls) == 1
+    assert mod.parse_retry_after("90") == 90.0 and mod.parse_retry_after("soon") is None
+    assert mod.parse_retry_after(None) is None
+
+
+# =================================================================== async TAP
+def test_one_async_job_is_created_polled_downloaded_and_deleted(mod, frozen, tables):
+    archive, server, clock = mod.synthetic_archive(frozen, tables)
+    adql = frozen.queries[audit.QUERY_BRIGHT].adql_template
+    raw = archive.service.run(adql, 100)
+    assert mod.parse_votable(raw).columns == audit.QUERY_COLUMNS[audit.QUERY_BRIGHT]
+    job = f"{frozen.endpoints[ESA]}/async/synthetic000001"
+    assert server.requests == [
+        ("POST", f"{frozen.endpoints[ESA]}/async"),
+        ("GET", f"{job}/phase"),
+        ("GET", f"{job}/phase"),
+        ("GET", f"{job}/results/result"),
+        ("DELETE", job),
+    ]
+    (form,) = server.form_log
+    assert form == {
+        "REQUEST": "doQuery",
+        "LANG": "ADQL",
+        "FORMAT": "votable_plain",
+        "PHASE": "RUN",
+        "MAXREC": "100",
+        "QUERY": adql,
+    }
+    assert server.jobs == {} and server.max_live_jobs == 1
+    assert len(clock.slept) >= 4 and min(clock.slept) >= 1.5
+
+    # A failed job is deleted too, and its error text is reported.
+    archive, server, _ = mod.synthetic_archive(
+        frozen, tables, faults=[{"query_id": audit.QUERY_BRIGHT, "kind": "job_error"}]
+    )
+    with pytest.raises(mod.JobFailed, match="injected job error"):
+        archive.service.run(adql, 100)
+    assert server.jobs == {} and server.n_created == server.n_deleted == 1
+    # A query that is not one of the frozen templates is an archive error, not a guess.
+    with pytest.raises(mod.JobFailed, match="not a frozen query"):
+        archive.service.run("SELECT source_id FROM gaiadr4.gaia_source WHERE ruwe < 1.4", 10)
+    assert server.jobs == {}
+
+
+def test_the_job_url_is_rebuilt_under_the_pinned_endpoint(mod):
+    votable = mod.render_votable(("n",), [("0",)])
+    opener = _Script(
+        mod.HttpReply(303, {"location": "https://evil.example/elsewhere/async/job42"}, b""),
+        mod.HttpReply(200, {}, b"COMPLETED\n"),
+        mod.HttpReply(200, {}, votable),
+        mod.HttpReply(200, {}, b""),
+    )
+    client, _ = _client(mod, opener)
+    service = mod.TapService(BASE, "votable_plain", client)
+    assert service.run("SELECT COUNT(*) AS n FROM t", 2) == votable
+    assert [(m, url) for m, url, _ in opener.calls] == [
+        ("POST", f"{BASE}/async"),
+        ("GET", f"{BASE}/async/job42/phase"),
+        ("GET", f"{BASE}/async/job42/results/result"),
+        ("DELETE", f"{BASE}/async/job42"),
+    ]
+    for reply in (
+        mod.HttpReply(200, {}, b"<html>welcome</html>"),  # not 303 See Other
+        mod.HttpReply(303, {}, b""),  # no Location
+        mod.HttpReply(303, {"location": f"{BASE}/async/a b?c"}, b""),
+    ):
+        client, _ = _client(mod, _Script(reply))
+        with pytest.raises(mod.ArchiveReplyError):
+            mod.TapService(BASE, "votable_plain", client).run("SELECT COUNT(*) AS n FROM t", 2)
+    # A result redirected off the pinned endpoint is refused; the job is still deleted.
+    opener = _Script(
+        mod.HttpReply(303, {"location": f"{BASE}/async/job7"}, b""),
+        mod.HttpReply(200, {}, b"COMPLETED"),
+        mod.HttpReply(303, {"location": "https://cdn.example/result.vot"}, b""),
+        mod.HttpReply(200, {}, b""),
+    )
+    client, _ = _client(mod, opener)
+    with pytest.raises(mod.RunnerError, match="frozen endpoints"):
+        mod.TapService(BASE, "votable_plain", client).run("SELECT COUNT(*) AS n FROM t", 2)
+    assert opener.calls[-1][:2] == ("DELETE", f"{BASE}/async/job7")
+    # An unknown phase is not waited on.
+    opener = _Script(
+        mod.HttpReply(303, {"location": f"{BASE}/async/job8"}, b""),
+        mod.HttpReply(200, {}, b"ARCHIVED"),
+        mod.HttpReply(200, {}, b""),
+    )
+    client, _ = _client(mod, opener)
+    with pytest.raises(mod.ArchiveReplyError, match="unknown UWS phase"):
+        mod.TapService(BASE, "votable_plain", client).run("SELECT COUNT(*) AS n FROM t", 2)
+
+
+def _bridge(frozen, n=100):
+    ids = [t.bridge_dr3_source_id for t in frozen.inputs.targets if t.bridge_dr3_source_id][:n]
+    return ids, audit.QUERY_BRIDGE_FORWARD
+
+
+def test_a_batch_is_a_count_twin_then_a_data_job_with_maxrec_count_plus_one(mod, frozen, tables):
+    archive, server, _ = mod.synthetic_archive(frozen, tables)
+    ids, query_id = _bridge(frozen)
+    adql = mod.id_adql(frozen, query_id, ids)
+    reply = archive.fetch(query_id, adql, len(ids))
+    count_form, data_form = server.form_log
+    assert count_form["QUERY"] == mod.count_star_adql(adql)
+    assert count_form["QUERY"].startswith("SELECT COUNT(*) AS n FROM gaiadr4.dr3_neighbourhood")
+    assert data_form["QUERY"] == adql
+    assert int(data_form["MAXREC"]) == len(reply.rows) + 1
+    assert all(f["PHASE"] == "RUN" and f["REQUEST"] == "doQuery" for f in server.form_log)
+    (batch,) = archive.batches
+    assert batch["status"] == "ok" and batch["batch_id"] == "bridge_forward:0000"
+    assert batch["count_star"] == batch["n_rows"] == len(reply.rows) == batch["maxrec"] - 1
+    assert batch["n_keys"] == 100 and batch["adql_sha256"] == mod.adql_sha256(adql)
+    assert (batch["query_status_leading"], batch["query_status_trailing"]) == ("OK", None)
+    # The ids went out as decimal text, exactly.
+    assert all(i in adql for i in ids) and re.search(r"[0-9]\.[0-9]|[0-9]e[0-9]", adql) is None
+    with pytest.raises(SchemaValidationError):
+        mod.id_adql(frozen, query_id, [int(ids[0])])
+    # A reply cut by MAXREC is marked OVERFLOW by the service and can never be accepted.
+    cut = mod.parse_votable(archive.service.run(adql, 3))
+    assert len(cut.rows) == 3 and "overflow" in mod.reply_problems(cut, len(reply.rows))
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("overflow", "overflow"),
+        ("error", "query_error"),
+        ("missing_status", "missing_query_status"),
+        ("unknown_status", "unknown_query_status:PARTIAL"),
+        ("truncated", "votable_incomplete"),
+        ("count_mismatch", "row_count_mismatch"),
+        ("job_error", "JobFailed"),
+    ],
+)
+@pytest.mark.parametrize("on_count", [False, True])
+def test_a_reply_that_fails_ruling_p4_is_refused_and_never_cached(
+    mod, frozen, tables, kind, reason, on_count
+):
+    ids, query_id = _bridge(frozen)
+    archive, server, _ = mod.synthetic_archive(
+        frozen, tables, faults=[{"query_id": query_id, "kind": kind, "count": on_count}]
+    )
+    with pytest.raises(mod.BatchFailed, match=re.escape(reason)):
+        archive.fetch(query_id, mod.id_adql(frozen, query_id, ids), len(ids))
+    (batch,) = archive.batches
+    assert batch["status"] == "failed" and reason in batch["failure"]
+    assert set(archive.cache.manifest) == {mod.BINDING_KEY}  # nothing was cached
+    assert server.jobs == {} and server.n_created == server.n_deleted
+    assert archive.consecutive_failures == 1 and not archive.open
+    with pytest.raises(mod.RunIncomplete):
+        mod.assemble_overlay(
+            frozen,
+            mod.RunResult([], False, 0),
+            archive,
+            data_tier="synthetic_proxy",
+            code_git_sha="synthetic",
+            clock=mod.Clock(),
+        )
+
+
+def test_an_oversized_or_timed_out_batch_is_bisected(mod, frozen, tables):
+    ids, query_id = _bridge(frozen)
+
+    def render(chunk):
+        return mod.id_adql(frozen, query_id, chunk)
+
+    whole, _, _ = mod.synthetic_archive(frozen, tables)
+    expected = sorted(whole.fetch(query_id, render(ids), len(ids)).rows)
+
+    archive, server, _ = mod.synthetic_archive(frozen, tables, max_rows=40)
+    replies = archive.fetch_keys(query_id, ids, render, 100)
+    assert [len(keys) for keys, _ in replies] == [25, 25, 25, 25]
+    assert sorted(row for _, reply in replies for row in reply.rows) == expected
+    assert [e["n_keys"] for e in archive.events] == [100, 50, 50]
+    assert all(e["event"] == "bisected" and "TooManyRows" in e["reason"] for e in archive.events)
+    assert all(b["status"] == "ok" and b["count_star"] <= 40 for b in archive.batches)
+    # The over-limit batches never sent a data query: only their COUNT(*) twins ran.
+    assert sum(not q.startswith(mod.COUNT_HEAD) for q in server.adql_log) == 4
+
+    archive, _, _ = mod.synthetic_archive(
+        frozen,
+        tables,
+        faults=[{"query_id": query_id, "kind": "timeout", "min_rows": 60, "times": 99}],
+        job_timeout=30.0,
+    )
+    replies = archive.fetch_keys(query_id, ids, render, 100)
+    assert [len(keys) for keys, _ in replies] == [50, 50]
+    assert sorted(row for _, reply in replies for row in reply.rows) == expected
+    assert "JobTimeout" in archive.events[0]["reason"]
+
+    # A single key that still times out cannot be bisected: the batch fails.
+    archive, _, _ = mod.synthetic_archive(
+        frozen,
+        tables,
+        faults=[{"query_id": query_id, "kind": "timeout", "times": 99}],
+        job_timeout=30.0,
+    )
+    with pytest.raises(mod.RunIncomplete):
+        archive.fetch_keys(query_id, ids[:1], render, 100)
+    assert archive.batches[-1]["status"] == "failed"
+    assert "JobTimeout" in archive.batches[-1]["failure"]
+
+
+def test_three_consecutive_failed_batches_open_the_circuit_breaker(mod, frozen, tables):
+    ids, query_id = _bridge(frozen)
+
+    def render(chunk):
+        return mod.id_adql(frozen, query_id, chunk)
+
+    archive, server, _ = mod.synthetic_archive(
+        frozen, tables, faults=[{"query_id": query_id, "kind": "error", "times": 99}]
+    )
+    with pytest.raises(mod.CircuitOpenError, match="3 consecutive failed batches"):
+        archive.fetch_keys(query_id, ids, render, 10)
+    assert [b["status"] for b in archive.batches] == ["failed"] * 3 and archive.open
+    sent = len(server.requests)
+    with pytest.raises(mod.CircuitOpenError):
+        archive.fetch(query_id, render(ids[:5]), 5)
+    assert len(server.requests) == sent  # nothing more is sent
+
+    # Two failures then a success close the count again: the breaker needs three in a row.
+    archive, _, _ = mod.synthetic_archive(
+        frozen, tables, faults=[{"query_id": query_id, "kind": "error", "times": 2}]
+    )
+    with pytest.raises(mod.RunIncomplete) as caught:
+        archive.fetch_keys(query_id, ids, render, 10)
+    assert not isinstance(caught.value, mod.CircuitOpenError)
+    assert [b["status"] for b in archive.batches] == ["failed"] * 2 + ["ok"] * 8
+    assert archive.consecutive_failures == 0 and not archive.open
+
+
+def test_http_throttling_inside_a_batch_is_retried_then_recorded(mod, frozen, tables):
+    ids, query_id = _bridge(frozen, 10)
+    adql = mod.id_adql(frozen, query_id, ids)
+    archive, server, clock = mod.synthetic_archive(
+        frozen,
+        tables,
+        faults=[{"query_id": query_id, "kind": "503", "stage": "create", "count": True}],
+    )
+    assert len(archive.fetch(query_id, adql, len(ids)).rows) >= 9
+    assert max(clock.slept) >= 5.0 and server.n_created == 2  # one retry, then both jobs
+    archive, server, _ = mod.synthetic_archive(
+        frozen,
+        tables,
+        faults=[
+            {"query_id": query_id, "kind": "403", "stage": "create", "count": True, "times": 9}
+        ],
+    )
+    with pytest.raises(mod.BatchFailed, match="HTTP 403"):
+        archive.fetch(query_id, adql, len(ids))
+    assert len(server.requests) == 1  # refused once, not argued with
+
+
+def test_the_cache_resumes_and_is_bound_to_one_freeze_mirror_and_role(
+    mod, frozen, tables, tmp_path
+):
+    ids, query_id = _bridge(frozen, 30)
+    adql = mod.id_adql(frozen, query_id, ids)
+    binding = frozen.binding(ESA, "primary")
+
+    def archive_on(cache, **kwargs):
+        archive, server, _ = mod.synthetic_archive(frozen, tables, **kwargs)
+        archive.cache = cache
+        return archive, server
+
+    first, server = archive_on(mod.Cache(tmp_path / "c", binding))
+    rows = first.fetch(query_id, adql, len(ids)).rows
+    assert len(server.requests) > 0 and (first.n_new, first.n_cached) == (1, 0)
+    manifest = json.loads((tmp_path / "c" / mod.MANIFEST_NAME).read_text("utf-8"))
+    assert manifest[mod.BINDING_KEY] == {
+        "job_id": JOB,
+        "spec_sha256": SPEC_SHA256,
+        "mirror": ESA,
+        "role": "primary",
+    }
+    (name,) = [k for k in manifest if k != mod.BINDING_KEY]
+    assert manifest[name]["sha256"] == _sha(tmp_path / "c" / name)
+    assert manifest[name]["count_star"] == len(rows)
+
+    second, server = archive_on(mod.Cache(tmp_path / "c", binding), max_new_batches=0)
+    assert second.fetch(query_id, adql, len(ids)).rows == rows
+    assert server.requests == [] and (second.n_new, second.n_cached) == (0, 1)
+    assert second.manifest_sha256() == first.manifest_sha256()
+    with pytest.raises(mod.BudgetReached):
+        second.fetch(query_id, mod.id_adql(frozen, query_id, ids[:3]), 3)
+
+    # A cached file that no longer hashes to its manifest entry is fetched again.
+    (tmp_path / "c" / name).write_bytes(b"tampered")
+    third, server = archive_on(mod.Cache(tmp_path / "c", binding))
+    assert third.fetch(query_id, adql, len(ids)).rows == rows and len(server.requests) > 0
+
+    for other in (
+        frozen.binding(AIP, "primary"),
+        frozen.binding(ESA, "verifier"),
+        {**binding, "spec_sha256": "0" * 64},
+    ):
+        with pytest.raises(ProvenanceError, match="never reused"):
+            mod.Cache(tmp_path / "c", other)
+    assert mod.check_cache_root(ROOT / "data/cache/gaia_dr4_bl692", ROOT).is_absolute()
+    assert mod.check_cache_root(tmp_path / "anywhere", ROOT) == (tmp_path / "anywhere").resolve()
+    for inside in (ROOT / "data/catalogs/raw", ROOT / "data/cache", ROOT / "runs/x"):
+        with pytest.raises(mod.RunnerError, match="never enter Git"):
+            mod.check_cache_root(inside, ROOT)
+
+
+# ============================================================ pipeline and schema probe
+def test_the_pipeline_sends_only_frozen_queries_one_job_at_a_time(mod, frozen, rehearsal):
+    server, archive, doc = rehearsal["server"], rehearsal["archive"], rehearsal["doc"]
+    assert server.max_live_jobs == 1 and server.jobs == {}
+    assert server.n_created == server.n_deleted == 2 * len(archive.batches)
+    assert all(b["status"] == "ok" for b in archive.batches)
+    assert doc["query_batches"] == archive.batches and not archive.events
+    assert not any(re.search(r"\bTOP\b", q, re.IGNORECASE) for q in server.adql_log)
+    assert server.adql_log[0] == mod.count_star_adql(frozen.probe_adql)
+    assert server.adql_log[1] == frozen.probe_adql
+    assert {b["query_id"] for b in archive.batches} == {"schema_probe", *audit.QUERY_COLUMNS}
+    assert all(b["maxrec"] == b["count_star"] + 1 for b in archive.batches)
+    assert all(int(f["MAXREC"]) >= 1 for f in server.form_log)  # never 0, never absent
+    sizes = {
+        q: max(b["n_keys"] for b in archive.batches if b["query_id"] == q)
+        for q in audit.QUERY_COLUMNS
+    }
+    assert sizes[audit.QUERY_BRIDGE_FORWARD] == 100 and sizes[audit.QUERY_LAYERS_BY_CONE] == 20
+    assert max(sizes.values()) == 100
+    assert doc["cache_manifest_sha256"] == archive.manifest_sha256()
+    assert doc["primary_mirror"] == ESA and doc["verifier_mirror"] is None
+    assert doc["endpoints"] == {
+        ESA: "https://gea.esac.esa.int/tap-server/tap",
+        AIP: "https://gaia.aip.de/tap",
+    }
+    # Two targets of the locked catalog share one sky position: the audit reports it.
+    assert doc["summary"]["n_shared_dr4_source_ids"] == 1
+
+
+def test_a_service_without_a_pinned_column_is_refused_before_any_science_query(mod, frozen, tables):
+    archive, server, _ = mod.synthetic_archive(frozen, tables)
+    published = server._probe()
+    # A DR3-style schema: the column DR4 renamed is published under its old name.
+    server._probe = lambda: [
+        dict(row, column_name="astrometric_params_solved")
+        if row["column_name"] == "astrometric_params"
+        else row
+        for row in published
+    ]
+    with pytest.raises(mod.RunnerError, match="astrometric_params") as caught:
+        mod.run_pipeline(frozen, archive)
+    assert not isinstance(caught.value, mod.RunIncomplete)
+    assert "no science query is sent" in str(caught.value)
+    assert len(server.adql_log) == 2  # the probe's COUNT(*) twin and the probe
+
+    archive, server, _ = mod.synthetic_archive(frozen, tables)
+    server._probe = lambda: [r for r in published if not r["table_name"].endswith("nss_vim_fl")]
+    with pytest.raises(mod.RunnerError, match="nss_vim_fl"):
+        mod.run_pipeline(frozen, archive)
+
+    # The Hipparcos-2 tables are absent from gaiadr4; the probe records what it sees.
+    archive, _, _ = mod.synthetic_archive(frozen, tables)
+    assert mod.probe_schema(frozen, archive) == (False, 12)
+    archive, server, _ = mod.synthetic_archive(frozen, tables)
+    server.hipparcos2 = True
+    assert mod.probe_schema(frozen, archive) == (True, 13)
+    # Bare table names (Gaia@AIP style) describe the same schema.
+    archive, _, _ = mod.synthetic_archive(frozen, tables, AIP)
+    assert mod.probe_schema(frozen, archive) == (False, 12)
+
+
+def test_both_mirrors_give_the_same_document_and_differences_are_found(
+    mod, frozen, tables, rehearsal
+):
+    doc = rehearsal["doc"]
+    mirror_doc, archive, server = mod.rehearse(frozen, tables, AIP)
+    assert mirror_doc["primary_mirror"] == AIP and server.form_log[0]["FORMAT"] == "votable"
+    assert archive.cache.manifest[mod.BINDING_KEY]["mirror"] == AIP
+    assert mirror_doc["cache_manifest_sha256"] != doc["cache_manifest_sha256"]
+    assert mirror_doc["targets"] == doc["targets"] and mirror_doc["summary"] == doc["summary"]
+    report = mod.verification_report(doc, mirror_doc, clock=mod.Clock())
+    assert report["identical"] is True and report["n_targets_compared"] == 692
+    assert report["subject_content_sha256"] == doc["content_sha256"]
+    assert (report["subject_mirror"], report["verifier_mirror"]) == (ESA, AIP)
+    with pytest.raises(mod.RunnerError, match="does not verify itself"):
+        mod.verification_report(doc, doc, clock=mod.Clock())
+
+    other = _copy(mirror_doc)
+    index = next(i for i, t in enumerate(other["targets"]) if t["dr4"]["core"])
+    other["targets"][index]["dr4"]["core"]["parallax_mas"] *= 1.0001
+    diff = mod.mirror_diff(doc, other)
+    assert (
+        diff["identical"],
+        diff["n_astrometry_differences"],
+        diff["n_identity_differences"],
+    ) == (
+        False,
+        1,
+        0,
+    )
+    other = _copy(mirror_doc)
+    index = next(i for i, t in enumerate(other["targets"]) if t["stage_b"])
+    other["targets"][index]["stage_b"]["cone_source_ids_sha256"] = "0" * 64
+    assert mod.mirror_diff(doc, other)["n_identity_differences"] == 1
+    other = _copy(mirror_doc)
+    other["query_batches"][5]["n_rows"] += 1
+    assert mod.mirror_diff(doc, other)["n_batch_count_differences"] == 1
+    # A float printed differently by the two mirrors is not a difference.
+    other = _copy(mirror_doc)
+    other["targets"][index]["dr4"]["core"]["ra_deg"] *= 1.0 + 1e-13
+    assert mod.mirror_diff(doc, other)["identical"] is True
+
+
+# ================================================================= script modes
+def test_dry_run_passes_offline_and_writes_nothing(mod, capsys):
+    before = mod._snapshot(ROOT)
+    assert mod.main(["--dry-run"]) == mod.EXIT_OK
+    out = capsys.readouterr().out
+    assert out.startswith(f"DRY RUN (offline): {JOB}")
+    assert out.rstrip().endswith(
+        "DRY RUN PASSED: no network request, nothing written to the repository"
+    )
+    for needle in (
+        f"spec.json  sha256 {SPEC_SHA256}",
+        "2 of 2 pinned inputs verified",
+        "692 distinct targets; 14 pointing corrections applied in memory; 524 bridge",
+        "SYNTHETIC pipeline on an in-memory asynchronous TAP service (synthetic_proxy)",
+        "at most 1 alive at once",
+        "decision qualified_failed_screen",
+        "circuit breaker   opened after 3 consecutive failed batches",
+        "aip_gaia_tap re-query (unqualified table names, separate cache) identical",
+        "promotion refuses the rehearsal",
+    ):
+        assert needle in out, needle
+    for kind in ("overflow", "error", "missing_status", "truncated", "count_mismatch"):
+        assert re.search(rf"OK  {kind}\s+refused", out), kind
+    assert "[7/7]" in out and "Traceback" not in out
+    assert mod._snapshot(ROOT) == before
+    assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
+    assert not (ROOT / "data/cache/gaia_dr4_bl692").exists()
+
+
+def test_exactly_one_mode_is_required_and_limits_are_never_loosened(mod, capsys):
+    for argv in ([], ["--dry-run", "--fetch"], ["--fetch", "--promote-from", "x.json"]):
+        with pytest.raises(SystemExit):
+            mod.main(argv)
+    capsys.readouterr()
+    for argv in (
+        ["--dry-run", "--min-interval", "0.5"],
+        ["--dry-run", "--id-batch-size", "101"],
+        ["--dry-run", "--pos-batch-size", "21"],
+        ["--fetch", "--max-batches", "0"],
+    ):
+        assert mod.main(argv) == mod.EXIT_REFUSED
+        assert capsys.readouterr().out.startswith("REFUSED")
+    assert mod.DEFAULT_ID_BATCH == 100 and mod.DEFAULT_POS_BATCH == 20
+    assert mod.MAX_RETRIES == 2 and mod.BREAKER_THRESHOLD == 3
+    assert mod.DEFAULT_MIN_INTERVAL_S == 1.5 and mod.MAX_ROWS_PER_QUERY == 25_000
+    assert mod.MIRRORS == {"esa": ESA, "aip": AIP}
+
+
+def test_a_registry_that_is_not_the_frozen_one_is_refused(mod, monkeypatch, capsys):
+    assert mod.SPEC_SHA256 == SPEC_SHA256 == load_mission(ROOT, JOB).spec_sha256
+    monkeypatch.setattr(mod, "SPEC_SHA256", "0" * 64)
+    with pytest.raises(ProvenanceError, match="this script runs the freeze"):
+        mod.load_frozen(ROOT)
+    assert mod.main(["--dry-run"]) == mod.EXIT_REFUSED
+    assert "REFUSED: ProvenanceError" in capsys.readouterr().out
+
+
+def _no_network(*args, **kwargs):
+    raise AssertionError("a refused run must not build an opener")
+
+
+@pytest.mark.parametrize("sha", ["dirty", "unknown"])
+@pytest.mark.parametrize("mode", ["fetch", "verify"])
+def test_live_modes_refuse_a_dirty_or_unknown_commit_before_any_request(
+    mod, monkeypatch, capsys, tmp_path, live, sha, mode
+):
+    monkeypatch.setattr(mod, "git_state", lambda root: (sha, CLEAN_SHA))
+    monkeypatch.setattr(mod, "urllib_opener", _no_network)
+    monkeypatch.setattr(mod, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(mod, "CACHE_DIR", tmp_path / "cache")
+    argv = (
+        ["--fetch"]
+        if mode == "fetch"
+        else ["--verify-mirror", "--candidate", str(live["candidate"])]
+    )
+    assert mod.main(argv) == mod.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert f"git_sha is '{sha}'" in out and "Commit or stash" in out
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_live_fetch_writes_a_candidate_and_a_receipt_through_the_injected_opener(mod, frozen, live):
+    assert live["fetch_code"] == mod.EXIT_OK, live["fetch_out"]
+    doc, receipt, tmp = live["doc"], live["receipt"], live["tmp"]
+    assert "LIVE FETCH" in live["fetch_out"] and "archive login: anonymous" in live["fetch_out"]
+    assert (doc["data_tier"], doc["code_git_sha"]) == ("reproduced_archive", CLEAN_SHA)
+    assert doc["id"] == "bl_692_gaia_dr4_overlay" and "SYNTHETIC" not in doc["description"]
+    assert live["candidate"].read_bytes() == audit.overlay_bytes(doc)
+    mod.check_document(frozen, doc)
+    assert receipt["status"] == "complete" and receipt["authenticated"] is False
+    assert receipt["candidate_content_sha256"] == doc["content_sha256"]
+    assert receipt["code_git_sha"] == CLEAN_SHA and receipt["mission_spec_sha256"] == SPEC_SHA256
+    assert (
+        receipt["n_batches_new"] == len(doc["query_batches"])
+        and receipt["n_batches_from_cache"] == 0
+    )
+    assert set(receipt["n_http_requests"]) == {"gea.esac.esa.int"}
+    cache = tmp / "cache" / ESA
+    manifest = json.loads((cache / mod.MANIFEST_NAME).read_text("utf-8"))
+    assert manifest[mod.BINDING_KEY]["role"] == "primary"
+    assert len(manifest) - 1 == len(doc["query_batches"])
+    assert all(
+        _sha(cache / name) == entry["sha256"]
+        for name, entry in manifest.items()
+        if name != mod.BINDING_KEY
+    )
+    server = live["servers"][ESA]
+    assert server.max_live_jobs == 1 and server.jobs == {}
+    assert not any(re.search(r"\bTOP\b", q, re.IGNORECASE) for q in server.adql_log)
+
+
+def test_mirror_verification_requeries_the_other_mirror_in_its_own_cache(mod, live):
+    assert live["verify_code"] == mod.EXIT_OK, live["verify_out"]
+    report = json.loads(live["report"].read_bytes())
+    assert report["identical"] is True and report["n_targets_compared"] == 692
+    assert (report["subject_mirror"], report["verifier_mirror"]) == (ESA, AIP)
+    assert report["subject_content_sha256"] == live["doc"]["content_sha256"]
+    assert report["differences"] == []
+    verifier_cache = live["tmp"] / "verifier_cache" / AIP
+    manifest = json.loads((verifier_cache / mod.MANIFEST_NAME).read_text("utf-8"))
+    assert manifest[mod.BINDING_KEY] == {
+        "job_id": JOB,
+        "spec_sha256": SPEC_SHA256,
+        "mirror": AIP,
+        "role": "verifier",
+    }
+    assert live["servers"][AIP].n_created > 100  # it was queried, not copied
+    assert "identical: True" in live["verify_out"]
+
+
+def test_max_batches_stops_cleanly_and_the_next_run_resumes_from_the_cache(
+    mod, frozen, tables, monkeypatch, tmp_path
+):
+    servers = _patch_live(mod, frozen, tables, monkeypatch, tmp_path)
+    code, out = _run(mod, ["--fetch", "--max-batches", "5"])
+    assert code == mod.EXIT_STOPPED and "STOPPED: BudgetReached" in out
+    assert "re-run the same command later to resume" in out
+    assert list((tmp_path / "runs").glob("candidate_*")) == []
+    (receipt,) = [json.loads(p.read_bytes()) for p in (tmp_path / "runs").glob("receipt_*")]
+    assert receipt["status"] == "incomplete" and receipt["n_batches_new"] == 5
+    assert receipt["candidate_path"] is None and "BudgetReached" in receipt["reason"]
+    sent = len(servers[ESA].requests)
+
+    code, out = _run(mod, ["--fetch"])
+    assert code == mod.EXIT_OK, out
+    receipts = [json.loads(p.read_bytes()) for p in sorted((tmp_path / "runs").glob("receipt_*"))]
+    done = next(r for r in receipts if r["status"] == "complete")
+    assert done["n_batches_from_cache"] == 5 and done["n_batches_new"] > 50
+    (candidate,) = (tmp_path / "runs").glob("candidate_*")
+    doc = json.loads(candidate.read_bytes())
+    assert len(doc["query_batches"]) == done["n_batches_new"] + 5
+    # The five cached batches were not requested again (10 jobs of 5 requests each).
+    full = 5 * 2 * len(doc["query_batches"])
+    assert len(servers[ESA].requests) - sent == full - 50
+
+
+def test_a_failed_live_run_stops_with_a_receipt_and_no_candidate(
+    mod, frozen, tables, monkeypatch, tmp_path
+):
+    faults = [{"query_id": audit.QUERY_BRIDGE_FORWARD, "kind": "overflow", "times": 99}]
+    servers = _patch_live(mod, frozen, tables, monkeypatch, tmp_path, faults=faults)
+    code, out = _run(mod, ["--fetch"])
+    assert code == mod.EXIT_STOPPED and "STOPPED: CircuitOpenError" in out
+    assert list((tmp_path / "runs").glob("candidate_*")) == []
+    (receipt,) = [json.loads(p.read_bytes()) for p in (tmp_path / "runs").glob("receipt_*")]
+    failed = [b for b in receipt["batches"] if b["status"] == "failed"]
+    assert receipt["status"] == "incomplete" and len(failed) == 3
+    assert all("overflow" in b["failure"] for b in failed)
+    assert all(b["query_status_trailing"] == "OVERFLOW" for b in failed)
+    # Nothing after the third failed batch: no reverse bridge, no cone, no NSS query.
+    assert not any("WHERE source_id IN" in q for q in servers[ESA].adql_log)
+    assert not any("CONTAINS" in q for q in servers[ESA].adql_log)
+
+
+def test_the_archive_login_comes_only_from_the_environment_and_is_never_recorded(
+    mod, frozen, tables, monkeypatch, tmp_path
+):
+    seen = []
+
+    def login(method, url, data):
+        seen.append((method, url, data))
+        return mod.HttpReply(200, {}, b"")
+
+    _patch_live(mod, frozen, tables, monkeypatch, tmp_path, login=login)
+    secret = "correct-horse-battery-staple-9431"
+    monkeypatch.setenv(mod.ENV_USER, "offline-test-user")
+    monkeypatch.setenv(mod.ENV_PASSWORD, secret)
+    code, out = _run(mod, ["--fetch", "--max-batches", "3"])
+    assert code == mod.EXIT_STOPPED and "archive login: session opened" in out
+    assert [(m, url) for m, url, _ in seen] == [
+        ("POST", "https://gea.esac.esa.int/tap-server/login"),
+        ("POST", "https://gea.esac.esa.int/tap-server/logout"),
+    ]
+    assert secret.encode() in seen[0][2]  # sent to the login endpoint, and only there
+    (receipt_path,) = (tmp_path / "runs").glob("receipt_*")
+    assert json.loads(receipt_path.read_bytes())["authenticated"] is True
+    written = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert len(written) >= 5
+    for path in written:
+        blob = path.read_bytes()
+        assert secret.encode() not in blob and b"offline-test-user" not in blob, path
+    assert secret not in out and "offline-test-user" not in out
+    assert not {"--user", "--password"} & {
+        option for action in mod.build_parser()._actions for option in action.option_strings
+    }
+
+    # One variable alone opens no session; a refused login stops before any query.
+    assert mod.esa_login(_no_network, {mod.ENV_USER: "someone"}) is False
+    assert mod.esa_login(_no_network, {}) is False
+
+    def refused(method, url, data):
+        raise mod.HttpFailure(401, f"bad credentials for {secret}")
+
+    with pytest.raises(mod.RunnerError) as caught:
+        mod.esa_login(refused, {mod.ENV_USER: "someone", mod.ENV_PASSWORD: secret})
+    assert secret not in str(caught.value) and "someone" not in str(caught.value)
+    # The mirror never receives the ESA credentials.
+    seen.clear()
+    monkeypatch.setattr(mod, "RUNS_DIR", tmp_path / "runs_aip")
+    code, out = _run(mod, ["--fetch", "--mirror", "aip", "--max-batches", "1"])
+    assert code == mod.EXIT_STOPPED and "archive login: anonymous" in out and seen == []
+
+
+# ==================================================================== promotion
+def _promote(mod, root, doc, tmp_path, capsys, name="candidate.json", **kwargs):
+    path = tmp_path / name
+    path.write_bytes(audit.overlay_bytes(doc))
+    capsys.readouterr()
+    code = mod.promote(path, root=root, **kwargs)
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("sha", ["dirty", "unknown"])
+def test_promotion_refuses_a_dirty_or_unknown_commit(mod, live, data_copy, tmp_path, capsys, sha):
+    doc = audit.seal_overlay({**live["doc"], "code_git_sha": sha})
+    code, out = _promote(mod, data_copy, doc, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "REFUSED" in out
+    assert f"code_git_sha is '{sha}': not a clean 40-hex commit (dirty or unknown)" in out
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+
+
+def test_promotion_refuses_fewer_than_692_distinct_targets(mod, live, data_copy, tmp_path, capsys):
+    short = _reforge({**live["doc"], "targets": live["doc"]["targets"][:-1]})
+    assert audit.overlay_mismatches(short) == []  # self-consistent, and still refused
+    code, out = _promote(mod, data_copy, short, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED
+    assert "691 target rows, 691 distinct: exactly 692 distinct targets are required" in out
+
+    twice = _copy(live["doc"])
+    twice["targets"][-1] = {**twice["targets"][0], "target_index": 691}
+    code, out = _promote(mod, data_copy, audit.seal_overlay(twice), tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "692 target rows, 691 distinct" in out
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+
+
+def test_promotion_refuses_failed_batches_overflow_and_oversize(
+    mod, frozen, live, data_copy, tmp_path, capsys
+):
+    failed = _copy(live["doc"])
+    failed["query_batches"][7].update(status="failed", failure="ReplyRefused: reply refused")
+    code, out = _promote(mod, data_copy, audit.seal_overlay(failed), tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "1 failed batch(es): ['bridge_forward:0005']" in out
+
+    overflow = _copy(live["doc"])
+    overflow["query_batches"][7]["query_status_trailing"] = "OVERFLOW"
+    code, out = _promote(mod, data_copy, audit.seal_overlay(overflow), tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "OVERFLOW in batch(es) ['bridge_forward:0005']" in out
+
+    padded = audit.seal_overlay(
+        {**live["doc"], "caveats": [*live["doc"]["caveats"], *["x" * 4096] * 600]}
+    )
+    assert len(audit.overlay_bytes(padded)) >= 5_000_000
+    code, out = _promote(mod, data_copy, padded, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "the overlay must be at most 4999999 bytes (< 5 MB)" in out
+    raw = audit.overlay_bytes(live["doc"])
+    exact = dataclasses.replace(frozen, output_max_bytes=len(raw))
+    assert mod.promotion_problems(exact, raw)[1] == []
+    one_less = dataclasses.replace(frozen, output_max_bytes=len(raw) - 1)
+    assert any("bytes" in p for p in mod.promotion_problems(one_less, raw)[1])
+
+    rehearsal_tier = audit.seal_overlay({**live["doc"], "data_tier": "synthetic_proxy"})
+    code, out = _promote(mod, data_copy, rehearsal_tier, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "a synthetic rehearsal never is" in out
+    (tmp_path / "broken.json").write_bytes(b"{not json")
+    assert mod.promote(tmp_path / "broken.json", root=data_copy) == mod.EXIT_REFUSED
+    assert "not JSON" in capsys.readouterr().out
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+
+
+def test_promotion_refuses_tampered_checksums_and_values(mod, live, data_copy, tmp_path, capsys):
+    doc = live["doc"]
+    index = next(i for i, t in enumerate(doc["targets"]) if t["result"]["d_dr4_pc"])
+
+    unsealed = _copy(doc)
+    unsealed["targets"][index]["result"]["d_dr4_pc"] *= 2.0
+    code, out = _promote(mod, data_copy, unsealed, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "offline re-verification failed" in out
+
+    resealed = audit.seal_overlay(unsealed)
+    code, out = _promote(mod, data_copy, resealed, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "disagrees with its own offline recomputation" in out
+
+    wrong_seal = {**doc, "content_sha256": "0" * 64}
+    code, out = _promote(mod, data_copy, wrong_seal, tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "does not hash to its own seal" in out
+
+    stored_input = _copy(doc)
+    stored_input["targets"][index]["dr4"]["consolidated"]["parallax_mas"] *= 0.5
+    code, out = _promote(mod, data_copy, audit.seal_overlay(stored_input), tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "offline recomputation" in out
+
+    for key in ("bl_692_csv_sha256", "isaacson_overlay_sha256", "mission_spec_sha256"):
+        code, out = _promote(
+            mod, data_copy, audit.seal_overlay({**doc, key: "f" * 64}), tmp_path, capsys
+        )
+        assert code == mod.EXIT_REFUSED and f"Gaia DR4 overlay {key} is" in out, key
+
+    forged = _copy(doc)
+    forged["targets"][index]["baseline"]["dist_pc"] *= 3.0
+    code, out = _promote(mod, data_copy, _reforge(forged), tmp_path, capsys)
+    assert code == mod.EXIT_REFUSED and "baseline is not the locked catalog's row" in out
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+
+    # A locked input that drifted under the promoter refuses everything.
+    catalog = data_copy / audit.LOCKED_CATALOG_PATH
+    catalog.write_bytes(catalog.read_bytes().replace(b"HIP 544,", b"HIP 545,", 1))
+    with pytest.raises(FermiDeskError):
+        mod.promote(live["candidate"], root=data_copy)
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+
+
+def _pin(root, digest):
+    path = root / SURVEY_YAML
+    path.write_text(
+        path.read_text("utf-8").rstrip("\n")
+        + f'\ngaia_dr4_overlay_path: "{GAIA_DR4_OVERLAY_PATH}"\n'
+        + f'gaia_dr4_overlay_sha256: "{digest}"\n',
+        "utf-8",
+    )
+
+
+def _row(root):
+    (row,) = [r for r in run_validation(root) if r.name == "gaia_dr4_overlay_promotion"]
+    return row
+
+
+def test_a_promoted_overlay_is_pinned_and_reverified_by_validate(mod, live, data_copy, capsys):
+    """The whole Part B hand-over, in a temporary copy of the data tree only."""
+    survey_before = (data_copy / SURVEY_YAML).read_bytes()
+    code = mod.promote(live["candidate"], root=data_copy, verification=live["report"])
+    out = capsys.readouterr().out
+    assert code == mod.EXIT_OK, out
+    target = data_copy / GAIA_DR4_OVERLAY_PATH
+    digest = _sha(target)
+    assert f"gaia_dr4_overlay_sha256: {digest}" in out and "Promoted ->" in out
+    assert (data_copy / SURVEY_YAML).read_bytes() == survey_before  # pinning is a human step
+    promoted = json.loads(target.read_bytes())
+    assert (
+        target.read_bytes() == audit.overlay_bytes(promoted) and target.stat().st_size < 5_000_000
+    )
+    assert promoted["verifier_mirror"] == AIP and promoted["mirror_verification"]["identical"]
+    assert promoted["mirror_verification"]["report_sha256"] == _sha(live["report"])
+    assert (
+        promoted["mirror_verification"]["subject_content_sha256"] == live["doc"]["content_sha256"]
+    )
+    assert promoted["targets"] == live["doc"]["targets"]
+    assert _sha(data_copy / audit.LOCKED_CATALOG_PATH) == audit.LOCKED_CATALOG_SHA256
+
+    # Present but unpinned: validate refuses to look away.
+    row = _row(data_copy)
+    assert not row.ok and "exists but no survey pins its SHA-256" in row.detail
+    _pin(data_copy, digest)
+    row = _row(data_copy)
+    assert row.ok, row.detail
+    for needle in (
+        "pinned by bl_enriquez_2017_692",
+        digest[:16],
+        "reproduced_archive",
+        f"git {CLEAN_SHA[:12]}",
+        "primary mirror esa_gaia_tap, verified on aip_gaia_tap",
+        "692 distinct targets (14 corrected pointings)",
+        "every derived value and content_sha256 recomputed",
+    ):
+        assert needle in row.detail, needle
+    loaded = load_gaia_dr4_overlay(load_factor_graph(data_copy))
+    assert loaded.file_sha256 == digest and loaded.record.n_targets == 692
+    assert all(r.ok for r in run_validation(data_copy)), [
+        (r.name, r.detail) for r in run_validation(data_copy) if not r.ok
+    ]
+    # A promoted overlay is locked: a second promotion is refused.
+    assert mod.promote(live["candidate"], root=data_copy) == mod.EXIT_REFUSED
+    assert "already exists: a promoted overlay is locked" in capsys.readouterr().out
+
+    # One edited byte, or one edited value under a fresh pin, fails validate.
+    target.write_bytes(target.read_bytes().replace(b'"n_core_only":1', b'"n_core_only":2', 1))
+    row = _row(data_copy)
+    assert not row.ok and "sha256" in row.detail and "!= pinned" in row.detail
+    (data_copy / SURVEY_YAML).write_bytes(survey_before)
+    _pin(data_copy, _sha(target))
+    row = _row(data_copy)
+    assert not row.ok and "offline recomputation" in row.detail
+
+
+def test_a_verification_report_must_be_about_the_candidate_and_must_pass(
+    mod, frozen, live, data_copy, tmp_path, capsys
+):
+    report = json.loads(live["report"].read_bytes())
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({**report, "subject_content_sha256": "0" * 64}), "utf-8")
+    with pytest.raises(mod.RunnerError, match="not about this candidate"):
+        mod.promote(live["candidate"], root=data_copy, verification=other)
+    differing = tmp_path / "differing.json"
+    differing.write_text(json.dumps({**report, "identical": False}), "utf-8")
+    with pytest.raises(mod.RunnerError, match="found differences"):
+        mod.promote(live["candidate"], root=data_copy, verification=differing)
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+    capsys.readouterr()
+    assert mod.main(["--promote-from", str(tmp_path / "missing.json")]) == mod.EXIT_REFUSED
+    assert "REFUSED" in capsys.readouterr().out
+
+
+def test_an_unpinned_tree_validates_and_the_survey_pin_is_checked(data_copy):
+    row = _row(ROOT)
+    assert row.ok and row.detail.startswith("not promoted yet - belongs to v0.3.0e Part B")
+    assert "692 targets, 14 pointing corrections applied in memory" in row.detail
+    assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
+    assert load_gaia_dr4_overlay(load_factor_graph(ROOT)) is None
+    assert _check_gaia_dr4_overlay_promotion(load_factor_graph(ROOT)) == row.detail
+    # A pin without its file is an error, and so is half a pin.
+    _pin(data_copy, "0" * 64)
+    row = _row(data_copy)
+    assert not row.ok and "missing" in row.detail
+    path = data_copy / SURVEY_YAML
+    path.write_text(
+        "\n".join(
+            line for line in path.read_text("utf-8").splitlines() if "overlay_sha256" not in line
+        )
+        + "\n",
+        "utf-8",
+    )
+    results = run_validation(data_copy)
+    assert not all(r.ok for r in results)
+
+
+# ============================================== mission registry, queue and API
+def _spec_doc():
+    return json.loads((ROOT / "data/missions" / JOB / "spec.json").read_bytes())
+
+
+def _parse(doc):
+    return parse_mission(JOB, json.dumps(doc).encode("utf-8"))
+
+
+def test_the_mission_is_a_fixed_catalog_methods_lane_tier_1_audit(graph):
+    mission = load_mission(ROOT, JOB)
+    spec, fixed = mission.spec, mission.spec.fixed_catalog
+    assert mission.spec_sha256 == SPEC_SHA256
+    assert (spec.lane, spec.tier, spec.max_cones, spec.sky_mask) == (
+        "methods",
+        "1_archival",
+        0,
+        None,
+    )
+    assert mission.is_fixed_catalog and mission.assignment is None
+    assert mission.assignment_status == "not_applicable"
+    assert (fixed.n_targets, fixed.output_path, fixed.output_data_tier) == (
+        692,
+        GAIA_DR4_OVERLAY_PATH,
+        "reproduced_archive",
+    )
+    assert fixed.rules.model_dump(mode="json") == audit.frozen_rules()
+    assert {s.target_name: s.role for s in fixed.sentinels} == SENTINEL_ROLES
+    assert {s.target_name: s.dr3_source_id for s in fixed.sentinels if s.dr3_source_id} == {
+        HIP1692_REFERENCE[0]: HIP1692_REFERENCE[1],
+        **TWO_PARAMETER_DR3_IDS,
+    }
+    assert all(type(s.dr3_source_id) in (str, type(None)) for s in fixed.sentinels)
+    assert [t.table_name for t in spec.pinned_tables] == list(audit.PINNED_TABLES)
+    assert tuple(fixed.absent_tables) == audit.ABSENT_HIPPARCOS2_TABLES
+    assert {q.query_id: tuple(q.columns) for q in fixed.queries} == audit.QUERY_COLUMNS
+    assert "hipparcos2" not in json.dumps([q.adql_template for q in fixed.queries])
+    assert set(load_missions(ROOT)) == {
+        "finite_disk_prior_sensitivity_grid",
+        "wise_low_latitude_crowding_boundary",
+        JOB,
+    }
+    detail = MISSION_INVARIANTS[JOB](graph, mission)
+    assert "fixed catalog of 692 targets" in detail and "no sky draw" in detail
+    # The other two missions are still Data-Lane missions, untouched by the new block.
+    for other in ("finite_disk_prior_sensitivity_grid", "wise_low_latitude_crowding_boundary"):
+        loaded = load_mission(ROOT, other)
+        assert loaded.spec.lane == "data" and not loaded.is_fixed_catalog
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d.update(lane="data"),
+        lambda d: d.update(tier="0_compute"),
+        lambda d: d.update(max_cones=6),
+        lambda d: d.update(adql_template="SELECT source_id FROM gaiadr4.gaia_source"),
+        lambda d: d["pinned_tables"].pop(),
+        lambda d: d["service_endpoints"].pop(),
+        lambda d: d["fixed_catalog"].update(n_targets=0),
+        lambda d: d["fixed_catalog"].update(output_max_bytes=5_000_000),
+        lambda d: d["fixed_catalog"].update(unexpected=1),
+        lambda d: d["fixed_catalog"]["rules"].update(target_epoch="J2017.5"),
+        lambda d: d["fixed_catalog"]["queries"][0].update(
+            adql_template=d["fixed_catalog"]["queries"][0]["adql_template"].replace(
+                "SELECT ", "SELECT TOP 100 ", 1
+            )
+        ),
+        lambda d: d["fixed_catalog"]["queries"][0].update(
+            adql_template=d["fixed_catalog"]["queries"][0]["adql_template"].replace(
+                "gaiadr4.dr3_neighbourhood", "gaiadr3.dr2_neighbourhood"
+            )
+        ),
+        lambda d: d["fixed_catalog"]["queries"][0]["columns"].pop(),
+        lambda d: d["fixed_catalog"]["queries"][0].update(
+            adql_template=d["fixed_catalog"]["queries"][0]["adql_template"].replace(
+                "{id_list}", "1, 2"
+            )
+        ),
+        lambda d: d["fixed_catalog"]["pinned_inputs"][0].update(sha256="xyz"),
+        # The pre-registered sentinels: a 64-bit id is a decimal string, never a number.
+        lambda d: d["fixed_catalog"].pop("sentinels"),
+        lambda d: d["fixed_catalog"]["sentinels"][0].update(dr3_source_id=2430036837596487424),
+        lambda d: d["fixed_catalog"]["sentinels"][0].update(dr3_source_id=2.430036837596487e18),
+        lambda d: d["fixed_catalog"]["sentinels"][0].update(dr3_source_id="0x21b9"),
+        lambda d: d["fixed_catalog"]["sentinels"][0].update(dr3_source_id=None),
+        lambda d: d["fixed_catalog"]["sentinels"][0].update(role="favourite"),
+        lambda d: d["fixed_catalog"]["sentinels"][3].update(dr3_source_id="5"),
+        lambda d: d["fixed_catalog"]["sentinels"].append(d["fixed_catalog"]["sentinels"][0]),
+        lambda d: d["fixed_catalog"]["sentinels"][2].update(
+            dr3_source_id=d["fixed_catalog"]["sentinels"][1]["dr3_source_id"]
+        ),
+    ],
+)
+def test_the_spec_schema_refuses_a_fixed_catalog_block_that_breaks_its_contract(mutate):
+    doc = _spec_doc()
+    _parse(doc)  # the committed spec itself parses
+    mutate(doc)
+    with pytest.raises(MissionRegistryError):
+        _parse(doc)
+
+
+def test_a_data_lane_mission_cannot_borrow_the_fixed_catalog_exemptions():
+    crowding = json.loads(
+        (ROOT / "data/missions/wise_low_latitude_crowding_boundary/spec.json").read_bytes()
+    )
+    parse_mission("wise_low_latitude_crowding_boundary", json.dumps(crowding).encode())
+    # Without the block, a Tier-1 mission still needs its sky mask, cones and template.
+    for change in ({"sky_mask": None}, {"max_cones": 0}, {"adql_template": None}):
+        with pytest.raises(MissionRegistryError):
+            parse_mission(
+                "wise_low_latitude_crowding_boundary",
+                json.dumps({**crowding, **change}).encode(),
+            )
+    # With the block, it is not a Data-Lane mission at all.
+    with pytest.raises(MissionRegistryError):
+        parse_mission(
+            "wise_low_latitude_crowding_boundary",
+            json.dumps({**crowding, "fixed_catalog": _spec_doc()["fixed_catalog"]}).encode(),
+        )
+    # A fixed-catalog mission never has a witnessed assignment.
+    assignment = (
+        ROOT / "data/missions/wise_low_latitude_crowding_boundary/assignment.json"
+    ).read_bytes()
+    with pytest.raises(MissionRegistryError, match="draws no cones"):
+        parse_mission(JOB, json.dumps(_spec_doc()).encode(), assignment)
+
+
+def test_the_mission_check_ties_the_spec_to_the_kernel(graph, tmp_path):
+    check = MISSION_INVARIANTS[JOB]
+    doc = _spec_doc()
+    doc["fixed_catalog"]["rules"]["min_parallax_snr"] = 3.0
+    with pytest.raises(FermiDeskError, match="frozen rules"):
+        check(graph, _parse(doc))
+    doc = _spec_doc()
+    pair = next(q for q in doc["fixed_catalog"]["queries"] if q["query_id"] == "nss_resolved_pair")
+    pair["adql_template"] = pair["adql_template"].replace(
+        " OR source_id_secondary IN ({id_list})", ""
+    )
+    with pytest.raises(FermiDeskError, match="both source_id and source_id_secondary"):
+        check(graph, _parse(doc))
+    doc = _spec_doc()
+    doc["qualified_null_criteria"]["min_n_unmasked"] = 100
+    with pytest.raises(FermiDeskError, match="decision rule"):
+        check(graph, _parse(doc))
+    doc = _spec_doc()
+    doc["fixed_catalog"]["absent_tables"] = []
+    with pytest.raises(FermiDeskError):
+        check(graph, _parse(doc))
+    # The spec's sentinels are checked against the locked catalog, row by row.
+    assert "8 pre-registered sentinels fit the locked catalog" in check(graph, _parse(_spec_doc()))
+    doc = _spec_doc()
+    doc["fixed_catalog"]["sentinels"][0]["dr3_source_id"] = "2430036837596487425"
+    with pytest.raises(FermiDeskError, match="no longer carries Gaia DR3 id"):
+        check(graph, _parse(doc))
+    doc = _spec_doc()
+    doc["fixed_catalog"]["sentinels"][3]["target_name"] = "HIP 1"  # not a catalog row
+    with pytest.raises(FermiDeskError, match="not in the catalog"):
+        check(graph, _parse(doc))
+    doc = _spec_doc()
+    doc["fixed_catalog"]["sentinels"][1]["role"] = "dr3_distance_reference"
+    with pytest.raises(FermiDeskError, match="no longer carries Gaia DR3 id"):
+        check(graph, _parse(doc))
+    # A spec without sentinels is a valid schema, and then nothing is reported by name.
+    doc = _spec_doc()
+    doc["fixed_catalog"]["sentinels"] = []
+    assert "0 pre-registered sentinels" in check(graph, _parse(doc))
+
+
+def test_the_queue_job_is_tier_1_and_never_completed_or_scored_by_fiat(graph):
+    (job,) = [j for j in JOB_DEFINITIONS if j.job_id == JOB]
+    assert runners.GAIA_DR4_AUDIT_JOB_ID == audit.JOB_ID == JOB
+    assert (job.tier, job.mission) == ("1_archival", True)
+    assert job.archival_script == SCRIPT and (ROOT / SCRIPT).is_file()
+    assert job.target_module == "fermi_desk.models.gaia_dr4_audit"
+    assert job.parameters == {"survey": "bl_enriquez_2017_692", "n_targets": 692}
+    assert runners.ARCHIVAL_COMPLETIONS[JOB](graph) is None  # no pinned overlay: still open
+    forecast = runners.ARCHIVAL_EIG[JOB](graph, dict(job.parameters))
+    assert forecast.bits == 0.0 and forecast.prior == {"type": "none"}
+    assert "no expected information is claimed" in forecast.basis
+    assert forecast.details == {"n_targets": 692, "survey": "bl_enriquez_2017_692"}
+    mission = load_mission(ROOT, JOB)
+    steps = cli_steps(JOB, "1_archival", mission)
+    assert [s["step"] for s in steps] == ["show"]
+    assert steps[0]["verb"] == ["queue", "show"] and steps[0]["args"] == {"job_id": JOB}
+    with pytest.raises(MissionRegistryError):
+        claim_request(mission, "someone")
+
+
+def test_cli_validate_queue_list_show_and_claim(tmp_path):
+    runner = CliRunner()
+    done = runner.invoke(cli_app, ["validate", "--root", str(ROOT)])
+    flat = " ".join(done.output.split())
+    assert done.exit_code == 0, done.output
+    assert "gaia_dr4_overlay_promotion" in flat and "50/50" in flat
+
+    shown = runner.invoke(cli_app, ["queue", "show", JOB, "--root", str(ROOT)])
+    flat = " ".join(shown.output.split())
+    assert shown.exit_code == 0, shown.output
+    for needle in (
+        "1_archival",
+        "methods",
+        SPEC_SHA256,
+        "not_applicable",
+        "fixed catalog of 692 targets",
+        "no cone is drawn",
+        "11 pinned tables, 11 frozen ADQL templates",
+        "primary esa_gaia_tap, mirrors aip_gaia_tap",
+        GAIA_DR4_OVERLAY_PATH,
+    ):
+        assert needle in flat, needle
+    assert "pending_witness" not in flat and "claim" not in flat.split("Typed CLI steps")[-1]
+
+    as_json = runner.invoke(cli_app, ["queue", "show", JOB, "--root", str(ROOT), "--json"])
+    doc = json.loads(as_json.output)
+    assert as_json.exit_code == 0 and doc["job_id"] == JOB
+    assert (doc["lane"], doc["tier"]) == ("methods", "1_archival")
+    assert doc["assignment_status"] == "not_applicable" and doc["spec_sha256"] == SPEC_SHA256
+    assert [s["step"] for s in doc["cli_steps"]] == ["show"]
+
+    db = tmp_path / "queue.sqlite"
+    seeded = runner.invoke(cli_app, ["queue", "seed", "--root", str(ROOT), "--db", str(db)])
+    assert seeded.exit_code == 0 and "(9 jobs total)" in seeded.output, seeded.output
+    listed = runner.invoke(cli_app, ["queue", "list", "--root", str(ROOT), "--db", str(db)])
+    flat = " ".join(listed.output.split())
+    assert listed.exit_code == 0, listed.output
+    assert f'{JOB}: prior={{"type": "none"}}' in flat
+    assert "no expected information is claimed" in flat
+    assert "wise_low_latitude_crowding_boundary: prior=" in flat  # Mission 2 is still listed
+
+    claimed = runner.invoke(
+        cli_app, ["queue", "claim", JOB, "--by", "someone", "--root", str(ROOT), "--db", str(db)]
+    )
+    flat = " ".join(claimed.output.split())
+    assert claimed.exit_code == 1 and "Methods-Lane audit of a fixed catalog" in flat
+    assert "nothing to claim" in flat
+    ran = runner.invoke(
+        cli_app, ["queue", "run", JOB, "--seed", "1", "--root", str(ROOT), "--db", str(db)]
+    )
+    assert ran.exit_code != 0  # Tier-1: the desk never runs it
+
+
+def test_api_queue_and_board_serve_the_methods_lane_mission(tmp_path):
+    (tmp_path / "runs").mkdir()
+    static = tmp_path / "dist"
+    static.mkdir()
+    (static / "index.html").write_text("<!doctype html><title>Fermi Desk</title>", "utf-8")
+    client = TestClient(
+        create_app(
+            ROOT,
+            queue_path=tmp_path / "queue.sqlite",
+            queue_out_dir=tmp_path / "queue_out",
+            runs_dir=tmp_path / "runs",
+            static_dir=static,
+        )
+    )
+    reply = client.get("/api/queue")
+    assert reply.status_code == 200, reply.text
+    queue = reply.json()
+    (job,) = [j for j in queue["tier1_archival"] if j["job_id"] == JOB]
+    assert job["lane"] == "methods" and job["tier"] == "1_archival"
+    assert job["assignment_status"] == "not_applicable"
+    assert job["mission_registered"] is True and job["spec_sha256"] == SPEC_SHA256
+    assert job["assignment_sha256"] is None and job["n_assigned_cones"] is None
+    assert job["status"] == "open" and job["output_sha256"] is None
+    assert job["archival_script"] == SCRIPT
+    assert job["commands"]["script"] == f"uv run python {SCRIPT} --dry-run"  # offline mode only
+    assert "--fetch" not in json.dumps(job) and "--promote" not in json.dumps(job)
+    assert [s["step"] for s in job["cli_steps"]] == ["show"]
+    assert job["cli_invocation"] == {
+        "step": "show",
+        "executable": "fermi-desk",
+        "verb": ["queue", "show"],
+        "args": {"job_id": JOB},
+        "inputs": [],
+    }
+    assert job["expected_eig_bits"] == 0.0 and job["utility_score"] == 0.0
+    assert not any(j["job_id"] == JOB for j in queue["tier0_compute"])
+    # Every Data-Lane job keeps its lane.
+    assert {j["lane"] for j in queue["tier1_archival"] if j["job_id"] != JOB} <= {"data", None}
+
+    refused = client.post(f"/api/queue/{JOB}/run", json={"seed": 1})
+    assert refused.status_code == 400
+    assert refused.json()["detail"]["error"] == "tier1_archival_refused"
+
+    board = client.get("/api/board").json()
+    (mission,) = [m for m in board["missions"] if m["job_id"] == JOB]
+    assert (mission["lane"], mission["assignment_status"]) == ("methods", "not_applicable")
+    assert board["counts"]["missions"] == 3 and board["counts"]["jobs"] == 9
+    assert board["ledger"] == [] or all(r["job_id"] != JOB for r in board["ledger"])
+
+
+def test_nothing_in_the_repository_was_written_by_these_tests():
+    assert _sha(ROOT / audit.LOCKED_CATALOG_PATH) == audit.LOCKED_CATALOG_SHA256
+    assert _sha(ROOT / audit.POINTING_OVERLAY_PATH) == audit.POINTING_OVERLAY_SHA256
+    assert _sha(ROOT / "data/missions" / JOB / "spec.json") == SPEC_SHA256
+    assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
+    assert not (ROOT / "data/cache/gaia_dr4_bl692").exists()
+    assert not (ROOT / "data/cache/gaia_dr4_bl692_verifier").exists()
+    assert "gaia_dr4_overlay" not in (ROOT / SURVEY_YAML).read_text("utf-8")

@@ -6,6 +6,10 @@ Layout, exactly::
     data/missions/<job_id>/spec.json         frozen Phase-0 spec (every mission)
     data/missions/<job_id>/assignment.json   witnessed assignment (Tier-1, once drawn)
 
+A fixed-catalog Methods-Lane audit (``spec.fixed_catalog``) draws no cones: it has a
+``spec.json`` only, its assignment status is ``not_applicable``, and an ``assignment.json``
+beside it is refused.
+
 Nothing else may sit in a mission directory. The spec's raw bytes are the freeze: its
 SHA-256 is the ``spec_sha256`` every Data-Lane record must carry, and for a Tier-1
 mission it is the ``freeze_sha256`` bound into the drand seed. A file is therefore never
@@ -70,9 +74,15 @@ class Mission:
         return self.spec.lane
 
     @property
+    def is_fixed_catalog(self) -> bool:
+        """A Tier-1 Methods-Lane audit of a fixed locked catalog (no sky draw)."""
+        return self.spec.fixed_catalog is not None
+
+    @property
     def assignment_status(self) -> str:
-        """``not_applicable`` (Tier-0), ``pending_witness`` or ``witnessed`` (Tier-1)."""
-        if self.spec.tier != "1_archival":
+        """``not_applicable`` (Tier-0 and fixed-catalog audits), else ``pending_witness``
+        or ``witnessed`` (a Tier-1 mission that draws cones)."""
+        if self.spec.tier != "1_archival" or self.is_fixed_catalog:
             return ASSIGNMENT_NOT_APPLICABLE
         return ASSIGNMENT_WITNESSED if self.assignment is not None else ASSIGNMENT_PENDING
 
@@ -134,6 +144,11 @@ def parse_mission(job_id: str, spec_bytes: bytes, assignment_bytes: bytes | None
     if spec.tier != "1_archival":
         raise MissionRegistryError(
             f"{where}/{ASSIGNMENT_NAME}: a 0_compute mission has no witnessed assignment"
+        )
+    if spec.fixed_catalog is not None:
+        raise MissionRegistryError(
+            f"{where}/{ASSIGNMENT_NAME}: a fixed-catalog mission draws no cones and has no "
+            "witnessed assignment"
         )
     try:
         assignment = validate_guarded_model(WitnessedAssignment, assignment_bytes)
@@ -213,9 +228,10 @@ def load_missions(root: Path) -> dict[str, Mission]:
 def check_pinned_artifacts(mission: Mission, root: Path) -> int:
     """Every artifact the spec pins by SHA-256 exists under ``root`` with exactly that digest.
 
-    Covers the frozen calibration floors and, for an image-centroid protocol, the locked
-    baseline and the artifact that measured the injection control's PSF width. Returns the number of pins verified; raises ``ProvenanceError`` on a
-    missing or drifted artifact.
+    Covers the frozen calibration floors, for an image-centroid protocol the locked
+    baseline and the artifact that measured the injection control's PSF width, and for a
+    fixed-catalog audit every pinned input. Returns the number of pins verified; raises
+    ``ProvenanceError`` on a missing or drifted artifact.
     """
     pins = [
         (f"floor {floor.floor_id}", floor.source_artifact_path, floor.source_artifact_sha256)
@@ -234,6 +250,9 @@ def check_pinned_artifacts(mission: Mission, root: Path) -> int:
                 control.psf_source_artifact_sha256,
             )
         )
+    fixed = mission.spec.fixed_catalog
+    if fixed is not None:
+        pins += [(f"input {item.input_id}", item.path, item.sha256) for item in fixed.pinned_inputs]
     for label, rel, want in pins:
         path = Path(root).joinpath(*rel.split("/"))
         if not path.is_file():

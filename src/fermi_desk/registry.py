@@ -5,6 +5,7 @@ All file I/O for data contracts lives here (never inside ``models/``).
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
@@ -30,11 +31,20 @@ from fermi_desk.errors import (
     SchemaValidationError,
     UnitValidationError,
 )
-from fermi_desk.models import hephaistos, hephaistos_fits, radio, unwise_fits, wise_large_n
+from fermi_desk.models import (
+    gaia_dr4_audit,
+    hephaistos,
+    hephaistos_fits,
+    radio,
+    unwise_fits,
+    wise_large_n,
+)
 from fermi_desk.models.expansion import DISK_PROFILES, FINITE_DISK, ExpansionModel
 from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
     BACKGROUND_SUMMARY_PATH,
+    GAIA_DR4_OVERLAY_MAX_BYTES,
+    GAIA_DR4_OVERLAY_PATH,
     POINTING_MERGE_POLICIES,
     REJECT_DUPLICATE_POINTING_GROUP,
     UNION_TARGETS_BY_POINTING,
@@ -49,6 +59,8 @@ from fermi_desk.schemas import (
     WISE_LARGE_N_MIN_WITHHELD,
     WISE_LARGE_N_PATH,
     BackgroundSummaryFile,
+    GaiaDr4Bl692OverlayFile,
+    GaiaDr4Bl692RehearsalFile,
     Hypothesis,
     MergeProvenance,
     ParameterRegistry,
@@ -2462,6 +2474,286 @@ def load_large_n(survey: Survey, root: Path) -> LargeNResult | None:
     return LargeNResult(survey.id, ir.large_n_control_path, sha, rec, detail)
 
 
+# ------------------------- Gaia DR4 astrometric audit overlay (v0.3 Pilot Mission 3)
+@dataclass(frozen=True)
+class GaiaDr4AuditInputs:
+    """The locked inputs of the Gaia DR4 audit, read and verified (never written).
+
+    ``targets`` are the 692 primaries of the locked catalog with the pinned pointing
+    overlay applied in memory (ruling v0.2.1-R5): 14 corrected J2000 positions, every other
+    cell verbatim.
+    """
+
+    survey_id: str
+    catalog_path: str
+    catalog_sha256: str
+    overlay_path: str
+    overlay_sha256: str
+    n_corrections: int
+    sentinels: tuple[gaia_dr4_audit.Sentinel, ...]
+    targets: tuple[gaia_dr4_audit.AuditTarget, ...]
+
+
+def gaia_dr4_sentinels(fixed_catalog) -> tuple[gaia_dr4_audit.Sentinel, ...]:
+    """The sentinel targets a frozen ``fixed_catalog`` block pre-registers, for the kernel."""
+    return tuple(
+        gaia_dr4_audit.Sentinel(s.target_name, s.role, s.dr3_source_id)
+        for s in fixed_catalog.sentinels
+    )
+
+
+def _gaia_dr4_mission(root: Path):
+    from fermi_desk.intake.missions import load_mission
+
+    mission = load_mission(Path(root), gaia_dr4_audit.JOB_ID)
+    if mission is None or mission.spec.fixed_catalog is None:
+        raise ProvenanceError(f"no fixed-catalog mission is registered for {gaia_dr4_audit.JOB_ID}")
+    return mission
+
+
+def load_gaia_dr4_audit_inputs(
+    graph: FactorGraph, sentinels: Sequence[gaia_dr4_audit.Sentinel] | None = None
+) -> GaiaDr4AuditInputs:
+    """Read the audit's two locked inputs and prepare its targets. Offline, read-only.
+
+    ``sentinels`` are the targets the frozen mission spec reports by name; when not given
+    they are read from the mission registered under ``graph.root``.
+
+    Checks, in order: exactly one survey pins the audited catalog, at the SHA-256 the
+    kernel names; the catalog file hashes to that pin; the pointing overlay hashes to its
+    own pin, corrects that catalog and fits it row by row (``PointingOverlay.apply``); then
+    the kernel's own input checks (692 distinct targets, every sentinel in the state its
+    role describes).
+    """
+    if sentinels is None:
+        sentinels = gaia_dr4_sentinels(_gaia_dr4_mission(graph.root).spec.fixed_catalog)
+    sentinels = tuple(sentinels)
+    surveys = [
+        s for s in graph.surveys.values() if s.catalog_path == gaia_dr4_audit.LOCKED_CATALOG_PATH
+    ]
+    if len(surveys) != 1:
+        raise ProvenanceError(
+            f"{len(surveys)} surveys pin {gaia_dr4_audit.LOCKED_CATALOG_PATH}; the Gaia DR4 "
+            "audit needs exactly one"
+        )
+    survey = surveys[0]
+    if survey.catalog_sha256 != gaia_dr4_audit.LOCKED_CATALOG_SHA256:
+        raise ProvenanceError(
+            f"{survey.id} pins {survey.catalog_path} at {survey.catalog_sha256}, not the "
+            f"catalog the audit rules were written for "
+            f"({gaia_dr4_audit.LOCKED_CATALOG_SHA256})"
+        )
+    primary = primary_sightings(survey, graph.root)  # verifies the catalog checksum
+    overlay = load_pointing_overlay(
+        graph.root,
+        gaia_dr4_audit.POINTING_OVERLAY_PATH,
+        gaia_dr4_audit.POINTING_OVERLAY_SHA256,
+    )
+    corrected = overlay.apply(primary)  # refuses an overlay that does not fit this catalog
+    names = overlay.target_names
+    if len(names) != gaia_dr4_audit.N_POINTING_CORRECTIONS:
+        raise ProvenanceError(
+            f"{overlay.path} holds {len(names)} corrections, not "
+            f"{gaia_dr4_audit.N_POINTING_CORRECTIONS}"
+        )
+    index = {str(name): i for i, name in enumerate(primary.names)}
+    positions = {
+        name: (float(corrected.ra_deg[index[name]]), float(corrected.dec_deg[index[name]]))
+        for name in names
+    }
+    path = graph.root / survey.catalog_path
+    with path.open(newline="", encoding="utf-8") as handle:
+        rows = [
+            {key: (value if value != "" else None) for key, value in row.items()}
+            for row in csv.DictReader(handle)
+        ]
+    return GaiaDr4AuditInputs(
+        survey_id=survey.id,
+        catalog_path=survey.catalog_path,
+        catalog_sha256=survey.catalog_sha256,
+        overlay_path=overlay.path,
+        overlay_sha256=overlay.sha256,
+        n_corrections=len(names),
+        sentinels=sentinels,
+        targets=gaia_dr4_audit.prepare_targets(rows, positions, sentinels),
+    )
+
+
+@dataclass(frozen=True)
+class GaiaDr4OverlayResult:
+    """A pinned, schema-valid and offline-recomputed Gaia DR4 overlay."""
+
+    survey_id: str
+    path: str
+    file_sha256: str
+    record: GaiaDr4Bl692OverlayFile
+    detail: str
+
+
+def gaia_dr4_mission_spec_sha256(root: Path) -> str:
+    """SHA-256 of the frozen spec of the Gaia DR4 audit mission under ``root``."""
+    return _gaia_dr4_mission(root).spec_sha256
+
+
+def verify_gaia_dr4_overlay(
+    doc: Mapping,
+    rec: GaiaDr4Bl692OverlayFile | GaiaDr4Bl692RehearsalFile,
+    inputs: GaiaDr4AuditInputs,
+    *,
+    mission_spec_sha256: str,
+) -> str:
+    """Full offline verification of a Gaia DR4 overlay document (promoted or rehearsal).
+
+    - it is bound to the locked catalog, the pinned pointing overlay and the frozen mission
+      spec by their SHA-256, and to the kernel's frozen rules and pinned tables;
+    - its per-target inputs are the locked catalog's own rows, in catalog order, with the
+      14 corrected positions and nothing else changed; its sentinel roles are the frozen
+      spec's; a target bridges a Gaia DR3 id exactly when the catalog (or a two-parameter
+      sentinel of the spec) gives it one;
+    - every derived number is recomputed from the stored per-target inputs
+      (``recompute_gaia_dr4_overlay``): identities, distances, EIRP ratios, classes, the
+      summary, the control, the decision, the sentinel table and ``content_sha256``.
+
+    Raises ``ProvenanceError`` on the first group of disagreements; returns a one-line
+    summary otherwise.
+    """
+    for name, got, want in (
+        ("bl_692_csv_sha256", rec.bl_692_csv_sha256, inputs.catalog_sha256),
+        ("isaacson_overlay_sha256", rec.isaacson_overlay_sha256, inputs.overlay_sha256),
+        ("mission_spec_sha256", rec.mission_spec_sha256, mission_spec_sha256),
+        ("rule_version", rec.rule_version, gaia_dr4_audit.RULE_VERSION),
+    ):
+        if got != want:
+            raise ProvenanceError(f"Gaia DR4 overlay {name} is {got}, expected {want}")
+    if dict(rec.rules) != gaia_dr4_audit.frozen_rules():
+        raise ProvenanceError("Gaia DR4 overlay rules are not the kernel's frozen rules")
+    tables = sorted(t.table_name for t in rec.pinned_tables)
+    if tables != sorted(gaia_dr4_audit.PINNED_TABLES):
+        raise ProvenanceError("Gaia DR4 overlay pinned_tables are not the audit's pinned tables")
+    stored = doc["targets"]
+    if len(stored) != len(inputs.targets):
+        raise ProvenanceError(
+            f"Gaia DR4 overlay holds {len(stored)} targets, the locked catalog "
+            f"{len(inputs.targets)}"
+        )
+    for target, record in zip(inputs.targets, stored, strict=True):
+        block = target.target_block()
+        if any(record.get(key) != value for key, value in block.items()):
+            raise ProvenanceError(
+                f"Gaia DR4 overlay target {target.target_index} ({target.target_name}): its "
+                "name, position, magnitude or sentinel role is not the locked catalog's "
+                "(with the pinned pointing overlay applied)"
+            )
+        if record.get("baseline") != target.baseline_block():
+            raise ProvenanceError(
+                f"Gaia DR4 overlay target {target.target_name}: baseline is not the locked "
+                "catalog's row"
+            )
+        stage_a = record.get("stage_a")
+        bridged = None if stage_a is None else stage_a.get("dr3_source_id")
+        origin = None if stage_a is None else stage_a.get("bridge_id_origin")
+        if (bridged, origin) != (target.bridge_dr3_source_id, target.bridge_id_origin):
+            raise ProvenanceError(
+                f"Gaia DR4 overlay target {target.target_name}: Stage A bridges "
+                f"{bridged!r}, the locked inputs give {target.bridge_dr3_source_id!r}"
+            )
+    recomputed = gaia_dr4_audit.recompute_gaia_dr4_overlay(doc)
+    mismatches = gaia_dr4_audit.overlay_mismatches(doc, recomputed)
+    if mismatches:
+        raise ProvenanceError(
+            "Gaia DR4 overlay disagrees with its own offline recomputation: "
+            + "; ".join(mismatches[:5])
+        )
+    summary, decision = recomputed["summary"], recomputed["decision"]
+    identity, outcome = summary["identity_status"], summary["outcome_class"]
+    base = summary["dr3_parallax_baseline"]
+    return (
+        f"{summary['n_distinct_targets']} distinct targets ({summary['n_pointing_corrected']} "
+        f"corrected pointings), {summary['n_bridge_dr3_ids']} DR3 ids bridged; identity "
+        f"matched {identity['matched']} / ambiguous {identity['ambiguous_match']} / unmatched "
+        f"{identity['unmatched']}; DR4 distance for {summary['dr4_dist_source']['gaia_dr4_inverse_parallax']}, "
+        f"legacy fallback for {summary['dr4_dist_source']['legacy_fallback']}; DR3-parallax "
+        f"baseline: {base['n_major_eirp_shift']} major EIRP shift(s), "
+        f"{base['n_hip1692_class_jump']} HIP 1692-class; first Gaia parallax "
+        f"{outcome['first_gaia_parallax']}; position control "
+        f"{recomputed['controls']['n_controls_recovered']}/{recomputed['controls']['n_controls']}; "
+        f"decision {decision['outcome']}; every derived value and content_sha256 recomputed "
+        "from the stored per-target inputs"
+    )
+
+
+def load_gaia_dr4_overlay(graph: FactorGraph) -> GaiaDr4OverlayResult | None:
+    """Load and fully verify the pinned Gaia DR4 overlay (``None`` if no survey pins one).
+
+    Checks: file size < 5 MB; file SHA-256 == survey pin; strict schema
+    (``reproduced_archive``, clean commit, 692 targets, every batch ``ok``); then everything
+    in :func:`verify_gaia_dr4_overlay`.
+    """
+    pinned = [s for s in graph.surveys.values() if s.gaia_dr4_overlay_path is not None]
+    if not pinned:
+        return None
+    if len(pinned) != 1:
+        raise ProvenanceError("more than one survey pins a Gaia DR4 overlay")
+    survey = pinned[0]
+    rel = survey.gaia_dr4_overlay_path
+    if rel != GAIA_DR4_OVERLAY_PATH:
+        raise ProvenanceError(f"{survey.id}: a Gaia DR4 overlay lives at {GAIA_DR4_OVERLAY_PATH}")
+    path = graph.root / rel
+    if not path.is_file():
+        raise ProvenanceError(
+            f"Gaia DR4 overlay {rel} missing (scripts/run_gaia_dr4_bl692_audit.py)"
+        )
+    raw = path.read_bytes()
+    if len(raw) >= GAIA_DR4_OVERLAY_MAX_BYTES:
+        raise ProvenanceError(f"{rel}: {len(raw)} bytes is not < 5 MB")
+    sha = hashlib.sha256(raw).hexdigest()
+    if sha != survey.gaia_dr4_overlay_sha256:
+        raise ProvenanceError(f"{rel}: sha256 {sha} != pinned {survey.gaia_dr4_overlay_sha256}")
+    doc = json.loads(raw)
+    rec = GaiaDr4Bl692OverlayFile.model_validate(doc)
+    inputs = load_gaia_dr4_audit_inputs(graph)
+    if inputs.survey_id != survey.id:
+        raise ProvenanceError(f"{rel} is pinned by {survey.id}, not the survey it audits")
+    detail = verify_gaia_dr4_overlay(
+        doc, rec, inputs, mission_spec_sha256=gaia_dr4_mission_spec_sha256(graph.root)
+    )
+    return GaiaDr4OverlayResult(survey.id, rel, sha, rec, detail)
+
+
+def _check_gaia_dr4_overlay_promotion(graph: FactorGraph) -> str:
+    """The Gaia DR4 overlay must be absent, or pinned and fully re-verified.
+
+    Unpinned (v0.3.0e-prep) it passes with a note. Once a survey pins it, the SHA-256, the
+    strict schema, the 692-distinct-target check and the offline recomputation are all
+    enforced here. A file at the overlay path that no survey pins is an error.
+    """
+    pinned = [s for s in graph.surveys.values() if s.gaia_dr4_overlay_path is not None]
+    if (graph.root / GAIA_DR4_OVERLAY_PATH).is_file() and not pinned:
+        raise ProvenanceError(
+            f"{GAIA_DR4_OVERLAY_PATH} exists but no survey pins its SHA-256 "
+            "(gaia_dr4_overlay_path / gaia_dr4_overlay_sha256 in data/surveys/)"
+        )
+    if not pinned:
+        inputs = load_gaia_dr4_audit_inputs(graph)
+        return (
+            f"not promoted yet - belongs to v0.3.0e Part B: no survey pins a Gaia DR4 overlay "
+            f"and {GAIA_DR4_OVERLAY_PATH} is absent (scripts/run_gaia_dr4_bl692_audit.py "
+            f"--fetch, then --promote-from); locked inputs verified: {len(inputs.targets)} "
+            f"targets, {inputs.n_corrections} pointing corrections applied in memory; once "
+            "pinned, SHA-256, strict schema (string-only 64-bit ids), 692 distinct targets "
+            "and offline recomputation are enforced automatically"
+        )
+    result = load_gaia_dr4_overlay(graph)
+    assert result is not None
+    rec = result.record
+    return (
+        f"pinned by {result.survey_id} -> {result.path}: sha256 {result.file_sha256[:16]}..., "
+        f"{rec.data_tier}, git {rec.code_git_sha[:12]}, primary mirror {rec.primary_mirror}"
+        f"{', verified on ' + rec.verifier_mirror if rec.verifier_mirror else ''}; "
+        f"{result.detail}"
+    )
+
+
 # --------------------------------------------------------------------- validation
 @dataclass(frozen=True)
 class CheckResult:
@@ -2767,6 +3059,7 @@ def run_validation(root: Path | None = None) -> list[CheckResult]:
     record("background_field_promotion", lambda: _check_background_promotion(graph))
     record("unwise_gate_promotion", lambda: _check_unwise_gate_promotion(graph))
     record("large_n_wise_promotion", lambda: _check_large_n_promotion(graph))
+    record("gaia_dr4_overlay_promotion", lambda: _check_gaia_dr4_overlay_promotion(graph))
     for s in graph.surveys.values():
         if s.background_summary_path is not None:
 

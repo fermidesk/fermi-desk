@@ -401,6 +401,11 @@ class Survey(_Frozen):
     # overlay when the background cones are fetched and de-duplicated (PointingCorrectionsFile).
     pointing_corrections_path: str | None = None
     pointing_corrections_sha256: str | None = None
+    # v0.3 Pilot Mission 3: the promoted Gaia DR4 astrometric audit of this survey's own
+    # catalog (GaiaDr4Bl692OverlayFile), pinned by SHA-256. A non-destructive overlay: no
+    # likelihood reads it. Absent until `run_gaia_dr4_bl692_audit.py --promote-from`.
+    gaia_dr4_overlay_path: str | None = None
+    gaia_dr4_overlay_sha256: str | None = None
 
     @field_validator("pointing_merge_policy", mode="before")
     @classmethod
@@ -450,6 +455,20 @@ class Survey(_Frozen):
             raise SchemaValidationError(
                 f"{self.id}: pointing corrections are an overlay on background cones and are only "
                 "valid on a survey that pins a background summary"
+            )
+        if (self.gaia_dr4_overlay_path is None) != (self.gaia_dr4_overlay_sha256 is None):
+            raise ProvenanceError(
+                f"{self.id}: gaia_dr4_overlay_path and gaia_dr4_overlay_sha256 must be given "
+                "together"
+            )
+        if self.gaia_dr4_overlay_sha256 is not None and not _SHA256_RE.match(
+            self.gaia_dr4_overlay_sha256
+        ):
+            raise ProvenanceError(f"{self.id}: gaia_dr4_overlay_sha256 must be a 64-hex SHA-256")
+        if self.gaia_dr4_overlay_path is not None and self.catalog_path is None:
+            raise SchemaValidationError(
+                f"{self.id}: a Gaia DR4 overlay audits a survey's own locked catalog and is "
+                "only valid on a survey that pins catalog_path"
             )
         if self.channel == "radio" and (
             self.radio_sensitivity is None
@@ -2227,3 +2246,624 @@ class WiseLargeNFalseAlarmFile(_Frozen):
             if self.fetch.n_patch_failures != 0:
                 raise ProvenanceError("a promoted campaign may not carry failed patches")
         return self
+
+
+# ------------------------ Gaia DR4 astrometric audit overlay (v0.3 Pilot Mission 3)
+GAIA_DR4_OVERLAY_PATH = "data/catalogs/bl_692_gaia_dr4_overlay.json"
+GAIA_DR4_OVERLAY_MAX_BYTES = 5 * 1024 * 1024  # promoted artifact must stay strictly below
+GAIA_DR4_OVERLAY_JOB_ID = "gaia_dr4_bl692_astrometric_audit"
+GAIA_DR4_MIRRORS: tuple[str, ...] = ("esa_gaia_tap", "aip_gaia_tap")
+GaiaDr4Mirror = Literal["esa_gaia_tap", "aip_gaia_tap"]
+GaiaDr4OutcomeClass = Literal[
+    "unchanged",
+    "measurement_shift",
+    "model_change_nss",
+    "origin_change_consolidated_vs_core",
+    "first_gaia_parallax",
+    "no_usable_parallax",
+    "ambiguous_match",
+    "unmatched",
+]
+GaiaDr4Basis = Literal["consolidated", "core", "bright"]
+GaiaDr4IdentityStatus = Literal["matched", "ambiguous_match", "unmatched"]
+# Flag-like archive cells are kept as the archive's own text, never re-typed.
+_FlagText = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+_Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+_NonNegInt = Annotated[int, Field(ge=0)]
+
+
+class _StrictFrozen(BaseModel):
+    """Strict mode: a JSON number is never read as a string, nor a string as a number.
+
+    Every 64-bit Gaia identifier below is ``GaiaSourceIdStr`` (ruling v0.2.1-R4): an
+    integer or a float in its place is a validation error, not a coercion.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+
+class GaiaDr4BridgeEdge(_StrictFrozen):
+    """One ``gaiadr4.dr3_neighbourhood`` row. ``angular_distance`` is stored in arcsec."""
+
+    dr3_source_id: GaiaSourceIdStr
+    source_id: GaiaSourceIdStr
+    angular_distance_arcsec: float | None
+    magnitude_difference_mag: float | None
+    proper_motion_propagation: bool | None
+    probable_match: bool | None
+
+
+class GaiaDr4StageA(_StrictFrozen):
+    dr3_source_id: GaiaSourceIdStr
+    bridge_id_origin: Literal["catalog", "known_two_parameter_dr3"]
+    forward_edges: list[GaiaDr4BridgeEdge] = Field(max_length=256)
+    reverse_edges: list[GaiaDr4BridgeEdge] = Field(max_length=1024)
+    n_forward_edges: _NonNegInt
+    n_probable_forward: _NonNegInt
+    n_reverse_edges: _NonNegInt
+    n_probable_reverse: _NonNegInt
+    status: Literal["matched", "ambiguous_match", "no_probable_match", "disappeared"]
+    topology: Literal["one_to_one", "split", "merge", "split_and_merge", "disappeared"]
+    dr4_source_id: GaiaSourceIdStr | None
+    id_changed: bool | None
+
+
+class GaiaDr4Candidate(_StrictFrozen):
+    """One DR4 source near a target, back-propagated to J2000.0."""
+
+    source_id: GaiaSourceIdStr
+    ref_epoch_yr: float | None
+    ra_deg: float
+    dec_deg: float
+    pmra_mas_yr: float | None
+    pmdec_mas_yr: float | None
+    g_mag: float | None
+    g_mag_origin: Literal["phot_g_mean_mag", "raw_g_mean_mag"] | None
+    pm_propagated: bool
+    ra_j2000_deg: float
+    dec_j2000_deg: float
+    separation_epoch_arcsec: float = Field(ge=0.0)
+    separation_j2000_arcsec: float = Field(ge=0.0)
+    g_minus_v_mag: float | None
+    magnitude_consistent: bool | None
+    plausible: bool
+
+
+class GaiaDr4StageB(_StrictFrozen):
+    cone_radius_arcsec: float = Field(gt=0.0)
+    escalated: bool
+    n_cone_rows: _NonNegInt
+    cone_source_ids_sha256: _Sha256
+    candidates: list[GaiaDr4Candidate] = Field(max_length=4096)
+    n_plausible: _NonNegInt
+    status: GaiaDr4IdentityStatus
+    dr4_source_id: GaiaSourceIdStr | None
+
+
+class GaiaDr4BrightCandidate(_StrictFrozen):
+    source_id: GaiaSourceIdStr
+    matched_source_id: GaiaSourceIdStr | None
+    ref_epoch_yr: float | None
+    ra_deg: float
+    dec_deg: float
+    pmra_mas_yr: float | None
+    pmdec_mas_yr: float | None
+    pm_propagated: bool
+    separation_j2000_arcsec: float = Field(ge=0.0)
+    id_linked: bool
+    positional: bool
+
+
+class GaiaDr4StageC(_StrictFrozen):
+    candidates: list[GaiaDr4BrightCandidate] = Field(max_length=256)
+    status: Literal["matched_by_id", "matched_by_position", "ambiguous", "none"]
+    bright_source_id: GaiaSourceIdStr | None
+    matched_source_id: GaiaSourceIdStr | None
+
+
+class GaiaDr4Identity(_StrictFrozen):
+    identity_status: GaiaDr4IdentityStatus
+    resolution_stage: Literal["A", "B", "C"] | None
+    dr4_source_id: GaiaSourceIdStr | None
+    layer_source_id: GaiaSourceIdStr | None
+    bright_source_id: GaiaSourceIdStr | None
+
+
+class GaiaDr4CoreLayer(_StrictFrozen):
+    """One ``gaiadr4.all_source_astrometry`` row (the core astrometric solution)."""
+
+    solution_id: GaiaSourceIdStr | None
+    source_id: GaiaSourceIdStr
+    designation: _FlagText | None
+    quality_flag: _FlagText | None
+    spurious_class: _FlagText | None
+    unreliable_astrometry: _FlagText | None
+    in_gaia_source: _FlagText | None
+    astro_pipeline: _FlagText | None
+    ref_epoch_yr: float | None
+    ra_deg: float | None
+    ra_error_mas: float | None
+    dec_deg: float | None
+    dec_error_mas: float | None
+    parallax_mas: float | None
+    parallax_error_mas: float | None
+    parallax_over_error: float | None
+    pmra_mas_yr: float | None
+    pmra_error_mas_yr: float | None
+    pmdec_mas_yr: float | None
+    pmdec_error_mas_yr: float | None
+    pm_mas_yr: float | None
+    astrometric_params: int | None
+    tentative_parallax_bias_mas: float | None
+    blended: _FlagText | None
+    astrometric_gof_al: float | None
+    astrometric_excess_noise_mas: float | None
+    ruwe: float | None
+    duplicated_source: _FlagText | None
+    astrometric_duplicate_source_id: GaiaSourceIdStr | None
+    raw_g_mean_mag: float | None
+
+
+class GaiaDr4ConsolidatedLayer(_StrictFrozen):
+    """One ``gaiadr4.gaia_source`` row (the consolidated astrometry)."""
+
+    solution_id: GaiaSourceIdStr | None
+    designation: _FlagText | None
+    source_id: GaiaSourceIdStr
+    winning_source_id_astro: GaiaSourceIdStr | None
+    astrometry_origin: _FlagText | None
+    unreliable_astrometry: _FlagText | None
+    ref_epoch_yr: float | None
+    ra_deg: float | None
+    ra_error_mas: float | None
+    dec_deg: float | None
+    dec_error_mas: float | None
+    parallax_mas: float | None
+    parallax_error_mas: float | None
+    parallax_over_error: float | None
+    pm_mas_yr: float | None
+    pmra_mas_yr: float | None
+    pmra_error_mas_yr: float | None
+    pmdec_mas_yr: float | None
+    pmdec_error_mas_yr: float | None
+    astrometric_params: int | None
+    tentative_parallax_bias_mas: float | None
+    blended: _FlagText | None
+    astrometric_gof_al: float | None
+    astrometric_excess_noise_mas: float | None
+    ruwe: float | None
+    phot_g_mean_mag: float | None
+    bp_rp: float | None
+
+
+class GaiaDr4FlagsLayer(_StrictFrozen):
+    """One ``gaiadr4.all_source_flags`` row."""
+
+    source_id: GaiaSourceIdStr
+    in_gaia_source: _FlagText | None
+    non_single_star: _FlagText | None
+    sea_env_flag: _FlagText | None
+    has_epoch_astrometry: _FlagText | None
+
+
+class GaiaDr4BrightLayer(_StrictFrozen):
+    """One ``gaiadr4.bright_source_astrometry`` row."""
+
+    solution_id: GaiaSourceIdStr | None
+    source_id: GaiaSourceIdStr
+    designation: _FlagText | None
+    ref_epoch_yr: float | None
+    matched_source_id: GaiaSourceIdStr | None
+    ra_deg: float | None
+    ra_error_mas: float | None
+    dec_deg: float | None
+    dec_error_mas: float | None
+    parallax_mas: float | None
+    parallax_error_mas: float | None
+    parallax_over_error: float | None
+    pmra_mas_yr: float | None
+    pmra_error_mas_yr: float | None
+    pmdec_mas_yr: float | None
+    pmdec_error_mas_yr: float | None
+    pm_mas_yr: float | None
+    astrometric_params: int | None
+    ruwe: float | None
+
+
+class GaiaDr4Layers(_StrictFrozen):
+    """The DR4 astrometric layers of one resolved source (``None``: no row in that table)."""
+
+    core: GaiaDr4CoreLayer | None
+    consolidated: GaiaDr4ConsolidatedLayer | None
+    flags: GaiaDr4FlagsLayer | None
+    bright: GaiaDr4BrightLayer | None
+
+
+class GaiaDr4NssRow(_StrictFrozen):
+    """One matched row of a ``gaiadr4.nss_*`` table."""
+
+    table: Literal[
+        "gaiadr4.nss_acceleration_astro",
+        "gaiadr4.nss_two_body_orbit",
+        "gaiadr4.nss_multiple_orbits",
+        "gaiadr4.nss_vim_fl",
+        "gaiadr4.nss_resolved_pair",
+        "gaiadr4.nss_multiplicity",
+    ]
+    matched_role: Literal["primary", "secondary"]
+    source_id: GaiaSourceIdStr
+    source_id_secondary: GaiaSourceIdStr | None
+    solution_id: GaiaSourceIdStr | None
+    solution_type: _FlagText | None
+    parallax_mas: float | None
+    parallax_error_mas: float | None
+    period_days: float | None
+    tuwe: float | None
+    tuwe_secondary: float | None
+    significance: float | None
+    separation_mas: float | None
+    number_of_pairs: int | None
+    related_sources: Annotated[str, StringConstraints(min_length=1, max_length=2048)] | None
+
+
+class GaiaDr4Baseline(_StrictFrozen):
+    """The DR3 main layer of one target, exactly as the locked catalog holds it."""
+
+    gaia_dr3_source_id: GaiaSourceIdStr | None
+    gaia_parallax_mas: float | None
+    gaia_parallax_err_mas: float | None
+    gaia_ruwe: float | None
+    dist_pc: float = Field(gt=0.0)
+    dist_source: Literal["gaia_dr3_parallax", "isaacson_2017_vizier"]
+    dist_legacy_pc: float | None
+
+
+class GaiaDr4Result(_StrictFrozen):
+    dr4_basis: GaiaDr4Basis | None
+    dr4_basis_table: str | None
+    parallax_mas: float | None
+    parallax_error_mas: float | None
+    parallax_snr: float | None
+    d_dr4_pc: float | None
+    dr4_dist_source: Literal["gaia_dr4_inverse_parallax", "legacy_fallback"]
+    dr4_adopted_dist_pc: float = Field(gt=0.0)
+    tentative_parallax_bias_mas: float | None
+    d_dr4_bias_corrected_pc: float | None
+    d_old_pc: float = Field(gt=0.0)
+    baseline_dist_source: Literal["gaia_dr3_parallax", "isaacson_2017_vizier"]
+    eirp_ratio_dr4_vs_baseline: float | None
+    is_major_eirp_shift: bool
+    is_hip1692_class_jump: bool
+    parallax_shift_sigma_vs_dr3: float | None
+    consolidated_differs_from_core: bool | None
+    d_dr4_core_pc: float | None
+    eirp_ratio_core_vs_baseline: float | None
+    alternative_usable_layers: list[GaiaDr4Basis] = Field(max_length=3)
+    has_nss_evidence: bool
+    n_nss_rows: _NonNegInt
+    position_layer: GaiaDr4Basis | None
+    identity_position_separation_arcsec: float | None
+    identity_position_consistent: bool | None
+    outcome_class: GaiaDr4OutcomeClass
+
+    @model_validator(mode="after")
+    def _contract(self) -> GaiaDr4Result:
+        has_distance = self.d_dr4_pc is not None
+        if has_distance != (self.dr4_dist_source == "gaia_dr4_inverse_parallax"):
+            raise SchemaValidationError(
+                "dr4_dist_source is gaia_dr4_inverse_parallax exactly when d_dr4_pc is given"
+            )
+        if has_distance != (self.eirp_ratio_dr4_vs_baseline is not None):
+            raise SchemaValidationError(
+                "an EIRP ratio exists exactly when a DR4 inverse-parallax distance does"
+            )
+        if not has_distance and (self.is_major_eirp_shift or self.is_hip1692_class_jump):
+            raise SchemaValidationError("a legacy fallback is never an EIRP shift")
+        return self
+
+
+class GaiaDr4TargetRecord(_StrictFrozen):
+    """One of the 692 targets: its inputs, every stage of its identity, its DR4 layers."""
+
+    target_index: _NonNegInt
+    target_name: str = Field(min_length=1, max_length=64)
+    catalog_ra_deg: float
+    catalog_dec_deg: float
+    ra_j2000_deg: float
+    dec_j2000_deg: float
+    pointing_corrected: bool
+    vmag: float | None
+    sentinel_role: (
+        Literal["dr3_distance_reference", "two_parameter_dr3", "dr3_id_legacy_fallback"] | None
+    )
+    baseline: GaiaDr4Baseline
+    stage_a: GaiaDr4StageA | None
+    stage_b: GaiaDr4StageB | None
+    stage_c: GaiaDr4StageC | None
+    identity: GaiaDr4Identity
+    dr4: GaiaDr4Layers
+    nss: list[GaiaDr4NssRow] = Field(max_length=64)
+    result: GaiaDr4Result
+
+
+class GaiaDr4BaselineSplit(_StrictFrozen):
+    n_targets: _NonNegInt
+    n_with_dr4_distance: _NonNegInt
+    n_major_eirp_shift: _NonNegInt
+    n_hip1692_class_jump: _NonNegInt
+
+
+class GaiaDr4Summary(_StrictFrozen):
+    n_targets: _NonNegInt
+    n_distinct_targets: _NonNegInt
+    n_pointing_corrected: _NonNegInt
+    n_bridge_dr3_ids: _NonNegInt
+    n_bridge_known_two_parameter: _NonNegInt
+    n_positional_searches: _NonNegInt
+    n_escalated_cones: _NonNegInt
+    identity_status: dict[str, _NonNegInt]
+    resolution_stage: dict[str, _NonNegInt]
+    stage_a_status: dict[str, _NonNegInt]
+    stage_a_topology: dict[str, _NonNegInt]
+    n_dr4_id_changed: _NonNegInt
+    stage_b_status: dict[str, _NonNegInt]
+    stage_c_status: dict[str, _NonNegInt]
+    n_shared_dr4_source_ids: _NonNegInt
+    shared_dr4_source_ids: list[GaiaSourceIdStr]
+    outcome_class: dict[str, _NonNegInt]
+    dr4_basis: dict[str, _NonNegInt]
+    dr4_dist_source: dict[str, _NonNegInt]
+    n_core_only: _NonNegInt
+    n_basis_ruwe_null: _NonNegInt
+    n_with_nss_evidence: _NonNegInt
+    n_nss_rows: _NonNegInt
+    n_bias_corrected: _NonNegInt
+    n_consolidated_differs_from_core: _NonNegInt
+    n_identity_position_inconsistent: _NonNegInt
+    n_legacy_fallback_with_usable_alternative_layer: _NonNegInt
+    dr3_parallax_baseline: GaiaDr4BaselineSplit
+    legacy_distance_baseline: GaiaDr4BaselineSplit
+
+
+class GaiaDr4Controls(_StrictFrozen):
+    """The known-identity position control (Stage A matches re-checked on the sky)."""
+
+    n_controls: _NonNegInt
+    n_controls_recovered: _NonNegInt
+    recovery_rate: float | None
+    min_controls: int = Field(ge=1)
+    min_recovery_rate: float = Field(gt=0.0, le=1.0)
+    controls_passed: bool
+
+
+class GaiaDr4Decision(_StrictFrozen):
+    outcome: Literal["qualified_null", "qualified_failed_screen", "inconclusive", "underpowered"]
+    n_established_identities: _NonNegInt
+    min_established_identities: int = Field(ge=1)
+    n_evaluable_dr3_baseline: _NonNegInt
+    min_evaluable_dr3_baseline: int = Field(ge=1)
+    n_major_eirp_shift_dr3_baseline: _NonNegInt
+    controls_passed: bool
+
+    @model_validator(mode="after")
+    def _contract(self) -> GaiaDr4Decision:
+        finding = self.outcome in ("qualified_null", "qualified_failed_screen")
+        if finding and not self.controls_passed:
+            raise SchemaValidationError(
+                f"decision '{self.outcome}' reports a finding from a run whose controls failed"
+            )
+        return self
+
+
+class GaiaDr4Sentinel(_StrictFrozen):
+    target_name: str = Field(min_length=1, max_length=64)
+    role: Literal["dr3_distance_reference", "two_parameter_dr3", "dr3_id_legacy_fallback"]
+    dr3_source_id: GaiaSourceIdStr | None
+    identity_status: GaiaDr4IdentityStatus
+    resolution_stage: Literal["A", "B", "C"] | None
+    dr4_source_id: GaiaSourceIdStr | None
+    outcome_class: GaiaDr4OutcomeClass
+    verdict: Literal[
+        "dr3_distance_confirmed",
+        "dr3_distance_revised",
+        "not_evaluable",
+        "graduated_to_dr4_parallax",
+        "not_graduated",
+    ]
+    d_old_pc: float = Field(gt=0.0)
+    d_dr4_pc: float | None
+    eirp_ratio_dr4_vs_baseline: float | None
+
+
+class GaiaDr4PinnedTable(_StrictFrozen):
+    table_name: str = Field(pattern=r"^gaiadr4\.[a-z][a-z0-9_]{0,63}$")
+    release_tag: Literal["gaiadr4"]
+
+
+class GaiaDr4QueryBatch(_StrictFrozen):
+    """One archive query of the run, as it was judged under ruling v0.3.0-P4.
+
+    ``status`` is ``ok`` only when the reply carried an explicit ``QUERY_STATUS`` of ``OK``
+    and no other status, its stream closed cleanly, and its decoded rows equal the
+    ``COUNT(*)`` of the same FROM / WHERE. ``maxrec`` is ``count_star + 1``.
+    """
+
+    batch_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_.:-]{0,95}$")
+    query_id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    mirror: GaiaDr4Mirror
+    adql_sha256: _Sha256
+    n_keys: _NonNegInt
+    count_star: _NonNegInt | None
+    maxrec: _NonNegInt | None
+    n_rows: _NonNegInt | None
+    query_status_leading: str | None
+    query_status_trailing: str | None
+    votable_complete: bool | None
+    raw_sha256: _Sha256 | None
+    fetched_at_utc: str | None
+    status: Literal["ok", "failed"]
+    failure: str | None
+
+    @model_validator(mode="after")
+    def _contract(self) -> GaiaDr4QueryBatch:
+        if self.status == "failed":
+            if not self.failure:
+                raise SchemaValidationError(f"batch {self.batch_id}: a failed batch says why")
+            return self
+        statuses = [s for s in (self.query_status_leading, self.query_status_trailing) if s]
+        if (
+            self.failure is not None
+            or not statuses
+            or any(s != "OK" for s in statuses)
+            or self.votable_complete is not True
+            or self.raw_sha256 is None
+            or self.fetched_at_utc is None
+            or self.count_star is None
+            or self.n_rows != self.count_star
+            or self.maxrec != self.count_star + 1
+        ):
+            raise ProvenanceError(
+                f"batch {self.batch_id} is marked ok but fails ruling v0.3.0-P4 (explicit "
+                "QUERY_STATUS OK, no other status, closed stream, rows == COUNT(*), "
+                "MAXREC == COUNT(*) + 1)"
+            )
+        _iso_utc(self.fetched_at_utc, f"batch {self.batch_id} fetched_at_utc")
+        return self
+
+
+class GaiaDr4MirrorVerification(_StrictFrozen):
+    """What an independent re-query on the other mirror found (``--verify-mirror``)."""
+
+    report_sha256: _Sha256
+    subject_content_sha256: _Sha256
+    verified_at_utc: str
+    n_targets_compared: _NonNegInt
+    n_identity_differences: _NonNegInt
+    n_astrometry_differences: _NonNegInt
+    n_batch_count_differences: _NonNegInt
+    identical: bool
+
+    @model_validator(mode="after")
+    def _contract(self) -> GaiaDr4MirrorVerification:
+        _iso_utc(self.verified_at_utc, "verified_at_utc")
+        n_diff = (
+            self.n_identity_differences
+            + self.n_astrometry_differences
+            + self.n_batch_count_differences
+        )
+        if self.identical != (n_diff == 0):
+            raise SchemaValidationError("mirror verification: identical disagrees with its counts")
+        return self
+
+
+class _GaiaDr4OverlayDocument(_StrictFrozen):
+    """Fields shared by the promoted overlay and the synthetic rehearsal document."""
+
+    id: str = Field(min_length=1)
+    schema_version: Literal[1]
+    description: str = Field(min_length=1)
+    job_id: Literal["gaia_dr4_bl692_astrometric_audit"]
+    rule_version: str = Field(min_length=1)
+    mission_spec_sha256: _Sha256
+    code_git_sha: str
+    fetched_at_utc: str
+    assembled_at_utc: str
+    primary_mirror: GaiaDr4Mirror
+    verifier_mirror: GaiaDr4Mirror | None = None
+    mirror_verification: GaiaDr4MirrorVerification | None = None
+    endpoints: dict[str, str]
+    reference_epoch: Literal["J2017.5"]
+    bl_692_csv_sha256: _Sha256
+    isaacson_overlay_sha256: _Sha256
+    hipparcos2_tables_present: bool
+    pinned_tables: list[GaiaDr4PinnedTable] = Field(min_length=1, max_length=16)
+    cache_manifest_sha256: _Sha256
+    query_window_utc: list[str] = Field(min_length=2, max_length=2)
+    n_targets: int
+    rules: dict[str, float | int | str]
+    query_batches: list[GaiaDr4QueryBatch] = Field(min_length=1, max_length=4096)
+    summary: GaiaDr4Summary
+    controls: GaiaDr4Controls
+    decision: GaiaDr4Decision
+    sentinels: list[GaiaDr4Sentinel] = Field(max_length=16)
+    targets: list[GaiaDr4TargetRecord]
+    caveats: list[str]
+    content_sha256: _Sha256
+
+    @model_validator(mode="after")
+    def _contract(self) -> _GaiaDr4OverlayDocument:
+        for name in ("fetched_at_utc", "assembled_at_utc"):
+            _iso_utc(getattr(self, name), name)
+        start, end = (_utc(t, "query_window_utc") for t in self.query_window_utc)
+        if start > end:
+            raise ProvenanceError("query_window_utc is not ordered")
+        if self.n_targets != len(self.targets) or self.summary.n_targets != self.n_targets:
+            raise SchemaValidationError("n_targets disagrees with the per-target table")
+        names = [t.target_name for t in self.targets]
+        if len(set(names)) != len(names):
+            raise SchemaValidationError("a target is listed twice")
+        if [t.target_index for t in self.targets] != list(range(len(self.targets))):
+            raise SchemaValidationError("targets are not in catalog order (target_index)")
+        if (self.verifier_mirror is None) != (self.mirror_verification is None):
+            raise SchemaValidationError(
+                "verifier_mirror and mirror_verification are given together"
+            )
+        if self.verifier_mirror is not None:
+            if self.verifier_mirror == self.primary_mirror:
+                raise ProvenanceError("a mirror does not verify itself")
+            if not self.mirror_verification.identical:
+                raise ProvenanceError("an overlay never records a failed mirror verification")
+        mirrors = {b.mirror for b in self.query_batches}
+        if mirrors != {self.primary_mirror}:
+            raise ProvenanceError("every query batch of an overlay comes from its primary mirror")
+        if set(self.endpoints) != set(GAIA_DR4_MIRRORS) or not all(
+            url.startswith("https://") for url in self.endpoints.values()
+        ):
+            raise ProvenanceError(f"endpoints must pin an https URL for {list(GAIA_DR4_MIRRORS)}")
+        tables = [t.table_name for t in self.pinned_tables]
+        if len(set(tables)) != len(tables):
+            raise SchemaValidationError("a pinned table is listed twice")
+        ids = [b.batch_id for b in self.query_batches]
+        if len(set(ids)) != len(ids):
+            raise SchemaValidationError("a query batch is listed twice")
+        return self
+
+
+class GaiaDr4Bl692OverlayFile(_GaiaDr4OverlayDocument):
+    """``GAIA_DR4_OVERLAY_PATH``: the Gaia DR4 astrometric audit of the 692 BL primaries.
+
+    Written only by ``scripts/run_gaia_dr4_bl692_audit.py --promote-from`` from a live
+    ``--fetch`` candidate: a clean commit, exactly 692 distinct targets, every query batch
+    ``ok`` under ruling v0.3.0-P4 (so no ``OVERFLOW`` anywhere), strictly below 5 MB. It is
+    a non-destructive overlay: the locked catalog it audits is never edited.
+
+    Every derived number (identity, distances, EIRP ratios, classes, counts, the sentinel
+    table, the control, the decision, the content digest) is recomputed offline from the
+    stored per-target inputs by ``models.gaia_dr4_audit.recompute_gaia_dr4_overlay``
+    whenever the file is loaded.
+    """
+
+    data_tier: Literal["reproduced_archive"]
+
+    @model_validator(mode="after")
+    def _promoted(self) -> GaiaDr4Bl692OverlayFile:
+        if not _GIT_SHA_RE.match(self.code_git_sha):
+            raise ProvenanceError(
+                f"code_git_sha {self.code_git_sha!r} is not a clean 40-hex commit (dirty run?)"
+            )
+        if self.n_targets != 692:
+            raise ProvenanceError(f"a promoted overlay holds 692 targets, not {self.n_targets}")
+        failed = [b.batch_id for b in self.query_batches if b.status != "ok"]
+        if failed:
+            raise ProvenanceError(f"a promoted overlay may not carry failed batches: {failed[:5]}")
+        return self
+
+
+class GaiaDr4Bl692RehearsalFile(_GaiaDr4OverlayDocument):
+    """The same document from the offline ``--dry-run`` (SYNTHETIC archive rows).
+
+    ``synthetic_proxy`` only: it exercises the pipeline and the schema and can never be
+    promoted, pinned or read as a measurement.
+    """
+
+    data_tier: Literal["synthetic_proxy"]

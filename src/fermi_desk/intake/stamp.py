@@ -299,6 +299,10 @@ def stamp_assignment(
     mission = parse_mission(job_id, spec_bytes)
     if mission.tier != "1_archival":
         raise MissionRegistryError(f"{job_id} is a 0_compute mission: it has no sky assignment")
+    if mission.is_fixed_catalog:
+        raise MissionRegistryError(
+            f"{job_id} audits a fixed catalog: it draws no cones and has no sky assignment"
+        )
     if verify_head_blob:
         pushed = blob_at_commit(root, witness.head_sha, f"{MISSIONS_ROOT}/{job_id}/{SPEC_NAME}")
         if pushed != spec_bytes:

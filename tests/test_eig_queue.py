@@ -107,8 +107,9 @@ def store(tmp_path, graph):
 def test_seed_registers_every_job_idempotently(store, graph):
     rows = store.list()
     ids = {r["job_id"] for r in rows}
-    # Six built-in jobs plus the two v0.3 pilot missions (v0.3.0c).
-    assert len(rows) == 8 and "lookback_window_t_sweep" in ids
+    # Six built-in jobs plus the two v0.3 pilot missions (v0.3.0c) and the fixed-catalog
+    # Gaia DR4 audit (v0.3.0e-prep).
+    assert len(rows) == 9 and "lookback_window_t_sweep" in ids
     assert {"finite_disk_prior_sensitivity_grid", "wise_low_latitude_crowding_boundary"} <= ids
     assert {r["tier"] for r in rows} == {"0_compute", "1_archival"}
     utilities = [r["utility_bits_per_hour"] for r in rows]
@@ -203,7 +204,8 @@ def test_seed_changes_monte_carlo_job_output(graph):
 def test_tier0_jobs_carry_diagnostic_impact_but_zero_eig(store, graph):
     compute, archival = store.list_compute(), store.list_archival()
     assert {r["tier"] for r in compute} == {"0_compute"} and len(compute) == 5
-    assert {r["tier"] for r in archival} == {"1_archival"} and len(archival) == 3
+    # v0.3.0e-prep: + the Tier-1 Methods-Lane Gaia DR4 audit (3 -> 4 archival jobs).
+    assert {r["tier"] for r in archival} == {"1_archival"} and len(archival) == 4
     for r in compute:
         assert r["expected_eig_bits"] == 0.0  # never fabricate sky-photon bits
         assert r["diagnostic_impact"] and r["diagnostic_priority"] >= 1
