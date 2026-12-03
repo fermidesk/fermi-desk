@@ -44,8 +44,13 @@ Transport (docs/V0_3_SPEC.md Section 5.2, ruling v0.3.0-P4), fail-closed:
 - at least 1.5 s between requests, at most 2 retries with seeded jitter that honour
   ``Retry-After`` on 429 / 5xx, no retry on any other 4xx, and a circuit breaker that stops
   the run after 3 consecutive failed batches. A stopped run keeps its cache and resumes.
+  One narrow exception (v0.3.0e-prep2): an HTTP 400 whose body says ``Too many active
+  jobs`` is Gaia@AIP's anonymous job queue being full, not a refused query; it is retried
+  under the same two-retry and breaker limits, and every retry is recorded in the receipt.
 
-Every 64-bit id stays a decimal string from the VOTable cell to the overlay.
+Every 64-bit id stays a decimal string from the VOTable cell to the overlay. A null cell is
+read in each of the spellings a service may use: an empty cell, the ``null`` value a FIELD
+declares in ``<VALUES null="..."/>``, and (id columns only, in the kernel) Gaia@AIP's ``0``.
 
 Exactly one mode must be chosen:
 
@@ -158,6 +163,10 @@ DEFAULT_POS_BATCH = 20
 MAX_ROWS_PER_QUERY = 25_000
 RETRY_BASE_DELAY_S = 5.0
 MAX_RETRY_AFTER_S = 900.0
+ERROR_BODY_BYTES = 4096  # how much of an HTTP error body is read to classify the failure
+# Gaia@AIP (Daiquiri UWS) answers HTTP 400 with this text when the anonymous job queue is
+# full. Matched case-insensitively; it is the only 4xx other than 429 that is ever retried.
+QUEUE_FULL_MARKER = "too many active jobs"
 HTTP_TIMEOUT_S = 300.0
 POLL_INTERVAL_S = 3.0
 JOB_TIMEOUT_S = 1800.0
@@ -228,11 +237,32 @@ class BudgetReached(RunIncomplete):
 
 
 class HttpFailure(Exception):
-    """One failed HTTP attempt (raised by an opener; never leaves ``RateLimitedClient``)."""
+    """One failed HTTP attempt (raised by an opener; never leaves ``RateLimitedClient``).
 
-    def __init__(self, status: int | None, detail: str, retry_after: float | None = None) -> None:
+    ``detail`` is the short text a failure message quotes; ``body`` is a longer bounded
+    excerpt of the error body, read only to classify the failure (``is_queue_full``).
+    """
+
+    def __init__(
+        self,
+        status: int | None,
+        detail: str,
+        retry_after: float | None = None,
+        body: str = "",
+    ) -> None:
         super().__init__(detail)
         self.status, self.detail, self.retry_after = status, detail, retry_after
+        self.body = body
+
+
+def is_queue_full(failure: HttpFailure) -> bool:
+    """HTTP 400 whose body says the service's job queue is full (``QUEUE_FULL_MARKER``).
+
+    A transient saturation of Gaia@AIP's anonymous queue, not a refused query. Any other
+    HTTP 400 (malformed ADQL, a bad parameter) is a refusal and is never retried.
+    """
+    text = f"{failure.detail} {failure.body}".lower()
+    return failure.status == 400 and QUEUE_FULL_MARKER in text
 
 
 # ======================================================================== HTTP
@@ -291,11 +321,9 @@ def urllib_opener(
             headers = {k.lower(): v for k, v in exc.headers.items()}
             if exc.code in (301, 302, 303, 307, 308):
                 return HttpReply(exc.code, headers, b"")
-            detail = exc.read(300).decode("utf-8", errors="replace")
+            text = " ".join(exc.read(ERROR_BODY_BYTES).decode("utf-8", errors="replace").split())
             raise HttpFailure(
-                exc.code,
-                " ".join(detail.split())[:200],
-                parse_retry_after(headers.get("retry-after")),
+                exc.code, text[:200], parse_retry_after(headers.get("retry-after")), text
             ) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             raise HttpFailure(None, f"{type(exc).__name__}: {exc}"[:200]) from exc
@@ -315,11 +343,15 @@ class RateLimitedClient:
       ``base_delay * 2**attempt`` seconds with up to 50% seeded jitter, never sooner than
       the server's ``Retry-After``;
     - any other 4xx (400 and 403 included) is not retried: a refusal is not argued with;
+    - the one exception is ``is_queue_full``: an HTTP 400 that says the service's job
+      queue is full (Gaia@AIP: ``Too many active jobs``) is saturation, not a refusal, and
+      is retried under the same ``max_retries`` and back-off as a 429;
     - only URLs under the mission's frozen endpoints are requested.
 
     The circuit breaker counts failed *batches* and lives in ``Archive``. ``sleep``,
     ``monotonic`` and ``rng`` are injected so the discipline is testable offline; the jitter
-    generator is explicit and seeded (it shapes waiting time only).
+    generator is explicit and seeded (it shapes waiting time only). Every retry is appended
+    to ``retry_events`` (host, method, status, reason, attempt, delay) and passed to ``log``.
     """
 
     def __init__(
@@ -334,6 +366,7 @@ class RateLimitedClient:
         max_retries: int = MAX_RETRIES,
         base_delay: float = RETRY_BASE_DELAY_S,
         max_retry_after: float = MAX_RETRY_AFTER_S,
+        log: Callable[[str], None] | None = None,
     ) -> None:
         if not isinstance(rng, np.random.Generator):
             raise TypeError("rng must be an explicit numpy.random.Generator")
@@ -346,8 +379,10 @@ class RateLimitedClient:
         self.sleep, self.monotonic = sleep, monotonic
         self.min_interval, self.max_retries = float(min_interval), int(max_retries)
         self.base_delay, self.max_retry_after = float(base_delay), float(max_retry_after)
+        self.log = log or (lambda line: None)
         self.n_attempts = 0
         self.n_requests: Counter[str] = Counter()
+        self.retry_events: list[dict[str, Any]] = []
         self._in_flight: set[str] = set()
         self._last_end: dict[str, float] = {}
 
@@ -383,7 +418,12 @@ class RateLimitedClient:
                 return self.opener(method, url, data)
             except HttpFailure as exc:
                 what = f"{host}: {'HTTP ' + str(exc.status) if exc.status else 'no reply'}"
-                retryable = exc.status is None or exc.status == 429 or exc.status >= 500
+                queue_full = is_queue_full(exc)
+                if queue_full:
+                    what += f" job queue full ({QUEUE_FULL_MARKER!r})"
+                retryable = (
+                    exc.status is None or exc.status == 429 or exc.status >= 500 or queue_full
+                )
                 if not retryable or attempt == retries:
                     raise TransportError(f"{what} ({exc.detail})", exc.status) from exc
                 if exc.retry_after is not None and exc.retry_after > self.max_retry_after:
@@ -395,6 +435,25 @@ class RateLimitedClient:
                 delay = self.base_delay * 2**attempt * (1.0 + float(self.rng.uniform(0.0, 0.5)))
                 if exc.retry_after is not None:
                     delay = max(delay, exc.retry_after)
+                reason = (
+                    "queue_full"
+                    if queue_full
+                    else "no_reply"
+                    if exc.status is None
+                    else f"http_{exc.status}"
+                )
+                self.retry_events.append(
+                    {
+                        "host": host,
+                        "method": method,
+                        "status": exc.status,
+                        "reason": reason,
+                        "attempt": attempt + 1,
+                        "max_retries": retries,
+                        "delay_s": round(delay, 3),
+                    }
+                )
+                self.log(f"      retry {attempt + 1}/{retries}: {what}; waiting {delay:.1f} s")
                 self.sleep(delay)
         raise AssertionError("unreachable")
 
@@ -572,10 +631,22 @@ class TapReply:
     query_status_trailing: str | None
     votable_complete: bool
     raw_sha256: str
+    # The null value each FIELD declares in ``<VALUES null="..."/>`` (``None`` when none).
+    declared_nulls: tuple[str | None, ...] = ()
 
 
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
+
+
+def _declared_null(field: ET.Element) -> str | None:
+    """The ``null`` attribute of a FIELD's ``<VALUES>`` child (IVOA VOTable), if it has one."""
+    for child in field:
+        if _local(child.tag) == "VALUES":
+            value = (child.get("null") or "").strip()
+            if value:
+                return value
+    return None
 
 
 def _merge_status(current: str | None, new: str) -> str:
@@ -591,12 +662,19 @@ def parse_votable(raw: bytes) -> TapReply:
     disagreement. A truncated or malformed stream is ``votable_complete = False``. A
     document type declaration or a binary serialization is refused outright. Every cell
     stays text: a 64-bit id is never parsed as a number here.
+
+    A FIELD may declare how it writes null (``<VALUES null="..."/>``, IVOA VOTable): a cell
+    of that column whose text is exactly the declared value is read as an empty cell
+    (``None``). Nothing else is interpreted, and ``raw_sha256`` is the digest of the
+    unmodified bytes. A null spelling that is not declared (Gaia@AIP writes ``0`` in a null
+    id cell) is left as the archive's text for the kernel's ``archive_optional_id``.
     """
     digest = hashlib.sha256(raw).hexdigest()
     if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
         raise ArchiveReplyError("the reply carries a document type declaration; refused")
     parser = ET.XMLPullParser(events=("start", "end"))
     fields: list[str] = []
+    nulls: list[str | None] = []
     rows: list[tuple[str | None, ...]] = []
     leading = trailing = nrows = None
     n_tr = 0
@@ -628,6 +706,7 @@ def parse_votable(raw: bytes) -> TapReply:
                     leading = _merge_status(leading, value)
             elif tag == "FIELD" and in_table:
                 fields.append((elem.get("name") or "").strip().lower())
+                nulls.append(_declared_null(elem))
             elif tag == "TR" and in_table:
                 n_tr += 1
                 cells = [
@@ -636,7 +715,12 @@ def parse_votable(raw: bytes) -> TapReply:
                     if _local(td.tag) == "TD"
                 ]
                 if len(cells) == len(fields):
-                    rows.append(tuple(cells))
+                    rows.append(
+                        tuple(
+                            None if null is not None and cell == null else cell
+                            for cell, null in zip(cells, nulls, strict=True)
+                        )
+                    )
             elif tag == "TABLE" and in_table:
                 in_table, table_done = False, True
             elif tag == "VOTABLE":
@@ -653,6 +737,7 @@ def parse_votable(raw: bytes) -> TapReply:
         trailing,
         complete and root_closed,
         digest,
+        tuple(nulls),
     )
 
 
@@ -664,15 +749,25 @@ def render_votable(
     trailing: str | None = None,
     nrows: bool = False,
     truncate: bool = False,
+    nulls: Mapping[str, str] | None = None,
 ) -> bytes:
-    """A TABLEDATA VOTable (SYNTHETIC archive and tests only)."""
+    """A TABLEDATA VOTable (SYNTHETIC archive and tests only).
+
+    ``nulls`` maps a column to the value its FIELD declares in ``<VALUES null="..."/>``;
+    the cells are written as given.
+    """
     out = ['<?xml version="1.0" encoding="UTF-8"?>']
     out.append('<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">')
     out.append('<RESOURCE type="results">')
     if status is not None:
         out.append(f'<INFO name="QUERY_STATUS" value={quoteattr(status)}/>')
     out.append(f"<TABLE{f' nrows={quoteattr(str(len(rows)))}' if nrows else ''}>")
-    out += [f'<FIELD name={quoteattr(c)} datatype="char" arraysize="*"/>' for c in columns]
+    for column in columns:
+        field = f'<FIELD name={quoteattr(column)} datatype="char" arraysize="*"'
+        if nulls and column in nulls:
+            out.append(f"{field}><VALUES null={quoteattr(nulls[column])}/></FIELD>")
+        else:
+            out.append(f"{field}/>")
     out.append("<DATA><TABLEDATA>")
     for row in rows:
         cells = "".join(f"<TD>{'' if v is None else xml_escape(v)}</TD>" for v in row)
@@ -2120,6 +2215,17 @@ class SyntheticTables:
             self._source(self.new_id(), position, pm, 0.6, 0.2, g_mag)
 
 
+SYNTHETIC_QUEUE_FULL_BODY = (
+    'SYNTHETIC: <INFO name="QUERY_STATUS" value="ERROR">QUERY: Too many active jobs. '
+    "Please abort some of your active jobs.</INFO>"
+)
+
+
+def _is_id_column(column: str) -> bool:
+    """Whether a reply column (join prefix included) holds a 64-bit Gaia id."""
+    return "source_id" in column or column.endswith("solution_id")
+
+
 class SyntheticTapServer:
     """An in-memory asynchronous TAP (UWS) service over ``SyntheticTables``.
 
@@ -2127,6 +2233,10 @@ class SyntheticTapServer:
     spec's templates (data query or its ``COUNT(*)`` twin) and evaluated on the SYNTHETIC
     rows. ``MAXREC`` is honoured the way TAP does: a result cut by it is marked
     ``OVERFLOW``. ``faults`` injects transport failures for the refusal rehearsals.
+
+    ``null_id_zero`` reproduces how Gaia@AIP was observed to serialise SQL NULL in a 64-bit
+    id column (2026-12-03): the text ``0``, with no ``<VALUES null>`` declaration. It covers
+    stored nulls and the id columns of a LEFT JOIN miss; every other null stays empty.
     """
 
     def __init__(
@@ -2138,7 +2248,10 @@ class SyntheticTapServer:
         qualified_table_names: bool = True,
         hipparcos2: bool = False,
         faults: Sequence[Mapping[str, Any]] = (),
+        null_id_zero: bool = False,
     ) -> None:
+        self.null_id_zero = bool(null_id_zero)
+        self.n_null_ids_as_zero = 0
         self.base_url = base_url.rstrip("/")
         self.tables, self.qualified, self.hipparcos2 = (
             tables.rows,
@@ -2243,7 +2356,22 @@ class SyntheticTapServer:
                 raise ValueError("not a frozen query of this mission")
         if is_count:
             return query_id, ("n",), [(str(len(rows)),)]
-        return query_id, tuple(columns), [tuple(r.get(c) for c in columns) for r in rows]
+        cells = [tuple(r.get(c) for c in columns) for r in rows]
+        if self.null_id_zero and query_id != "schema_probe":
+            is_id = [_is_id_column(c) for c in columns]
+            self.n_null_ids_as_zero += sum(
+                flag and value is None
+                for row in cells
+                for flag, value in zip(is_id, row, strict=True)
+            )
+            cells = [
+                tuple(
+                    audit.ARCHIVE_NULL_ID_CELL if flag and value is None else value
+                    for flag, value in zip(is_id, row, strict=True)
+                )
+                for row in cells
+            ]
+        return query_id, tuple(columns), cells
 
     # ------------------------------------------------------------------ UWS
     def _fault(self, query_id: str, is_count: bool, n_rows: int, stage: str) -> str | None:
@@ -2298,6 +2426,10 @@ class SyntheticTapServer:
                 is_count = adql.startswith(COUNT_HEAD)
                 n_rows = int(rows[0][0]) if is_count else len(rows)
                 http_fault = self._fault(query_id, is_count, n_rows, "create")
+                if http_fault == "queue_full":
+                    raise HttpFailure(400, SYNTHETIC_QUEUE_FULL_BODY, None)
+                if http_fault == "bad_request":
+                    raise HttpFailure(400, "SYNTHETIC: ADQL syntax error near FROM", None)
                 if http_fault is not None:
                     raise HttpFailure(int(http_fault), "SYNTHETIC: injected", None)
                 job.update(
@@ -2359,13 +2491,18 @@ def synthetic_archive(
     job_timeout: float = JOB_TIMEOUT_S,
     **archive_options: Any,
 ) -> tuple[Archive, SyntheticTapServer, VirtualTime]:
-    """An ``Archive`` whose every byte comes from the SYNTHETIC in-memory service."""
+    """An ``Archive`` whose every byte comes from the SYNTHETIC in-memory service.
+
+    The mirror endpoint is served the way Gaia@AIP serves it: bare table names and the
+    text ``0`` in a null id cell.
+    """
     server = SyntheticTapServer(
         frozen,
         tables,
         frozen.endpoints[mirror],
         qualified_table_names=mirror == audit.PRIMARY_SERVICE_ID,
         faults=faults,
+        null_id_zero=mirror == audit.MIRROR_SERVICE_ID,
     )
     virtual = VirtualTime()
     client = RateLimitedClient(
@@ -2494,6 +2631,45 @@ def refusal_rehearsal(frozen: Frozen, tables: SyntheticTables) -> list[str]:
         )
     else:
         raise RunnerError("three failed batches did not open the breaker")
+    # A full job queue (HTTP 400 "Too many active jobs") is saturation: retried, bounded.
+    create = {"query_id": query_id, "stage": "create", "count": True}
+    archive, server, _ = synthetic_archive(
+        frozen, tables, faults=[{**create, "kind": "queue_full", "times": MAX_RETRIES}]
+    )
+    archive.fetch(query_id, adql, len(ids))
+    retries = archive.service.client.retry_events
+    if [e["reason"] for e in retries] != ["queue_full"] * MAX_RETRIES:
+        raise RunnerError("a full job queue was not retried under the retry limit")
+    lines.append(
+        f"queue full        HTTP 400 'Too many active jobs' retried {len(retries)} times with "
+        "seeded back-off, then accepted"
+    )
+    archive, server, _ = synthetic_archive(
+        frozen, tables, faults=[{**create, "kind": "queue_full", "times": 99}]
+    )
+    try:
+        archive.fetch(query_id, adql, len(ids))
+    except BatchFailed as exc:
+        if "job queue full" not in str(exc) or len(server.requests) != MAX_RETRIES + 1:
+            raise RunnerError(f"a persistently full queue was mishandled ({exc})") from exc
+        lines.append(
+            f"queue still full  stopped after {MAX_RETRIES} retries; batch recorded as failed "
+            "(counts toward the breaker)"
+        )
+    else:
+        raise RunnerError("a persistently full job queue was accepted")
+    # Any other HTTP 400 is a refusal: one request, no retry.
+    archive, server, _ = synthetic_archive(
+        frozen, tables, faults=[{**create, "kind": "bad_request"}]
+    )
+    try:
+        archive.fetch(query_id, adql, len(ids))
+    except BatchFailed:
+        if len(server.requests) != 1 or archive.service.client.retry_events:
+            raise RunnerError("a generic HTTP 400 was retried") from None
+        lines.append("generic 400       refused on the first attempt; not retried")
+    else:
+        raise RunnerError("a generic HTTP 400 was accepted")
     return lines
 
 
@@ -2590,13 +2766,19 @@ def dry_run(args: argparse.Namespace) -> int:
         print(f"      OK  {line}")
 
     print("[7/7] mirror verification and promotion gate")
-    mirror_doc, _, _ = rehearse(frozen, tables, audit.MIRROR_SERVICE_ID)
+    mirror_doc, _, mirror_server = rehearse(frozen, tables, audit.MIRROR_SERVICE_ID)
     report = verification_report(doc, mirror_doc, clock=Clock())
     if not report["identical"]:
         raise RunnerError(f"the two SYNTHETIC mirrors disagree: {report['differences'][:3]}")
     print(
         f"      OK  {report['verifier_mirror']} re-query (unqualified table names, separate "
         f"cache) identical: {report['n_targets_compared']} targets compared"
+    )
+    if mirror_server.n_null_ids_as_zero == 0 or server.n_null_ids_as_zero != 0:
+        raise RunnerError("the mirror rehearsal did not exercise the null-id zero sentinel")
+    print(
+        f"      OK  null ids: the mirror wrote {mirror_server.n_null_ids_as_zero:,} null id "
+        "cells as the text 0 (Gaia@AIP), the primary left them empty; both decode to null"
     )
     _, problems = promotion_problems(frozen, audit.overlay_bytes(doc))
     if not any("synthetic rehearsal never is" in p for p in problems):
@@ -2659,6 +2841,7 @@ def live_archive(
         sleep=time.sleep,
         monotonic=time.monotonic,
         min_interval=args.min_interval,
+        log=print,
     )
     service = TapService(frozen.endpoints[mirror], TAP_FORMAT[mirror], client)
     archive = Archive(
@@ -2730,6 +2913,7 @@ def _receipt(
         "n_batches_new": archive.n_new,
         "n_batches_from_cache": archive.n_cached,
         "n_http_requests": dict(client.n_requests),
+        "http_retries": list(client.retry_events),
         "batches": archive.batches,
         "events": archive.events,
         "written_at_utc": Clock()(),

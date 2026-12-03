@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import email.message
 import hashlib
 import importlib.util
 import io
@@ -21,6 +22,7 @@ import json
 import math
 import re
 import sys
+import urllib.error
 
 import astropy.units as u
 import numpy as np
@@ -113,6 +115,27 @@ def _sha(path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+LIVE_CACHE_DIRS = ("data/cache/gaia_dr4_bl692", "data/cache/gaia_dr4_bl692_verifier")
+
+
+def _live_cache_state() -> dict[str, str]:
+    """Every file of the gitignored live caches with its digest (empty before a live run).
+
+    A live ``--fetch`` legitimately leaves a resumable cache behind; the tests must leave
+    it exactly as they found it, whether it exists or not.
+    """
+    return {
+        path.relative_to(ROOT).as_posix(): _sha(path)
+        for rel in LIVE_CACHE_DIRS
+        if (ROOT / rel).is_dir()
+        for path in sorted((ROOT / rel).rglob("*"))
+        if path.is_file()
+    }
+
+
+LIVE_CACHE_BEFORE = _live_cache_state()  # taken at import, before any test runs
+
+
 @pytest.fixture(scope="module")
 def mod():
     return _load_script()
@@ -153,6 +176,7 @@ def _patch_live(mod, frozen, tables, mp, tmp, *, sha=CLEAN_SHA, faults=(), login
             frozen.endpoints[mirror],
             qualified_table_names=mirror == ESA,
             faults=faults,
+            null_id_zero=mirror == AIP,  # Gaia@AIP writes a null id cell as the text 0
         )
         for mirror in (ESA, AIP)
     }
@@ -368,6 +392,190 @@ def test_the_kernel_refuses_a_numeric_id_when_it_rebuilds_a_record(rehearsal):
         _set(record, path, int(node))
         with pytest.raises(SchemaValidationError):
             audit.rebuild_target_record(record)
+
+
+# ============================= the null-id zero sentinel of a raw archive cell (prep2)
+# Gaia@AIP writes SQL NULL in a 64-bit id cell as the text 0 (observed live, 2026-12-03,
+# on bright_source_astrometry.matched_source_id); ESA writes an empty cell. Only the raw
+# cell decoder reads the sentinel. Every value below is synthetic: the rows have the shape
+# of the live ones (two-parameter solution, no parallax), not their content.
+@pytest.mark.parametrize("cell", [None, "", "   ", "0"])
+def test_an_archive_id_cell_reads_an_empty_cell_and_the_zero_sentinel_as_null(cell):
+    assert audit.archive_optional_id(cell, "bright.matched_source_id") is None
+    assert audit.archive_optional_id(SID, "bright.matched_source_id") == SID
+    assert audit.is_archive_null_id("0") and audit.ARCHIVE_NULL_ID_CELL == "0"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [0, 0.0, False, b"0", "00", "-0", "+0", "0.0", " 0", "0 ", "0x0", "null", "-5", str(2**63), 12],
+)
+def test_only_the_exact_text_zero_is_a_null_id_even_in_an_archive_cell(bad):
+    assert not audit.is_archive_null_id(bad)
+    with pytest.raises(SchemaValidationError):
+        audit.archive_optional_id(bad, "bright.matched_source_id")
+
+
+@pytest.mark.parametrize("bad", ["0", 0, 0.0, "00", "-0"])
+def test_a_zero_id_outside_a_raw_archive_cell_is_still_refused(bad):
+    with pytest.raises(SchemaValidationError, match="positive 64-bit id"):
+        audit.optional_id(bad, "bright.matched_source_id")
+    with pytest.raises(SchemaValidationError):
+        audit.require_id(bad, "source_id")
+    # Stage C re-reads stored rows: a stored zero is not a null there either.
+    row = {
+        "source_id": "55",
+        "matched_source_id": bad,
+        "ref_epoch_yr": 2017.5,
+        "ra_deg": 10.0,
+        "dec_deg": 20.0,
+        "pmra_mas_yr": 0.0,
+        "pmdec_mas_yr": 0.0,
+    }
+    with pytest.raises(SchemaValidationError):
+        audit.resolve_stage_c(
+            {"target_name": "T", "ra_j2000_deg": 10.0, "dec_j2000_deg": 20.0, "vmag": 2.0},
+            [row],
+            None,
+        )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ("dr4", "bright", "matched_source_id"),
+        ("dr4", "core", "astrometric_duplicate_source_id"),
+        ("dr4", "consolidated", "winning_source_id_astro"),
+        ("dr4", "core", "solution_id"),
+        ("stage_c", "candidates", "matched_source_id"),
+        ("nss", "source_id_secondary"),
+        ("nss", "solution_id"),
+    ],
+)
+def test_a_stored_overlay_refuses_a_zero_id_in_every_nullable_id_field(rehearsal, path):
+    """A hand-edited ``"0"`` in an overlay is refused by the schema and by the kernel."""
+    doc = _copy(rehearsal["doc"])
+    index = _first(doc, *path[:-1])
+    _set(doc["targets"][index], path, "0")
+    with pytest.raises(ValidationError):
+        GaiaDr4Bl692RehearsalFile.model_validate(doc)
+    with pytest.raises(SchemaValidationError, match="positive 64-bit id"):
+        audit.rebuild_target_record(doc["targets"][index])
+    with pytest.raises(SchemaValidationError):
+        audit.recompute_gaia_dr4_overlay(doc)
+
+
+def _bright_cells(**cells):
+    """One raw ``bright_source_astrometry`` row in the live shape (SYNTHETIC values)."""
+    row = dict.fromkeys(audit.TABLE_COLUMNS["gaiadr4.bright_source_astrometry"])
+    row.update(
+        solution_id="9000000000999000002",
+        source_id=SID,
+        designation=f"SYNTHETIC-DR4-BRIGHT-{SID}",
+        ref_epoch="2017.5",
+        ra="79.1728760",
+        ra_error="925.32355",
+        dec="45.9957738",
+        dec_error="382.0391",
+        astrometric_params="3",
+    )
+    row.update(cells)
+    return row
+
+
+def test_a_bright_row_with_a_zero_matched_source_id_decodes_like_an_empty_cell():
+    aip = audit.layer_from_cells("bright", _bright_cells(matched_source_id="0"))
+    esa = audit.layer_from_cells("bright", _bright_cells(matched_source_id=None))
+    assert aip == esa and aip["matched_source_id"] is None
+    assert audit.layer_from_cells("bright", _bright_cells(matched_source_id="")) == esa
+    assert aip["source_id"] == SID and aip["parallax_mas"] is None
+    assert audit.bright_inputs(aip)["matched_source_id"] is None
+    linked = audit.layer_from_cells("bright", _bright_cells(matched_source_id="77"))
+    assert linked["matched_source_id"] == "77"
+    target = {"target_name": "T", "ra_j2000_deg": 79.1728760, "dec_j2000_deg": 45.9957738}
+    stage = audit.resolve_stage_c({**target, "vmag": 2.0}, [audit.bright_inputs(aip)], None)
+    assert stage["status"] == "matched_by_position" and stage["matched_source_id"] is None
+    # A numeric or mis-spelled zero is refused, in the archive cell as anywhere else.
+    for bad in (0, 0.0, "00", "-0"):
+        with pytest.raises(SchemaValidationError):
+            audit.layer_from_cells("bright", _bright_cells(matched_source_id=bad))
+    # The row's own id is never optional: a zero there, beside data, is not a source.
+    with pytest.raises(SchemaValidationError, match="not a LEFT JOIN miss"):
+        audit.layer_from_cells("bright", _bright_cells(source_id="0"))
+
+
+def _join_cells(tables, **cells):
+    """One raw layer-join row: a SYNTHETIC core row with no consolidated and no flag row."""
+    core = tables.rows["gaiadr4.all_source_astrometry"][0]
+    row = dict.fromkeys(audit.LAYER_JOIN_COLUMNS)
+    row.update({f"c_{column}": value for column, value in core.items()})
+    row.update(cells)
+    return row
+
+
+ZERO_MISS = {
+    "c_astrometric_duplicate_source_id": "0",
+    "g_source_id": "0",
+    "g_solution_id": "0",
+    "g_winning_source_id_astro": "0",
+    "f_source_id": "0",
+}
+
+
+def test_a_zero_source_id_with_every_other_column_null_is_a_left_join_miss(tables):
+    esa = audit.layers_from_join_row(_join_cells(tables))
+    aip = audit.layers_from_join_row(_join_cells(tables, **ZERO_MISS))
+    assert aip == esa
+    assert aip["consolidated"] is None and aip["flags"] is None
+    assert aip["core"]["source_id"] == _join_cells(tables)["c_source_id"]
+    assert aip["core"]["astrometric_duplicate_source_id"] is None
+    assert audit.candidate_inputs(aip) == audit.candidate_inputs(esa)
+    # A miss may keep its other id cells empty, and a NaN float is a null float.
+    partial = {**ZERO_MISS, "g_solution_id": None, "g_parallax": "NaN"}
+    assert audit.layers_from_join_row(_join_cells(tables, **partial)) == esa
+
+
+@pytest.mark.parametrize(
+    "populated",
+    [
+        {"g_ra": "10.0"},
+        {"g_dec": "-20.5"},
+        {"g_designation": "Gaia DR4 0"},
+        {"g_parallax": "12.5"},
+        {"g_astrometric_params": "31"},
+        {"g_winning_source_id_astro": SID},
+        {"f_non_single_star": "2"},
+    ],
+)
+def test_a_zero_source_id_beside_populated_columns_is_refused(tables, populated):
+    with pytest.raises(SchemaValidationError, match="not a LEFT JOIN miss") as caught:
+        audit.layers_from_join_row(_join_cells(tables, **{**ZERO_MISS, **populated}))
+    (column,) = populated
+    assert column.split("_", 1)[1] in str(caught.value)  # the message names the column
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, "00", "-0", " 0"])
+def test_a_join_miss_needs_the_exact_text_zero(tables, bad):
+    with pytest.raises(SchemaValidationError):
+        audit.layers_from_join_row(_join_cells(tables, **{**ZERO_MISS, "g_source_id": bad}))
+
+
+def test_nss_cells_read_the_zero_sentinel_only_in_their_nullable_ids():
+    table = "gaiadr4.nss_two_body_orbit"
+    cells = dict.fromkeys(audit.TABLE_COLUMNS[table])
+    cells.update(source_id="77", solution_id="0", solution_type="Orbital")
+    row = audit.nss_row(table, cells, "primary")
+    assert row["solution_id"] is None and row["source_id_secondary"] is None
+    assert row == audit.nss_row(table, {**cells, "solution_id": None}, "primary")
+    pair = "gaiadr4.nss_resolved_pair"
+    cells = dict.fromkeys(audit.TABLE_COLUMNS[pair])
+    cells.update(source_id="77", source_id_secondary="0", solution_id="88")
+    assert audit.nss_row(pair, cells, "primary")["source_id_secondary"] is None
+    with pytest.raises(SchemaValidationError):  # the row's own id is never optional
+        audit.nss_row(pair, {**cells, "source_id": "0"}, "primary")
+    for bad in (0, "00", "-0"):
+        with pytest.raises(SchemaValidationError):
+            audit.nss_row(pair, {**cells, "source_id_secondary": bad}, "primary")
 
 
 # ====================================================== Stage A: the DR3 -> DR4 bridge
@@ -1511,6 +1719,52 @@ def test_votable_cells_stay_text_and_statuses_are_read_on_both_sides(mod):
         mod.count_star_adql("DELETE FROM t")
 
 
+def test_a_declared_votable_null_value_is_read_as_an_empty_cell(mod):
+    columns = ("source_id", "matched_source_id", "parallax")
+    rows = [(SID, "-9999", "12.5"), ("7", "55", "-9999"), ("8", "0", None), ("9", "-99990", "1")]
+    raw = mod.render_votable(columns, rows, nulls={"matched_source_id": "-9999"})
+    assert b'<VALUES null="-9999"/>' in raw
+    reply = mod.parse_votable(raw)
+    assert reply.declared_nulls == (None, "-9999", None)
+    assert reply.rows == (
+        (SID, None, "12.5"),  # the declared null of that column: an empty cell
+        ("7", "55", "-9999"),  # the same text in a column that declares nothing: kept
+        ("8", "0", None),  # an undeclared zero is the archive's text, left for the kernel
+        ("9", "-99990", "1"),  # only an exact match
+    )
+    assert reply.raw_sha256 == hashlib.sha256(raw).hexdigest()  # over the unmodified bytes
+    assert mod.reply_problems(reply, 4, columns) == []
+    # The same cells without the declaration are not touched.
+    plain = mod.parse_votable(mod.render_votable(columns, rows))
+    assert plain.rows[0] == (SID, "-9999", "12.5") and plain.declared_nulls == (None,) * 3
+    # A real service writes VALUES beside a DESCRIPTION, with spaces and its own sentinel.
+    sentinel = "-9223372036854775808"
+    declared = f'<VALUES null="{sentinel}" />'.encode()
+    live_style = mod.render_votable(columns, [(SID, sentinel, None)]).replace(
+        b'<FIELD name="matched_source_id" datatype="char" arraysize="*"/>',
+        b'<FIELD name="matched_source_id" datatype="long"> <DESCRIPTION>id</DESCRIPTION> '
+        + declared
+        + b" </FIELD>",
+    )
+    assert declared in live_style
+    reply = mod.parse_votable(live_style)
+    assert reply.rows == ((SID, None, None),) and reply.declared_nulls[1] == sentinel
+    # A declared zero and Gaia@AIP's undeclared zero end as the same record.
+    cells = dict.fromkeys(audit.TABLE_COLUMNS["gaiadr4.bright_source_astrometry"])
+    cells.update(source_id=SID, ra="1.0", dec="2.0")
+    names = tuple(cells)
+    values = [tuple("0" if n == "matched_source_id" else cells[n] for n in names)]
+    layers = [
+        audit.layer_from_cells("bright", mod.cells_of(mod.parse_votable(raw))[0])
+        for raw in (
+            mod.render_votable(names, values, nulls={"matched_source_id": "0"}),
+            mod.render_votable(names, values),
+            mod.render_votable(names, [tuple(cells[n] for n in names)]),
+        )
+    ]
+    assert layers[0] == layers[1] == layers[2] and layers[0]["matched_source_id"] is None
+
+
 # ============================================================ rate-limit discipline
 class _Script:
     """An opener that replays scripted replies / failures and records every call."""
@@ -1581,6 +1835,123 @@ def test_a_refusal_is_never_retried(mod, status):
     with pytest.raises(mod.TransportError) as caught:
         client.request("POST", f"{BASE}/async", b"x")
     assert caught.value.status == status and len(opener.calls) == 1 and clock.slept == []
+
+
+# What Gaia@AIP's Daiquiri UWS endpoint answered under load (2026-12-03), with HTTP 400.
+QUEUE_FULL = (
+    '<INFO name="QUERY_STATUS" value="ERROR">QUERY: Too many active jobs. Please abort '
+    "some of your active jobs.</INFO>"
+)
+
+
+def test_a_full_job_queue_is_retried_under_the_same_limits_as_throttling(mod):
+    created = mod.HttpReply(303, {"location": f"{BASE}/async/j1"}, b"")
+    lines = []
+    opener = _Script(mod.HttpFailure(400, QUEUE_FULL), mod.HttpFailure(400, QUEUE_FULL), created)
+    client, clock = _client(mod, opener, log=lines.append)
+    assert client.request("POST", f"{BASE}/async", b"x") is created
+    assert len(opener.calls) == 3 and client.n_attempts == 3
+    first, second = clock.slept
+    assert 5.0 <= first <= 7.5 and 10.0 <= second <= 15.0  # 5 s * 2**attempt, <= 50% jitter
+    assert client.retry_events == [
+        {
+            "host": "gea.esac.esa.int",
+            "method": "POST",
+            "status": 400,
+            "reason": "queue_full",
+            "attempt": attempt,
+            "max_retries": 2,
+            "delay_s": round(delay, 3),
+        }
+        for attempt, delay in ((1, first), (2, second))
+    ]
+    assert len(lines) == 2 and lines[0].lstrip().startswith("retry 1/2: gea.esac.esa.int: HTTP 400")
+    assert "job queue full" in lines[0] and "retry 2/2" in lines[1]
+    # Seeded: the same generator seed waits exactly as long.
+    again, clock2 = _client(
+        mod, _Script(mod.HttpFailure(400, QUEUE_FULL), mod.HttpFailure(400, QUEUE_FULL), created)
+    )
+    again.request("POST", f"{BASE}/async", b"x")
+    assert clock2.slept == clock.slept
+
+    # Never more than MAX_RETRIES: a queue that stays full fails the request with its status.
+    opener = _Script(*[mod.HttpFailure(400, QUEUE_FULL.upper())] * 5)  # case-insensitive
+    client, clock = _client(mod, opener)
+    with pytest.raises(mod.TransportError, match="job queue full") as caught:
+        client.request("POST", f"{BASE}/async", b"x")
+    assert caught.value.status == 400 and len(opener.calls) == mod.MAX_RETRIES + 1 == 3
+    assert len(clock.slept) == 2 and len(client.retry_events) == 2
+    # A Retry-After on the saturation reply is honoured, and a caller's retries=0 still holds.
+    opener = _Script(mod.HttpFailure(400, QUEUE_FULL, 60.0), created)
+    client, clock = _client(mod, opener)
+    client.request("POST", f"{BASE}/async", b"x")
+    assert clock.slept == [60.0]
+    opener = _Script(mod.HttpFailure(400, QUEUE_FULL), created)
+    client, clock = _client(mod, opener)
+    with pytest.raises(mod.TransportError):
+        client.request("DELETE", f"{BASE}/async/j1", retries=0)
+    assert len(opener.calls) == 1 and clock.slept == []
+    # The marker may sit past the short detail, in the longer body excerpt.
+    header = '<?xml version="1.0"?> <VOTABLE version="1.3" ' + "x" * 300
+    far = mod.HttpFailure(400, header[:200], None, f"{header} {QUEUE_FULL}")
+    assert mod.QUEUE_FULL_MARKER not in far.detail.lower() and mod.is_queue_full(far)
+    opener = _Script(far, created)
+    client, _ = _client(mod, opener)
+    assert client.request("POST", f"{BASE}/async", b"x") is created and len(opener.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (400, "ADQL syntax error: Encountered 'FORM' at line 1, column 14"),
+        (400, "QUERY: unknown table gaiadr4.gaia_sauce"),
+        (400, "too many rows requested"),
+        (400, ""),
+        (403, QUEUE_FULL),  # only a 400 is ever read as a full queue
+        (404, QUEUE_FULL),
+        (401, QUEUE_FULL),
+    ],
+)
+def test_any_other_400_or_4xx_is_refused_on_the_first_attempt(mod, status, detail):
+    failure = mod.HttpFailure(status, detail)
+    assert not mod.is_queue_full(failure)
+    opener = _Script(failure, mod.HttpReply(200, {}, b""))
+    client, clock = _client(mod, opener)
+    with pytest.raises(mod.TransportError) as caught:
+        client.request("POST", f"{BASE}/async", b"x")
+    assert caught.value.status == status and "job queue full" not in str(caught.value)
+    assert len(opener.calls) == 1 and clock.slept == [] and client.retry_events == []
+
+
+def test_the_live_opener_reads_enough_of_an_error_body_to_see_a_full_queue(mod, monkeypatch):
+    """Offline: ``urllib`` is replaced by a director that raises a prepared ``HTTPError``."""
+    header = '<?xml version="1.0"?>\n<VOTABLE version="1.3" xmlns:pad="' + "x" * 400 + '">'
+    bodies = {
+        "full": f'{header}<RESOURCE type="results">\n  {QUEUE_FULL}'.encode(),
+        "syntax": f"{header}<INFO>QUERY: ADQL syntax error</INFO>".encode(),
+    }
+
+    class Director:
+        def open(self, request, timeout):
+            kind = request.full_url.rsplit("/", 1)[-1]
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                email.message.Message(),
+                io.BytesIO(bodies[kind]),
+            )
+
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *handlers: Director())
+    opener = mod.urllib_opener()
+    with pytest.raises(mod.HttpFailure) as full:
+        opener("POST", f"{BASE}/full", b"x")
+    assert full.value.status == 400 and len(full.value.detail) <= 200
+    assert mod.QUEUE_FULL_MARKER not in full.value.detail.lower()  # past the short detail
+    assert mod.is_queue_full(full.value) and len(full.value.body) <= mod.ERROR_BODY_BYTES
+    with pytest.raises(mod.HttpFailure) as syntax:
+        opener("POST", f"{BASE}/syntax", b"x")
+    assert syntax.value.status == 400 and not mod.is_queue_full(syntax.value)
 
 
 def test_the_client_refuses_what_the_discipline_forbids(mod):
@@ -1857,6 +2228,51 @@ def test_http_throttling_inside_a_batch_is_retried_then_recorded(mod, frozen, ta
     assert len(server.requests) == 1  # refused once, not argued with
 
 
+def test_a_full_job_queue_inside_a_batch_is_retried_and_counts_toward_the_breaker(
+    mod, frozen, tables
+):
+    ids, query_id = _bridge(frozen, 30)
+    adql = mod.id_adql(frozen, query_id, ids)
+    create = {"query_id": query_id, "stage": "create", "count": True}
+
+    def render(chunk):
+        return mod.id_adql(frozen, query_id, chunk)
+
+    # Full twice, then free: the batch is accepted and the two retries are on record.
+    archive, server, clock = mod.synthetic_archive(
+        frozen, tables, AIP, faults=[{**create, "kind": "queue_full", "times": mod.MAX_RETRIES}]
+    )
+    assert len(archive.fetch(query_id, adql, len(ids)).rows) >= 29
+    events = archive.service.client.retry_events
+    assert [e["reason"] for e in events] == ["queue_full", "queue_full"]
+    assert [b["status"] for b in archive.batches] == ["ok"] and server.n_created == 2
+    assert sum(clock.slept) >= 15.0 and archive.consecutive_failures == 0
+
+    # Still full after two retries: the batch fails; three such batches open the breaker.
+    archive, server, _ = mod.synthetic_archive(
+        frozen, tables, AIP, faults=[{**create, "kind": "queue_full", "times": 99}]
+    )
+    with pytest.raises(mod.CircuitOpenError, match="3 consecutive failed batches"):
+        archive.fetch_keys(query_id, ids, render, 5)
+    assert [b["status"] for b in archive.batches] == ["failed"] * mod.BREAKER_THRESHOLD
+    assert all("HTTP 400 job queue full" in b["failure"] for b in archive.batches)
+    assert len(server.requests) == mod.BREAKER_THRESHOLD * (mod.MAX_RETRIES + 1) == 9
+    assert server.n_created == 0 and archive.open
+    sent = len(server.requests)
+    with pytest.raises(mod.CircuitOpenError):
+        archive.fetch(query_id, render(ids[:5]), 5)
+    assert len(server.requests) == sent  # nothing more is sent
+
+    # A malformed query is a refusal: one request, no retry, whatever the mirror.
+    archive, server, clock = mod.synthetic_archive(
+        frozen, tables, AIP, faults=[{**create, "kind": "bad_request", "times": 9}]
+    )
+    with pytest.raises(mod.BatchFailed, match="HTTP 400"):
+        archive.fetch(query_id, adql, len(ids))
+    assert len(server.requests) == 1 and archive.service.client.retry_events == []
+    assert "job queue full" not in archive.batches[0]["failure"]
+
+
 def test_the_cache_resumes_and_is_bound_to_one_freeze_mirror_and_role(
     mod, frozen, tables, tmp_path
 ):
@@ -2012,6 +2428,59 @@ def test_both_mirrors_give_the_same_document_and_differences_are_found(
     assert mod.mirror_diff(doc, other)["identical"] is True
 
 
+def _reply_cells(mod, archive, query_id, column):
+    """Every raw cell of one column, over the cached replies of one query."""
+    out = []
+    for batch in archive.batches:
+        if batch["query_id"] == query_id:
+            raw, _ = archive.cache.get(archive.cache_names[batch["batch_id"]])
+            reply = mod.parse_votable(raw)
+            assert reply.declared_nulls == (None,) * len(reply.columns)  # nothing declared
+            out += [row[reply.columns.index(column)] for row in reply.rows]
+    return out
+
+
+def test_a_mirror_that_writes_null_ids_as_zero_gives_the_same_document(
+    mod, frozen, tables, rehearsal
+):
+    """The observed Gaia@AIP serialisation, end to end, as a primary run and as a verifier."""
+    doc, esa_archive = rehearsal["doc"], rehearsal["archive"]
+    mirror_doc, archive, server = mod.rehearse(frozen, tables, AIP)
+    assert server.null_id_zero and not rehearsal["server"].null_id_zero
+    assert server.n_null_ids_as_zero > 1000 and rehearsal["server"].n_null_ids_as_zero == 0
+    # The raw replies differ exactly as the live ones do: the text 0 against an empty cell.
+    esa_cells = _reply_cells(mod, esa_archive, audit.QUERY_BRIGHT, "matched_source_id")
+    aip_cells = _reply_cells(mod, archive, audit.QUERY_BRIGHT, "matched_source_id")
+    n_unmatched = sum(cell is None for cell in esa_cells)
+    assert 0 < n_unmatched < len(esa_cells) == len(aip_cells)
+    assert aip_cells == ["0" if cell is None else cell for cell in esa_cells]
+    for query_id, column in (
+        (audit.QUERY_LAYERS_BY_ID, "g_source_id"),  # a LEFT JOIN miss (core-only source)
+        (audit.QUERY_LAYERS_BY_ID, "g_winning_source_id_astro"),
+        (audit.QUERY_LAYERS_BY_CONE, "c_astrometric_duplicate_source_id"),
+    ):
+        esa_column = _reply_cells(mod, esa_archive, query_id, column)
+        aip_column = _reply_cells(mod, archive, query_id, column)
+        assert aip_column == ["0" if cell is None else cell for cell in esa_column], column
+    assert "0" in _reply_cells(mod, archive, audit.QUERY_LAYERS_BY_ID, "g_source_id")
+    assert None in _reply_cells(mod, esa_archive, audit.QUERY_LAYERS_BY_ID, "g_source_id")
+
+    # The whole pipeline, the overlay schema and the offline recomputation accept it ...
+    GaiaDr4Bl692RehearsalFile.model_validate(mirror_doc)
+    mod.check_document(frozen, mirror_doc)
+    assert audit.overlay_mismatches(mirror_doc, audit.recompute_gaia_dr4_overlay(mirror_doc)) == []
+    # ... and what it stores is what the empty-cell mirror stores: null, never "0".
+    assert mirror_doc["targets"] == doc["targets"] and mirror_doc["summary"] == doc["summary"]
+    assert mirror_doc["decision"] == doc["decision"] and mirror_doc["sentinels"] == doc["sentinels"]
+    stored = [value for _, value in _walk_ids(mirror_doc)]
+    assert "0" not in stored and stored.count(None) == [v for _, v in _walk_ids(doc)].count(None)
+    core_only = {t["target_name"]: t for t in mirror_doc["targets"]}[tables.cases["core_only"]]
+    assert core_only["dr4"]["core"] is not None and core_only["dr4"]["consolidated"] is None
+    report = mod.verification_report(doc, mirror_doc, clock=mod.Clock())
+    assert report["identical"] is True and report["differences"] == []
+    assert report["n_batch_count_differences"] == 0
+
+
 # ================================================================= script modes
 def test_dry_run_passes_offline_and_writes_nothing(mod, capsys):
     before = mod._snapshot(ROOT)
@@ -2036,9 +2505,16 @@ def test_dry_run_passes_offline_and_writes_nothing(mod, capsys):
     for kind in ("overflow", "error", "missing_status", "truncated", "count_mismatch"):
         assert re.search(rf"OK  {kind}\s+refused", out), kind
     assert "[7/7]" in out and "Traceback" not in out
+    for needle in (
+        "queue full        HTTP 400 'Too many active jobs' retried 2 times",
+        "queue still full  stopped after 2 retries",
+        "generic 400       refused on the first attempt; not retried",
+        "null id cells as the text 0 (Gaia@AIP)",
+    ):
+        assert needle in out, needle
     assert mod._snapshot(ROOT) == before
     assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
-    assert not (ROOT / "data/cache/gaia_dr4_bl692").exists()
+    assert _live_cache_state() == LIVE_CACHE_BEFORE  # a live cache, if any, is untouched
 
 
 def test_exactly_one_mode_is_required_and_limits_are_never_loosened(mod, capsys):
@@ -2140,6 +2616,11 @@ def test_mirror_verification_requeries_the_other_mirror_in_its_own_cache(mod, li
     }
     assert live["servers"][AIP].n_created > 100  # it was queried, not copied
     assert "identical: True" in live["verify_out"]
+    # The verifier wrote every null id as the text 0, the candidate's mirror as an empty
+    # cell: --verify-mirror compares decoded records, so the two agree.
+    assert live["servers"][AIP].n_null_ids_as_zero > 1000
+    assert live["servers"][ESA].n_null_ids_as_zero == 0
+    assert report["n_astrometry_differences"] == report["n_identity_differences"] == 0
 
 
 def test_max_batches_stops_cleanly_and_the_next_run_resumes_from_the_cache(
@@ -2753,6 +3234,6 @@ def test_nothing_in_the_repository_was_written_by_these_tests():
     assert _sha(ROOT / audit.POINTING_OVERLAY_PATH) == audit.POINTING_OVERLAY_SHA256
     assert _sha(ROOT / "data/missions" / JOB / "spec.json") == SPEC_SHA256
     assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
-    assert not (ROOT / "data/cache/gaia_dr4_bl692").exists()
-    assert not (ROOT / "data/cache/gaia_dr4_bl692_verifier").exists()
+    # The gitignored caches of a real live run may exist; these tests never touch them.
+    assert _live_cache_state() == LIVE_CACHE_BEFORE
     assert "gaia_dr4_overlay" not in (ROOT / SURVEY_YAML).read_text("utf-8")

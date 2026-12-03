@@ -28,6 +28,8 @@ What it decides, per target, from frozen rules only:
 Every 64-bit Gaia id (``source_id``, ``dr3_source_id``, ``winning_source_id_astro``,
 ``matched_source_id``, ``source_id_secondary``, ``solution_id``) is a decimal string here
 and in every record; an integer or a float in its place is a ``SchemaValidationError``.
+A missing id is ``None`` in every record. Only a raw archive cell may spell a null id as the
+text ``0`` (``archive_optional_id``, the Gaia@AIP serialisation); a stored ``"0"`` is refused.
 
 ``recompute_gaia_dr4_overlay`` rebuilds every derived number of an overlay document from
 its stored per-target inputs, so a promoted artifact is re-verified offline.
@@ -437,10 +439,41 @@ def require_id(value: object, what: str) -> str:
 
 
 def optional_id(value: object, what: str) -> str | None:
-    """``require_id`` for a nullable id column (an empty cell is ``None``)."""
+    """``require_id`` for a nullable id column (an empty cell is ``None``).
+
+    Strictly positive-only: this is what every assembled or stored record is checked with,
+    so a stored missing id is JSON ``null`` and a stored ``"0"`` is refused. A raw archive
+    cell goes through ``archive_optional_id`` instead.
+    """
     if value is None or (type(value) is str and not value.strip()):
         return None
     return require_id(value.strip() if type(value) is str else value, what)
+
+
+# How a TAP service may write SQL NULL in a 64-bit integer id cell when its VOTable declares
+# no ``<VALUES null="..."/>``: Gaia@AIP (Daiquiri) writes the text ``0`` where ESA writes an
+# empty cell (observed 2026-12-03 on ``bright_source_astrometry.matched_source_id``). Zero
+# is never a Gaia ``source_id`` or ``solution_id``, so the sentinel cannot hide a real id.
+ARCHIVE_NULL_ID_CELL = "0"
+
+
+def is_archive_null_id(value: object) -> bool:
+    """Whether a raw archive cell is exactly the zero text sentinel of a null id."""
+    return type(value) is str and value == ARCHIVE_NULL_ID_CELL
+
+
+def archive_optional_id(value: object, what: str) -> str | None:
+    """``optional_id`` for one raw TAP VOTable cell of a nullable id column.
+
+    The only place the zero sentinel is read as null: an empty cell (ESA) and the exact
+    text ``0`` (Gaia@AIP) both become ``None``, so the two mirrors give identical records.
+    The cell must still be text: an ``int`` or ``float`` zero, ``"00"``, ``"-0"`` and any
+    other spelling are refused exactly as ``optional_id`` refuses them. Never use this on
+    an assembled or stored record.
+    """
+    if is_archive_null_id(value):
+        return None
+    return optional_id(value, what)
 
 
 def cell_float(value: object, what: str) -> float | None:
@@ -778,10 +811,14 @@ def _check_sentinels(by_name: Mapping[str, AuditTarget], sentinels: Sequence[Sen
 
 # ====================================================== archive rows -> record blocks
 def _convert(column: str, value: object, what: str) -> tuple[str, Any]:
-    """One archive cell as ``(record key, value)`` under the pinned field table."""
+    """One raw archive cell as ``(record key, value)`` under the pinned field table.
+
+    An id cell is decoded with ``archive_optional_id`` (the zero sentinel of a null id is
+    ``None``); a layer's own ``source_id`` is then required by ``layer_from_cells``.
+    """
     key, kind = _ASTROMETRY_FIELDS.get(column, (column, _T))
     if kind == _ID:
-        return key, optional_id(value, what)
+        return key, archive_optional_id(value, what)
     if kind == _F:
         return key, cell_float(value, what)
     if kind == _N:
@@ -801,12 +838,32 @@ def layer_from_cells(
     Returns ``None`` when the layer's ``source_id`` cell is empty: the source has no row in
     that table (a LEFT JOIN miss). Nothing is filtered: a null ``ruwe`` stays ``None`` and
     ``astrometric_params`` keeps whatever value the archive gives.
+
+    A ``source_id`` cell that is the zero sentinel (``archive_optional_id``) is the same
+    miss only when every other column of the layer is null too (empty, or the zero sentinel
+    in another id column). A zero ``source_id`` beside any populated column is refused: a
+    row with data and no identity is never read as an absent row.
     """
     columns = TABLE_COLUMNS[LAYER_TABLE[layer]]
     missing = [column for column in columns if f"{prefix}{column}" not in cells]
     if missing:
         raise SchemaValidationError(f"{layer} row lacks pinned column(s) {missing}")
-    if cell_text(cells[f"{prefix}source_id"]) is None:
+    source_cell = cells[f"{prefix}source_id"]
+    if cell_text(source_cell) is None:
+        return None
+    if is_archive_null_id(source_cell):
+        populated = [
+            column
+            for column in columns
+            if column != "source_id"
+            and _convert(column, cells[f"{prefix}{column}"], f"{layer}.{column}")[1] is not None
+        ]
+        if populated:
+            raise SchemaValidationError(
+                f"{layer}.source_id is the null sentinel {ARCHIVE_NULL_ID_CELL!r} but the row "
+                f"carries {len(populated)} populated column(s) {populated[:8]}: not a LEFT "
+                "JOIN miss, and not a source"
+            )
         return None
     block = dict(
         _convert(column, cells[f"{prefix}{column}"], f"{layer}.{column}") for column in columns
@@ -881,7 +938,8 @@ def nss_row(table: str, cells: Mapping[str, object], matched_role: str) -> dict[
 
     ``matched_role`` says which id column named the target: ``primary`` (``source_id``) or
     ``secondary`` (``nss_resolved_pair.source_id_secondary``). Columns a table does not have
-    are ``None``. ``separation`` (resolved pairs) is in mas, ``period`` in days.
+    are ``None``. ``separation`` (resolved pairs) is in mas, ``period`` in days. ``cells``
+    are raw archive cells: the two nullable ids are decoded with ``archive_optional_id``.
     """
     if table not in NSS_TABLES:
         raise SchemaValidationError(f"unknown NSS table {table!r}")
@@ -902,10 +960,10 @@ def nss_row(table: str, cells: Mapping[str, object], matched_role: str) -> dict[
         "table": table,
         "matched_role": matched_role,
         "source_id": require_id(cells.get("source_id"), f"{what}.source_id"),
-        "source_id_secondary": optional_id(
+        "source_id_secondary": archive_optional_id(
             cells.get("source_id_secondary"), f"{what}.source_id_secondary"
         ),
-        "solution_id": optional_id(cells.get("solution_id"), f"{what}.solution_id"),
+        "solution_id": archive_optional_id(cells.get("solution_id"), f"{what}.solution_id"),
         "solution_type": solution_type,
         "parallax_mas": cell_float(cells.get("parallax"), f"{what}.parallax"),
         "parallax_error_mas": cell_float(cells.get("parallax_error"), f"{what}.parallax_error"),
