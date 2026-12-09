@@ -18,6 +18,7 @@ import email.message
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import math
 import re
@@ -58,6 +59,7 @@ from fermi_desk.schemas import (
     GAIA_DR4_OVERLAY_PATH,
     GaiaDr4Bl692OverlayFile,
     GaiaDr4Bl692RehearsalFile,
+    GaiaDr4NssRow,
 )
 
 JOB = "gaia_dr4_bl692_astrometric_audit"
@@ -177,6 +179,7 @@ def _patch_live(mod, frozen, tables, mp, tmp, *, sha=CLEAN_SHA, faults=(), login
             qualified_table_names=mirror == ESA,
             faults=faults,
             null_id_zero=mirror == AIP,  # Gaia@AIP writes a null id cell as the text 0
+            boolean_tf=mirror == ESA,  # ESA writes a boolean cell as T / F
         )
         for mirror in (ESA, AIP)
     }
@@ -576,6 +579,283 @@ def test_nss_cells_read_the_zero_sentinel_only_in_their_nullable_ids():
     for bad in (0, "00", "-0"):
         with pytest.raises(SchemaValidationError):
             audit.nss_row(pair, {**cells, "source_id_secondary": bad}, "primary")
+
+
+# ====================== boolean flags and NSS order across the two mirrors (prep3)
+# ESA writes a VOTable boolean cell as T / F and Gaia@AIP as true / false (observed live,
+# 2026-12-09, on all six boolean flag fields), and the two mirrors return the NSS rows of one
+# source in different orders. Only the raw cell decoder reads a mirror's spelling; a record
+# stores one spelling and one order. Every value below is synthetic.
+BOOL_FLAG_FIELDS = (
+    ("core", "duplicated_source"),
+    ("core", "in_gaia_source"),
+    ("core", "unreliable_astrometry"),
+    ("consolidated", "unreliable_astrometry"),
+    ("flags", "in_gaia_source"),
+    ("flags", "has_epoch_astrometry"),
+)
+# Flag-like columns that are integer codes or labels on both mirrors: never re-spelled.
+CODE_FLAG_FIELDS = (
+    ("core", "blended"),
+    ("core", "quality_flag"),
+    ("core", "spurious_class"),
+    ("core", "astro_pipeline"),
+    ("consolidated", "blended"),
+    ("consolidated", "astrometry_origin"),
+    ("flags", "non_single_star"),
+    ("flags", "sea_env_flag"),
+)
+ESA_BOOLEAN = {"true": "T", "false": "F"}
+
+
+@pytest.mark.parametrize(
+    ("cell", "stored"),
+    [
+        ("T", "true"),
+        ("true", "true"),
+        ("F", "false"),
+        ("false", "false"),
+        (None, None),
+        ("", None),
+        ("   ", None),
+    ],
+)
+def test_a_boolean_flag_cell_reads_both_mirror_spellings_as_one_stored_value(cell, stored):
+    assert audit.archive_optional_bool_flag(cell, "core.in_gaia_source") == stored
+    assert audit.optional_bool_flag(stored, "dr4.core.in_gaia_source") == stored
+    assert audit.ARCHIVE_BOOL_FLAG_CELLS == {
+        "T": "true",
+        "true": "true",
+        "F": "false",
+        "false": "false",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "TRUE",
+        "True",
+        "FALSE",
+        "False",
+        "t",
+        "f",
+        "1",
+        "0",
+        "yes",
+        "no",
+        "?",
+        "null",
+        " T",
+        "T ",
+        "true ",
+        "truefalse",
+        True,
+        False,
+        1,
+        0,
+        1.0,
+        b"T",
+    ],
+)
+def test_a_boolean_flag_cell_in_any_other_spelling_is_refused(bad):
+    with pytest.raises(SchemaValidationError, match="not a VOTable boolean"):
+        audit.archive_optional_bool_flag(bad, "core.in_gaia_source")
+
+
+@pytest.mark.parametrize("bad", ["T", "F", "TRUE", "1", "0", "", " true", True, False, 1])
+def test_a_boolean_flag_outside_a_raw_archive_cell_is_canonical_or_refused(bad):
+    with pytest.raises(SchemaValidationError, match="'true', 'false' or null"):
+        audit.optional_bool_flag(bad, "dr4.core.in_gaia_source")
+
+
+def _full_join_cells(tables, **cells):
+    """One raw layer-join row of a SYNTHETIC source that has all three layers."""
+    consolidated = tables.rows["gaiadr4.gaia_source"][0]
+    (core,) = [
+        row
+        for row in tables.rows["gaiadr4.all_source_astrometry"]
+        if row["source_id"] == consolidated["source_id"]
+    ]
+    (flags,) = [
+        row
+        for row in tables.rows["gaiadr4.all_source_flags"]
+        if row["source_id"] == consolidated["source_id"]
+    ]
+    sources = {"core": core, "consolidated": consolidated, "flags": flags}
+    row = {
+        f"{prefix}{column}": sources[layer].get(column)
+        for layer, prefix in audit.JOIN_PREFIXES.items()
+        for column in audit.TABLE_COLUMNS[audit.LAYER_TABLE[layer]]
+    }
+    row.update(cells)
+    return row
+
+
+def test_exactly_six_layer_fields_are_boolean_flags():
+    found = [
+        (layer, column)
+        for layer in ("core", "consolidated", "flags", "bright")
+        for column in audit.TABLE_COLUMNS[audit.LAYER_TABLE[layer]]
+        if column in audit.BOOL_FLAG_COLUMNS
+    ]
+    assert sorted(found) == sorted(BOOL_FLAG_FIELDS) and len(found) == 6
+    assert not {field for _, field in CODE_FLAG_FIELDS} & set(audit.BOOL_FLAG_COLUMNS)
+
+
+@pytest.mark.parametrize(("layer", "field"), BOOL_FLAG_FIELDS)
+def test_each_boolean_flag_field_stores_the_same_value_from_either_mirror(tables, layer, field):
+    column = f"{audit.JOIN_PREFIXES[layer]}{field}"
+    for esa_cell, aip_cell, stored in (("T", "true", "true"), ("F", "false", "false")):
+        esa = audit.layers_from_join_row(_full_join_cells(tables, **{column: esa_cell}))
+        aip = audit.layers_from_join_row(_full_join_cells(tables, **{column: aip_cell}))
+        assert esa == aip and esa[layer][field] == stored
+        assert audit.canonical_sha256(esa) == audit.canonical_sha256(aip)
+    for empty in (None, "", "  "):
+        layers = audit.layers_from_join_row(_full_join_cells(tables, **{column: empty}))
+        assert layers[layer][field] is None
+    for bad in ("TRUE", "t", "1", "0", "yes", " T", 1, True):
+        with pytest.raises(SchemaValidationError, match="not a VOTable boolean") as caught:
+            audit.layers_from_join_row(_full_join_cells(tables, **{column: bad}))
+        assert f"{layer}.{field}" in str(caught.value)  # the message names the column
+
+
+def test_a_whole_row_spelled_t_f_decodes_like_the_same_row_spelled_true_false(tables):
+    aip_cells = _full_join_cells(tables)
+    boolean = {f"{audit.JOIN_PREFIXES[layer]}{field}" for layer, field in BOOL_FLAG_FIELDS}
+    esa_cells = {
+        column: ESA_BOOLEAN[value] if column in boolean else value
+        for column, value in aip_cells.items()
+    }
+    assert sum(esa_cells[column] != aip_cells[column] for column in aip_cells) == 6
+    esa, aip = audit.layers_from_join_row(esa_cells), audit.layers_from_join_row(aip_cells)
+    assert esa == aip
+    stored = {esa[layer][field] for layer, field in BOOL_FLAG_FIELDS}
+    assert stored == {"true", "false"}
+
+
+@pytest.mark.parametrize(("layer", "field"), CODE_FLAG_FIELDS)
+def test_integer_and_label_flag_columns_keep_the_archive_text(tables, layer, field):
+    """``blended``, ``quality_flag`` and the other codes are not booleans: never re-spelled."""
+    column = f"{audit.JOIN_PREFIXES[layer]}{field}"
+    for cell in ("0", "1", "2", "9", "T", "F", "true", "false", "nss_two_body_orbit"):
+        layers = audit.layers_from_join_row(_full_join_cells(tables, **{column: cell}))
+        assert layers[layer][field] == cell
+
+
+@pytest.mark.parametrize(("layer", "field"), BOOL_FLAG_FIELDS)
+@pytest.mark.parametrize("bad", ["T", "TRUE", True])
+def test_a_stored_overlay_refuses_a_non_canonical_boolean_flag(rehearsal, layer, field, bad):
+    """A stored ``"T"`` is refused by the schema and by the kernel, like a stored ``"0"`` id."""
+    doc = _copy(rehearsal["doc"])
+    index = _first(doc, "dr4", layer, field)
+    assert doc["targets"][index]["dr4"][layer][field] in ("true", "false")
+    doc["targets"][index]["dr4"][layer][field] = bad
+    with pytest.raises(ValidationError):
+        GaiaDr4Bl692RehearsalFile.model_validate(doc)
+    with pytest.raises(SchemaValidationError, match="'true', 'false' or null"):
+        audit.rebuild_target_record(doc["targets"][index])
+
+
+def _orbit(solution_type, period, significance, *, role="primary", source_id=SID):
+    """One SYNTHETIC ``nss_two_body_orbit`` row: every solution of a source shares the
+    table, the ``solution_id`` (a pipeline run, not a row) and the ``source_id``."""
+    table = "gaiadr4.nss_two_body_orbit"
+    cells = dict.fromkeys(audit.TABLE_COLUMNS[table])
+    cells.update(
+        solution_id="9000000000999000003",
+        source_id=source_id,
+        solution_type=solution_type,
+        parallax="41.5",
+        parallax_error="0.015",
+        period=period,
+        significance=significance,
+    )
+    return audit.nss_row(table, cells, role)
+
+
+def test_the_nss_order_key_covers_every_field_of_a_row():
+    row = _orbit("Orbital", "412.5", "38.0")
+    assert len(set(audit.NSS_ORDER_FIELDS)) == len(audit.NSS_ORDER_FIELDS)
+    assert set(audit.NSS_ORDER_FIELDS) == set(row) == set(GaiaDr4NssRow.model_fields)
+    # The first four fields are the pre-prep3 key: a record that had no tie keeps its order.
+    assert audit.NSS_ORDER_FIELDS[:4] == ("table", "solution_id", "source_id", "matched_role")
+
+
+def test_nss_rows_are_stored_in_one_total_order_whatever_order_they_arrive_in():
+    rows = [
+        _orbit("OrbitalAlternative", "2190.297160008294", "262.9772"),
+        _orbit("Orbital", "2190.6449939375857", "234.50882"),
+        _orbit("SB1", "1944.034818162509", "12.337939"),
+        _orbit("SB1", "1944.034818162509", "12.5"),  # tied down to the significance
+        _orbit("SB1", None, None),  # a null sorts before any value
+    ]
+    # Every row ties on what used to be the whole key.
+    assert len({tuple(row[field] for field in audit.NSS_ORDER_FIELDS[:4]) for row in rows}) == 1
+    canonical = audit.order_nss_rows(rows)
+    assert [(r["solution_type"], r["period_days"], r["significance"]) for r in canonical] == [
+        ("Orbital", 2190.6449939375857, 234.50882),
+        ("OrbitalAlternative", 2190.297160008294, 262.9772),
+        ("SB1", None, None),
+        ("SB1", 1944.034818162509, 12.337939),
+        ("SB1", 1944.034818162509, 12.5),
+    ]
+    for arrival in itertools.permutations(rows):
+        assert audit.order_nss_rows(arrival) == canonical
+    assert audit.order_nss_rows(canonical) == canonical and canonical is not rows
+    # Nothing is dropped or merged: a repeated row is still two rows.
+    assert audit.order_nss_rows([*rows, rows[0]]).count(rows[0]) == 2
+    # Tables come first, then the role; a missing solution_id sorts before a present one.
+    pair = "gaiadr4.nss_resolved_pair"
+    cells = dict.fromkeys(audit.TABLE_COLUMNS[pair])
+    cells.update(source_id=SID, source_id_secondary="77", solution_type="ResolvedPairLinear")
+    mixed = [
+        audit.nss_row(pair, cells, "primary"),
+        *rows,
+        _orbit("SB1", "3.0", "5.0", role="secondary"),
+    ]
+    ordered = audit.order_nss_rows(mixed[::-1])
+    assert [r["table"].rsplit("nss_", 1)[1] for r in ordered] == ["resolved_pair"] + [
+        "two_body_orbit"
+    ] * 6
+    assert [r["matched_role"] for r in ordered][-1] == "secondary"
+    # A field that is text in one row and a number in another has no order: refused.
+    with pytest.raises(SchemaValidationError, match="cannot be ordered"):
+        audit.order_nss_rows([rows[0], {**rows[0], "solution_type": 7}])
+
+
+def test_a_record_holds_its_nss_rows_in_the_canonical_order_only(rehearsal, tables):
+    record = _copy(_case(rehearsal, tables, "nss_two_body_shift"))
+    source_id = record["identity"]["dr4_source_id"]
+    extra = [
+        _orbit("OrbitalAlternative", "412.1", "44.0", source_id=source_id),
+        _orbit("AstroSpectroSB1", "412.9", "36.5", source_id=source_id),
+    ]
+    for row in extra:  # the same pipeline run as the row the rehearsal already holds
+        row["solution_id"] = next(r["solution_id"] for r in record["nss"] if r["solution_type"])
+    arrivals = [
+        [*record["nss"], *extra],
+        [*extra[::-1], *record["nss"][::-1]],
+        [extra[0], *record["nss"], extra[1]],
+    ]
+    rebuilt = [audit.rebuild_target_record({**record, "nss": arrival}) for arrival in arrivals]
+    assert rebuilt[0] == rebuilt[1] == rebuilt[2]
+    assert len({audit.canonical_sha256(r) for r in rebuilt}) == 1
+    assert rebuilt[0]["nss"] == audit.order_nss_rows(arrivals[1]) and len(rebuilt[0]["nss"]) == 4
+    orbits = [
+        r["solution_type"] for r in rebuilt[0]["nss"] if r["table"].endswith("two_body_orbit")
+    ]
+    assert orbits == ["AstroSpectroSB1", "Orbital", "OrbitalAlternative"]
+    assert rebuilt[0]["result"]["n_nss_rows"] == 4 and rebuilt[0]["result"]["has_nss_evidence"]
+    # A document that stores another order does not agree with its own recomputation.
+    doc = _copy(rehearsal["doc"])
+    index = [t["target_name"] for t in doc["targets"]].index(record["target_name"])
+    doc["targets"][index] = rebuilt[0]
+    doc = _reforge(doc)
+    assert audit.overlay_mismatches(doc) == []
+    doc["targets"][index]["nss"] = doc["targets"][index]["nss"][::-1]
+    mismatches = audit.overlay_mismatches(audit.seal_overlay(doc))
+    assert mismatches and all(".nss[" in line for line in mismatches)
 
 
 # ====================================================== Stage A: the DR3 -> DR4 bridge
@@ -2481,6 +2761,284 @@ def test_a_mirror_that_writes_null_ids_as_zero_gives_the_same_document(
     assert report["n_batch_count_differences"] == 0
 
 
+# ============================ the three live mirror differences, end to end (prep3)
+# What the live ESA re-query of 2026-12-09 differed in from the Gaia@AIP candidate, with no
+# scientific difference behind it: the spelling of a boolean cell, the order of the NSS rows
+# of one source, and the number of unpinned tables the schema probe lists.
+N_EXTRA_UNPINNED_TABLES = 10
+NSS_ORBIT_TABLE = "gaiadr4.nss_two_body_orbit"
+
+
+@pytest.fixture(scope="module")
+def aip_rehearsal(mod, frozen, tables):
+    """One complete SYNTHETIC pass on the Gaia@AIP endpoint (read-only for the tests)."""
+    doc, archive, server = mod.rehearse(frozen, tables, AIP)
+    return {"doc": doc, "archive": archive, "server": server}
+
+
+def test_the_two_boolean_spellings_give_the_same_document(mod, frozen, rehearsal, aip_rehearsal):
+    """ESA's ``T`` / ``F`` against Gaia@AIP's ``true`` / ``false``, through the pipeline."""
+    doc, mirror_doc = rehearsal["doc"], aip_rehearsal["doc"]
+    esa_server, aip_server = rehearsal["server"], aip_rehearsal["server"]
+    assert esa_server.boolean_tf and not aip_server.boolean_tf
+    assert esa_server.n_booleans_as_tf > 1000 and aip_server.n_booleans_as_tf == 0
+    # The raw replies differ exactly as the live ones do, in every boolean column ...
+    for query_id, column in (
+        (audit.QUERY_LAYERS_BY_ID, "c_duplicated_source"),
+        (audit.QUERY_LAYERS_BY_ID, "c_in_gaia_source"),
+        (audit.QUERY_LAYERS_BY_ID, "c_unreliable_astrometry"),
+        (audit.QUERY_LAYERS_BY_ID, "g_unreliable_astrometry"),
+        (audit.QUERY_LAYERS_BY_ID, "f_in_gaia_source"),
+        (audit.QUERY_LAYERS_BY_ID, "f_has_epoch_astrometry"),
+        (audit.QUERY_LAYERS_BY_CONE, "c_in_gaia_source"),
+        (audit.QUERY_LAYERS_BY_CONE, "f_has_epoch_astrometry"),
+        (audit.QUERY_BRIDGE_FORWARD, "probable_match"),
+        (audit.QUERY_BRIDGE_REVERSE, "proper_motion_propagation"),
+    ):
+        esa_cells = _reply_cells(mod, rehearsal["archive"], query_id, column)
+        aip_cells = _reply_cells(mod, aip_rehearsal["archive"], query_id, column)
+        assert esa_cells and set(esa_cells) <= {"T", "F", None}, column
+        assert set(esa_cells) & {"T", "F"} and set(aip_cells) <= {"true", "false", None}, column
+        assert esa_cells == [ESA_BOOLEAN.get(cell) for cell in aip_cells], column
+    # ... and in no other column.
+    for column in ("c_blended", "c_quality_flag", "f_non_single_star", "g_astrometry_origin"):
+        assert _reply_cells(mod, rehearsal["archive"], audit.QUERY_LAYERS_BY_ID, column) == (
+            _reply_cells(mod, aip_rehearsal["archive"], audit.QUERY_LAYERS_BY_ID, column)
+        ), column
+    # Both documents store the canonical spelling, and they are the same document.
+    for document in (doc, mirror_doc):
+        stored = {
+            target["dr4"][layer][field]
+            for target in document["targets"]
+            for layer, field in BOOL_FLAG_FIELDS
+            if target["dr4"][layer] is not None
+        }
+        assert stored == {"true", "false"}
+        mod.check_document(frozen, document)
+        assert audit.overlay_mismatches(document) == []
+    assert mirror_doc["targets"] == doc["targets"] and mirror_doc["summary"] == doc["summary"]
+    report = mod.verification_report(doc, mirror_doc, clock=mod.Clock())
+    assert report["identical"] is True and report["differences"] == []
+    assert report["n_astrometry_differences"] == 0
+
+
+@pytest.fixture(scope="module")
+def mirror_pair(mod, frozen):
+    """Two SYNTHETIC mirrors that differ the way the live ones did, over tables in which one
+    source has four solutions in one NSS table.
+
+    The primary (ESA) answers ``T`` / ``F`` and returns the NSS rows in table order. The
+    mirror (Gaia@AIP) answers ``true`` / ``false``, returns every NSS reply in the opposite
+    order and publishes ten more tables, none of them pinned.
+    """
+    tables = mod.SyntheticTables(frozen)  # a private copy: solutions are added to it
+    first = tables.rows[NSS_ORBIT_TABLE][0]
+    for solution_type, period, significance in (
+        ("OrbitalAlternative", "412.1", "44.0"),
+        ("AstroSpectroSB1", "412.9", "36.5"),
+        ("SB1", "398.0", "12.3"),
+    ):
+        tables._nss(
+            NSS_ORBIT_TABLE,
+            **{
+                **first,
+                "solution_type": solution_type,
+                "period": period,
+                "significance": significance,
+            },
+        )
+    esa_doc, esa_archive, _ = mod.rehearse(frozen, tables)
+
+    archive, server, _ = mod.synthetic_archive(frozen, tables, AIP)
+    select, probe = server._select, server._probe
+
+    def reversed_nss(query_id, match):
+        rows = select(query_id, match)
+        return rows[::-1] if query_id in audit.NSS_QUERY_IDS.values() else rows
+
+    def wider_probe():
+        return probe() + [
+            {
+                "schema_name": audit.RELEASE,
+                "table_name": f"synthetic_epoch_table_{n}",  # bare, as Gaia@AIP names tables
+                "column_name": column,
+            }
+            for n in range(N_EXTRA_UNPINNED_TABLES)
+            for column in ("source_id", "transit_id", "flux")
+        ]
+
+    server._select, server._probe = reversed_nss, wider_probe
+    result = mod.run_pipeline(frozen, archive)
+    aip_doc = mod.assemble_overlay(
+        frozen,
+        result,
+        archive,
+        data_tier="synthetic_proxy",
+        code_git_sha="synthetic",
+        clock=archive.clock,
+    )
+    return {
+        "tables": tables,
+        "esa": esa_doc,
+        "aip": aip_doc,
+        "esa_archive": esa_archive,
+        "aip_archive": archive,
+        "n_published": (len({r["table_name"] for r in probe()}), result.n_published_tables),
+    }
+
+
+def test_mirrors_that_return_nss_rows_in_different_orders_give_the_same_document(
+    mod, frozen, mirror_pair
+):
+    esa_doc, aip_doc = mirror_pair["esa"], mirror_pair["aip"]
+    # The raw replies hold the same four solutions in opposite orders.
+    esa_types = _reply_cells(mod, mirror_pair["esa_archive"], "nss_two_body_orbit", "solution_type")
+    aip_types = _reply_cells(mod, mirror_pair["aip_archive"], "nss_two_body_orbit", "solution_type")
+    assert esa_types == ["Orbital", "OrbitalAlternative", "AstroSpectroSB1", "SB1"]
+    assert aip_types == esa_types[::-1]
+    name = mirror_pair["tables"].cases["nss_two_body_shift"]
+    esa_record = {t["target_name"]: t for t in esa_doc["targets"]}[name]
+    aip_record = {t["target_name"]: t for t in aip_doc["targets"]}[name]
+    orbits = [row for row in esa_record["nss"] if row["table"] == NSS_ORBIT_TABLE]
+    # The four rows tie on (table, solution_id, source_id, matched_role): before prep3 their
+    # stored order was the order the archive happened to return.
+    assert len({tuple(row[field] for field in audit.NSS_ORDER_FIELDS[:4]) for row in orbits}) == 1
+    assert [row["solution_type"] for row in orbits] == [
+        "AstroSpectroSB1",
+        "Orbital",
+        "OrbitalAlternative",
+        "SB1",
+    ]
+    assert esa_record["nss"] == aip_record["nss"] and len(esa_record["nss"]) == 5
+    assert esa_record["nss"] == audit.order_nss_rows(esa_record["nss"][::-1], name)
+    # Identical ordered lists, identical records, identical digests.
+    assert aip_doc["targets"] == esa_doc["targets"]
+    assert audit.canonical_sha256(aip_doc["targets"]) == audit.canonical_sha256(esa_doc["targets"])
+    for key in ("summary", "controls", "decision", "sentinels"):
+        assert aip_doc[key] == esa_doc[key], key
+    for document in (esa_doc, aip_doc):
+        GaiaDr4Bl692RehearsalFile.model_validate(document)
+        mod.check_document(frozen, document)
+        recomputed = audit.recompute_gaia_dr4_overlay(document)
+        assert audit.overlay_mismatches(document, recomputed) == []
+        assert recomputed["content_sha256"] == document["content_sha256"]
+    for subject, verifier in ((esa_doc, aip_doc), (aip_doc, esa_doc)):
+        diff = mod.mirror_diff(subject, verifier)
+        assert diff["identical"] is True and diff["differences"] == []
+        assert (
+            diff["n_targets_compared"],
+            diff["n_identity_differences"],
+            diff["n_astrometry_differences"],
+            diff["n_batch_count_differences"],
+        ) == (692, 0, 0, 0)
+    report = mod.verification_report(esa_doc, aip_doc, clock=mod.Clock())
+    assert (
+        report["identical"] is True
+        and report["subject_content_sha256"] == esa_doc["content_sha256"]
+    )
+    # A document that kept the archive's order is still found to differ.
+    other = _copy(aip_doc)
+    index = [t["target_name"] for t in other["targets"]].index(name)
+    other["targets"][index]["nss"].reverse()
+    diff = mod.mirror_diff(esa_doc, other)
+    assert (diff["identical"], diff["n_astrometry_differences"]) == (False, 1)
+    assert diff["differences"] == [f"{name}: astrometric values differ"]
+    # A genuinely different NSS value is found too, whatever the order.
+    other = _copy(aip_doc)
+    other["targets"][index]["nss"][1]["period_days"] += 0.5
+    assert mod.mirror_diff(esa_doc, other)["n_astrometry_differences"] == 1
+
+
+def _with_batches(doc, change):
+    """A shallow variant of ``doc`` whose batch records are changed by ``change``."""
+    batches = [dict(batch) for batch in doc["query_batches"]]
+    return {**doc, "query_batches": change(batches)}
+
+
+def _rows_of(doc, query_id):
+    return sum(b["n_rows"] for b in doc["query_batches"] if b["query_id"] == query_id)
+
+
+def test_only_data_query_row_counts_and_pinned_tables_are_compared(mod, mirror_pair):
+    esa_doc, aip_doc = mirror_pair["esa"], mirror_pair["aip"]
+    probe = mod.SCHEMA_PROBE_QUERY_ID
+    assert probe == "schema_probe"
+    # The mirror publishes ten more tables, so its schema probe returns more rows ...
+    assert mirror_pair["n_published"] == (12, 12 + N_EXTRA_UNPINNED_TABLES)
+    assert _rows_of(aip_doc, probe) == _rows_of(esa_doc, probe) + 3 * N_EXTRA_UNPINNED_TABLES
+    # ... while the eleven data queries return the same number of rows, query by query.
+    data_queries = {b["query_id"] for b in esa_doc["query_batches"]} - {probe}
+    assert data_queries == set(audit.QUERY_COLUMNS) and len(data_queries) == 11
+    assert {b["query_id"] for b in aip_doc["query_batches"]} == data_queries | {probe}
+    for query_id in data_queries:
+        assert _rows_of(esa_doc, query_id) == _rows_of(aip_doc, query_id), query_id
+    assert esa_doc["pinned_tables"] == aip_doc["pinned_tables"]
+    assert [t["table_name"] for t in esa_doc["pinned_tables"]] == list(audit.PINNED_TABLES)
+    diff = mod.mirror_diff(esa_doc, aip_doc)
+    assert diff["identical"] is True and diff["n_batch_count_differences"] == 0
+    assert diff["differences"] == []
+    # However different the probe's row count: it is not a data query.
+    for n_rows in (0, 5702, 5459):
+
+        def set_probe(batches, n_rows=n_rows):
+            for batch in batches:
+                if batch["query_id"] == probe:
+                    batch["n_rows"] = n_rows
+            return batches
+
+        assert mod.mirror_diff(esa_doc, _with_batches(aip_doc, set_probe))["identical"] is True
+
+    # One row more or less in any of the eleven data queries is a difference.
+    for query_id in sorted(data_queries):
+        for delta in (1, -1):
+
+            def bump(batches, query_id=query_id, delta=delta):
+                batch = next(b for b in batches if b["query_id"] == query_id)
+                batch["n_rows"] += delta
+                return batches
+
+            other = _with_batches(aip_doc, bump)
+            for diff in (mod.mirror_diff(esa_doc, other), mod.mirror_diff(other, esa_doc)):
+                assert diff["identical"] is False, query_id
+                assert diff["n_batch_count_differences"] == 1, query_id
+                assert (diff["n_identity_differences"], diff["n_astrometry_differences"]) == (0, 0)
+                (line,) = diff["differences"]
+                assert line.startswith(f"rows of {query_id}: "), line
+    # A data query one document never ran is a difference even when it returned no row.
+    assert _rows_of(esa_doc, "nss_vim_fl") == 0
+    other = _with_batches(aip_doc, lambda bs: [b for b in bs if b["query_id"] != "nss_vim_fl"])
+    diff = mod.mirror_diff(esa_doc, other)
+    assert (diff["identical"], diff["n_batch_count_differences"]) == (False, 1)
+    # Two differing data queries are two differences.
+    other = _with_batches(
+        aip_doc,
+        lambda bs: [
+            {**b, "n_rows": b["n_rows"] + 1} if b["batch_id"].endswith(":0000") else b for b in bs
+        ],
+    )
+    assert mod.mirror_diff(esa_doc, other)["n_batch_count_differences"] == 11
+
+    # The schema check stays closed: documents that pin different tables differ.
+    for pinned in (
+        aip_doc["pinned_tables"][:-1],
+        [
+            *aip_doc["pinned_tables"],
+            {"table_name": "gaiadr4.epoch_astrometry", "release_tag": "gaiadr4"},
+        ],
+        [{**aip_doc["pinned_tables"][0], "release_tag": "gaiadr3"}, *aip_doc["pinned_tables"][1:]],
+        aip_doc["pinned_tables"][::-1],
+        [],
+    ):
+        other = {**aip_doc, "pinned_tables": pinned}
+        for diff in (mod.mirror_diff(esa_doc, other), mod.mirror_diff(other, esa_doc)):
+            assert diff["identical"] is False
+            assert diff["n_batch_count_differences"] == 1
+            assert diff["differences"] == ["the two documents pin different tables"]
+    # A pinned table the mirror does not publish never gets this far (the probe refuses the
+    # run before any science query): see
+    # test_a_service_without_a_pinned_column_is_refused_before_any_science_query.
+
+
 # ================================================================= script modes
 def test_dry_run_passes_offline_and_writes_nothing(mod, capsys):
     before = mod._snapshot(ROOT)
@@ -2510,6 +3068,7 @@ def test_dry_run_passes_offline_and_writes_nothing(mod, capsys):
         "queue still full  stopped after 2 retries",
         "generic 400       refused on the first attempt; not retried",
         "null id cells as the text 0 (Gaia@AIP)",
+        "boolean cells as T / F (ESA), the mirror as true / false (Gaia@AIP)",
     ):
         assert needle in out, needle
     assert mod._snapshot(ROOT) == before

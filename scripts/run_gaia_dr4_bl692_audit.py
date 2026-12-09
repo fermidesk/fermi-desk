@@ -144,6 +144,8 @@ VERIFIER_CACHE_DIR = ROOT / "data/cache/gaia_dr4_bl692_verifier"
 RUNS_DIR = ROOT / "runs/gaia_dr4_audit"
 MANIFEST_NAME = "manifest.json"
 BINDING_KEY = "_binding"
+# The one query that is not science data: the list of tables and columns a mirror publishes.
+SCHEMA_PROBE_QUERY_ID = "schema_probe"
 ESA_LOGIN_URL = "https://gea.esac.esa.int/tap-server/login"
 ESA_LOGOUT_URL = "https://gea.esac.esa.int/tap-server/logout"
 ENV_USER, ENV_PASSWORD = "GAIA_ARCHIVE_USER", "GAIA_ARCHIVE_PASSWORD"
@@ -1224,7 +1226,7 @@ def probe_schema(frozen: Frozen, archive: Archive) -> tuple[bool, int]:
 
     Returns ``(hipparcos2_tables_present, number of published gaiadr4 tables)``.
     """
-    reply = archive.fetch_one("schema_probe", frozen.probe_adql, audit.SCHEMA_PROBE_COLUMNS)
+    reply = archive.fetch_one(SCHEMA_PROBE_QUERY_ID, frozen.probe_adql, audit.SCHEMA_PROBE_COLUMNS)
     published: dict[str, set[str]] = defaultdict(set)
     for cells in cells_of(reply):
         schema = (cells["schema_name"] or "").lower()
@@ -1599,8 +1601,16 @@ def _same(a: object, b: object) -> bool:
 def mirror_diff(subject: Mapping[str, Any], verifier: Mapping[str, Any]) -> dict[str, Any]:
     """Compare a candidate with an independent re-query on the other mirror.
 
-    Row counts per query, source-id sets (the bridge edges, each cone's id digest, the
+    Row counts per data query, source-id sets (the bridge edges, each cone's id digest, the
     resolved identity) and every astrometric value (layers and NSS rows) per target.
+
+    The schema probe is not a data query: it lists every table a mirror publishes under
+    the release, and a mirror may publish tables this audit never reads (Gaia@AIP served
+    130 ``gaiadr4`` tables and ESA 120 on 2026-12-09, with identical columns in the 120
+    they share). Its row count is therefore not compared. The schema check stays closed
+    without it: ``probe_schema`` refuses a run whose mirror lacks a pinned table or column
+    before any science query is sent, and the two documents' ``pinned_tables`` must be the
+    same list here (a mismatch is counted in ``n_batch_count_differences``).
     """
     details: list[str] = []
 
@@ -1612,9 +1622,15 @@ def mirror_diff(subject: Mapping[str, Any], verifier: Mapping[str, Any]) -> dict
 
     a_counts, b_counts = totals(subject), totals(verifier)
     count_diff = sorted(
-        q for q in set(a_counts) | set(b_counts) if a_counts.get(q) != b_counts.get(q)
+        q
+        for q in (set(a_counts) | set(b_counts)) - {SCHEMA_PROBE_QUERY_ID}
+        if a_counts.get(q) != b_counts.get(q)
     )
     details += [f"rows of {q}: {a_counts.get(q)} vs {b_counts.get(q)}" for q in count_diff]
+    n_count = len(count_diff)
+    if subject["pinned_tables"] != verifier["pinned_tables"]:
+        n_count += 1
+        details.append("the two documents pin different tables")
     n_identity = n_astrometry = 0
     pairs = list(zip(subject["targets"], verifier["targets"], strict=False))
     for a, b in pairs:
@@ -1652,8 +1668,8 @@ def mirror_diff(subject: Mapping[str, Any], verifier: Mapping[str, Any]) -> dict
         "n_targets_compared": len(pairs),
         "n_identity_differences": n_identity,
         "n_astrometry_differences": n_astrometry,
-        "n_batch_count_differences": len(count_diff),
-        "identical": n_identity == 0 and n_astrometry == 0 and not count_diff,
+        "n_batch_count_differences": n_count,
+        "identical": n_identity == 0 and n_astrometry == 0 and n_count == 0,
         "differences": details[:50],
     }
 
@@ -2226,6 +2242,21 @@ def _is_id_column(column: str) -> bool:
     return "source_id" in column or column.endswith("solution_id")
 
 
+# The columns both live mirrors declare as VOTable ``boolean``: the stored flags and the two
+# bridge booleans.
+SYNTHETIC_BOOLEAN_COLUMNS = (
+    *audit.BOOL_FLAG_COLUMNS,
+    "proper_motion_propagation",
+    "probable_match",
+)
+SYNTHETIC_BOOLEAN_TF = {"true": "T", "false": "F"}
+
+
+def _is_boolean_column(column: str) -> bool:
+    """Whether a reply column (join prefix included) is a VOTable ``boolean``."""
+    return any(column == name or column.endswith(f"_{name}") for name in SYNTHETIC_BOOLEAN_COLUMNS)
+
+
 class SyntheticTapServer:
     """An in-memory asynchronous TAP (UWS) service over ``SyntheticTables``.
 
@@ -2237,6 +2268,10 @@ class SyntheticTapServer:
     ``null_id_zero`` reproduces how Gaia@AIP was observed to serialise SQL NULL in a 64-bit
     id column (2026-12-03): the text ``0``, with no ``<VALUES null>`` declaration. It covers
     stored nulls and the id columns of a LEFT JOIN miss; every other null stays empty.
+
+    ``boolean_tf`` reproduces how ESA was observed to serialise a VOTable ``boolean`` cell
+    (2026-12-09): ``T`` / ``F``, where Gaia@AIP writes ``true`` / ``false`` (the spelling the
+    SYNTHETIC tables hold).
     """
 
     def __init__(
@@ -2249,9 +2284,12 @@ class SyntheticTapServer:
         hipparcos2: bool = False,
         faults: Sequence[Mapping[str, Any]] = (),
         null_id_zero: bool = False,
+        boolean_tf: bool = False,
     ) -> None:
         self.null_id_zero = bool(null_id_zero)
         self.n_null_ids_as_zero = 0
+        self.boolean_tf = bool(boolean_tf)
+        self.n_booleans_as_tf = 0
         self.base_url = base_url.rstrip("/")
         self.tables, self.qualified, self.hipparcos2 = (
             tables.rows,
@@ -2345,7 +2383,11 @@ class SyntheticTapServer:
         head, _, body = adql.partition(" FROM ")
         is_count = head == COUNT_HEAD
         if body == self._probe_body:
-            query_id, columns, rows = "schema_probe", audit.SCHEMA_PROBE_COLUMNS, self._probe()
+            query_id, columns, rows = (
+                SCHEMA_PROBE_QUERY_ID,
+                audit.SCHEMA_PROBE_COLUMNS,
+                self._probe(),
+            )
         else:
             for query_id, select_head, pattern in self._matchers:
                 match = pattern.fullmatch(body)
@@ -2357,7 +2399,7 @@ class SyntheticTapServer:
         if is_count:
             return query_id, ("n",), [(str(len(rows)),)]
         cells = [tuple(r.get(c) for c in columns) for r in rows]
-        if self.null_id_zero and query_id != "schema_probe":
+        if self.null_id_zero and query_id != SCHEMA_PROBE_QUERY_ID:
             is_id = [_is_id_column(c) for c in columns]
             self.n_null_ids_as_zero += sum(
                 flag and value is None
@@ -2368,6 +2410,20 @@ class SyntheticTapServer:
                 tuple(
                     audit.ARCHIVE_NULL_ID_CELL if flag and value is None else value
                     for flag, value in zip(is_id, row, strict=True)
+                )
+                for row in cells
+            ]
+        if self.boolean_tf and query_id != SCHEMA_PROBE_QUERY_ID:
+            is_boolean = [_is_boolean_column(c) for c in columns]
+            self.n_booleans_as_tf += sum(
+                flag and value in SYNTHETIC_BOOLEAN_TF
+                for row in cells
+                for flag, value in zip(is_boolean, row, strict=True)
+            )
+            cells = [
+                tuple(
+                    SYNTHETIC_BOOLEAN_TF.get(value, value) if flag else value
+                    for flag, value in zip(is_boolean, row, strict=True)
                 )
                 for row in cells
             ]
@@ -2493,8 +2549,9 @@ def synthetic_archive(
 ) -> tuple[Archive, SyntheticTapServer, VirtualTime]:
     """An ``Archive`` whose every byte comes from the SYNTHETIC in-memory service.
 
-    The mirror endpoint is served the way Gaia@AIP serves it: bare table names and the
-    text ``0`` in a null id cell.
+    Each endpoint is served the way the live one was observed to answer. Gaia@AIP: bare
+    table names, the text ``0`` in a null id cell, booleans as ``true`` / ``false``. ESA:
+    qualified table names, an empty null id cell, booleans as ``T`` / ``F``.
     """
     server = SyntheticTapServer(
         frozen,
@@ -2503,6 +2560,7 @@ def synthetic_archive(
         qualified_table_names=mirror == audit.PRIMARY_SERVICE_ID,
         faults=faults,
         null_id_zero=mirror == audit.MIRROR_SERVICE_ID,
+        boolean_tf=mirror == audit.PRIMARY_SERVICE_ID,
     )
     virtual = VirtualTime()
     client = RateLimitedClient(
@@ -2779,6 +2837,12 @@ def dry_run(args: argparse.Namespace) -> int:
     print(
         f"      OK  null ids: the mirror wrote {mirror_server.n_null_ids_as_zero:,} null id "
         "cells as the text 0 (Gaia@AIP), the primary left them empty; both decode to null"
+    )
+    if server.n_booleans_as_tf == 0 or mirror_server.n_booleans_as_tf != 0:
+        raise RunnerError("the rehearsal did not exercise the two boolean spellings")
+    print(
+        f"      OK  booleans: the primary wrote {server.n_booleans_as_tf:,} boolean cells as "
+        "T / F (ESA), the mirror as true / false (Gaia@AIP); both store true / false"
     )
     _, problems = promotion_problems(frozen, audit.overlay_bytes(doc))
     if not any("synthetic rehearsal never is" in p for p in problems):

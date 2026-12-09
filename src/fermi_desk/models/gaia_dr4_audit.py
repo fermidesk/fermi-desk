@@ -31,6 +31,12 @@ and in every record; an integer or a float in its place is a ``SchemaValidationE
 A missing id is ``None`` in every record. Only a raw archive cell may spell a null id as the
 text ``0`` (``archive_optional_id``, the Gaia@AIP serialisation); a stored ``"0"`` is refused.
 
+The same boundary holds for the VOTable ``boolean`` flag columns (``BOOL_FLAG_COLUMNS``): a
+raw cell may be spelled ``T`` / ``F`` (ESA) or ``true`` / ``false`` (Gaia@AIP), and
+``archive_optional_bool_flag`` stores ``"true"`` / ``"false"`` / ``None`` for both; any other
+spelling is refused, in a cell and in a stored record. A target's NSS rows are stored in one
+total order (``NSS_ORDER_FIELDS``) that does not depend on the order an archive returns them.
+
 ``recompute_gaia_dr4_overlay`` rebuilds every derived number of an overlay document from
 its stored per-target inputs, so a promoted artifact is re-verified offline.
 """
@@ -339,11 +345,25 @@ QUERY_COLUMNS: dict[str, tuple[str, ...]] = {
     **{NSS_QUERY_IDS[table]: TABLE_COLUMNS[table] for table in NSS_TABLES},
 }
 
+# The flag columns both mirrors declare as VOTable ``datatype="boolean"`` (read from the FIELD
+# elements of the live replies of 2026-12-03 and 2026-12-09). ESA writes such a cell as
+# ``T`` / ``F``, Gaia@AIP as ``true`` / ``false``; a record stores ``"true"`` / ``"false"``.
+# ``blended``, ``quality_flag``, ``spurious_class``, ``astro_pipeline``, ``sea_env_flag`` and
+# ``non_single_star`` are integer codes on both mirrors and are not in this list.
+BOOL_FLAG_COLUMNS: tuple[str, ...] = (
+    "unreliable_astrometry",
+    "in_gaia_source",
+    "duplicated_source",
+    "has_epoch_astrometry",
+)
+
 # archive column -> (record key, kind). Physical columns are parsed and carry their unit
-# in the key; ids stay decimal strings; flag-like columns stay the archive's own text
-# (their VOTable datatypes are not assumed).
-_F, _N, _T, _ID = "float", "int", "text", "id"
+# in the key; ids stay decimal strings; a boolean flag is stored in its canonical spelling;
+# every other flag-like column stays the archive's own text (its VOTable datatype is not
+# assumed).
+_F, _N, _T, _ID, _B = "float", "int", "text", "id", "bool_flag"
 _ASTROMETRY_FIELDS: dict[str, tuple[str, str]] = {
+    **{column: (column, _B) for column in BOOL_FLAG_COLUMNS},
     "source_id": ("source_id", _ID),
     "solution_id": ("solution_id", _ID),
     "designation": ("designation", _T),
@@ -474,6 +494,55 @@ def archive_optional_id(value: object, what: str) -> str | None:
     if is_archive_null_id(value):
         return None
     return optional_id(value, what)
+
+
+# How a record stores a VOTable ``boolean`` flag, and the raw spellings read as each value:
+# ESA writes ``T`` / ``F`` and Gaia@AIP ``true`` / ``false`` for the same cell (observed
+# 2026-12-09 on all six boolean flag fields of the three layers). Nothing else is a boolean
+# here: another case, ``1`` / ``0`` or ``?`` is refused, never guessed.
+BOOL_FLAG_TRUE, BOOL_FLAG_FALSE = "true", "false"
+ARCHIVE_BOOL_FLAG_CELLS: dict[str, str] = {
+    "T": BOOL_FLAG_TRUE,
+    "true": BOOL_FLAG_TRUE,
+    "F": BOOL_FLAG_FALSE,
+    "false": BOOL_FLAG_FALSE,
+}
+
+
+def optional_bool_flag(value: object, what: str) -> str | None:
+    """A boolean flag as a record stores it: exactly ``"true"``, ``"false"`` or ``None``.
+
+    This is what every assembled or stored record is checked with, so a stored ``"T"``, a
+    stored ``True`` and any other spelling are refused. A raw archive cell goes through
+    ``archive_optional_bool_flag`` instead.
+    """
+    if value is None:
+        return None
+    if type(value) is not str or value not in (BOOL_FLAG_TRUE, BOOL_FLAG_FALSE):
+        raise SchemaValidationError(
+            f"{what} must be {BOOL_FLAG_TRUE!r}, {BOOL_FLAG_FALSE!r} or null, got "
+            f"{type(value).__name__} {value!r}"
+        )
+    return value
+
+
+def archive_optional_bool_flag(value: object, what: str) -> str | None:
+    """``optional_bool_flag`` for one raw TAP VOTable cell of a ``boolean`` flag column.
+
+    The only place a mirror's spelling is read: ``T`` and ``true`` become ``"true"``, ``F``
+    and ``false`` become ``"false"``, an empty cell is ``None``, so the two mirrors give
+    identical records. The cell must be text and must be exactly one of those spellings:
+    a ``bool``, a number, another case or padding inside the value is refused. Never use
+    this on an assembled or stored record.
+    """
+    if value is None or (type(value) is str and not value.strip()):
+        return None
+    if type(value) is not str or value not in ARCHIVE_BOOL_FLAG_CELLS:
+        raise SchemaValidationError(
+            f"{what} is {type(value).__name__} {value!r}, not a VOTable boolean spelled "
+            f"{sorted(ARCHIVE_BOOL_FLAG_CELLS)}"
+        )
+    return ARCHIVE_BOOL_FLAG_CELLS[value]
 
 
 def cell_float(value: object, what: str) -> float | None:
@@ -814,11 +883,15 @@ def _convert(column: str, value: object, what: str) -> tuple[str, Any]:
     """One raw archive cell as ``(record key, value)`` under the pinned field table.
 
     An id cell is decoded with ``archive_optional_id`` (the zero sentinel of a null id is
-    ``None``); a layer's own ``source_id`` is then required by ``layer_from_cells``.
+    ``None``); a layer's own ``source_id`` is then required by ``layer_from_cells``. A
+    boolean flag cell is decoded with ``archive_optional_bool_flag`` (one stored spelling
+    for every mirror).
     """
     key, kind = _ASTROMETRY_FIELDS.get(column, (column, _T))
     if kind == _ID:
         return key, archive_optional_id(value, what)
+    if kind == _B:
+        return key, archive_optional_bool_flag(value, what)
     if kind == _F:
         return key, cell_float(value, what)
     if kind == _N:
@@ -1571,6 +1644,7 @@ _NSS_ID_FIELDS = ("source_id", "source_id_secondary", "solution_id")
 
 
 def _check_layer_ids(dr4: Mapping[str, Any], nss: Sequence[Mapping[str, Any]], name: str) -> None:
+    """Refuse a layer or NSS row whose ids or boolean flags are not in their stored form."""
     for layer, fields in _LAYER_ID_FIELDS.items():
         block = dr4.get(layer)
         if block is None:
@@ -1578,6 +1652,8 @@ def _check_layer_ids(dr4: Mapping[str, Any], nss: Sequence[Mapping[str, Any]], n
         require_id(block.get("source_id"), f"{name} dr4.{layer}.source_id")
         for field in fields[1:]:
             optional_id(block.get(field), f"{name} dr4.{layer}.{field}")
+        for field in BOOL_FLAG_COLUMNS:
+            optional_bool_flag(block.get(field), f"{name} dr4.{layer}.{field}")
     for row in nss:
         if row.get("table") not in NSS_TABLES:
             raise SchemaValidationError(f"{name}: unknown NSS table {row.get('table')!r}")
@@ -1588,8 +1664,49 @@ def _check_layer_ids(dr4: Mapping[str, Any], nss: Sequence[Mapping[str, Any]], n
             optional_id(row.get(field), f"{name} nss.{field}")
 
 
+# The order of a target's NSS rows in a record: every field of an ``nss_row``, most
+# identifying first. ``solution_id`` names a pipeline run, not a row (one value per table),
+# so a source with several solutions in one table ties on the first four fields, and two
+# mirrors return such rows in different orders. The key therefore goes on through every
+# remaining field: two rows that still compare equal are the same row, and the stored order
+# never depends on the order an archive returned.
+NSS_ORDER_FIELDS: tuple[str, ...] = (
+    "table",
+    "solution_id",
+    "source_id",
+    "matched_role",
+    "solution_type",
+    "source_id_secondary",
+    "period_days",
+    "significance",
+    "separation_mas",
+    "parallax_mas",
+    "parallax_error_mas",
+    "tuwe",
+    "tuwe_secondary",
+    "number_of_pairs",
+    "related_sources",
+)
+
+
 def _nss_key(row: Mapping[str, Any]) -> tuple:
-    return (row["table"], row.get("solution_id") or "", row["source_id"], row["matched_role"])
+    """Total order key of one NSS row: a null sorts before any value of its field."""
+    return tuple((row.get(field) is not None, row.get(field)) for field in NSS_ORDER_FIELDS)
+
+
+def order_nss_rows(nss: Sequence[Mapping[str, Any]], name: str = "target") -> list[dict[str, Any]]:
+    """A target's NSS rows in the canonical order of a record (``NSS_ORDER_FIELDS``).
+
+    Deterministic and total: the result is the same list whatever order the rows arrive
+    in. Ids compare as the decimal strings they are stored as. A field that holds a string
+    in one row and a number in another cannot be ordered and is refused.
+    """
+    try:
+        return sorted((dict(row) for row in nss), key=_nss_key)
+    except TypeError as exc:
+        raise SchemaValidationError(
+            f"{name}: NSS rows with fields of mixed types cannot be ordered ({exc})"
+        ) from None
 
 
 def build_target_record(
@@ -1616,8 +1733,8 @@ def build_target_record(
     layers = {
         key: (dict(dr4[key]) if dr4.get(key) is not None else None) for key in _LAYER_ID_FIELDS
     }
-    rows = sorted((dict(row) for row in nss), key=_nss_key)
-    _check_layer_ids(layers, rows, name)
+    _check_layer_ids(layers, nss, name)
+    rows = order_nss_rows(nss, name)
     owned = set(identity_source_ids(identity))
     if identity["identity_status"] != "matched":
         if any(layer is not None for layer in layers.values()) or rows:

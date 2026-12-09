@@ -2268,6 +2268,9 @@ GaiaDr4Basis = Literal["consolidated", "core", "bright"]
 GaiaDr4IdentityStatus = Literal["matched", "ambiguous_match", "unmatched"]
 # Flag-like archive cells are kept as the archive's own text, never re-typed.
 _FlagText = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+# A VOTable boolean flag (``gaia_dr4_audit.BOOL_FLAG_COLUMNS``) is stored in one canonical
+# spelling whichever mirror answered: ESA's ``T`` / ``F`` never reaches a stored record.
+_BoolFlagText = Literal["true", "false"]
 _Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 _NonNegInt = Annotated[int, Field(ge=0)]
 
@@ -2377,8 +2380,8 @@ class GaiaDr4CoreLayer(_StrictFrozen):
     designation: _FlagText | None
     quality_flag: _FlagText | None
     spurious_class: _FlagText | None
-    unreliable_astrometry: _FlagText | None
-    in_gaia_source: _FlagText | None
+    unreliable_astrometry: _BoolFlagText | None
+    in_gaia_source: _BoolFlagText | None
     astro_pipeline: _FlagText | None
     ref_epoch_yr: float | None
     ra_deg: float | None
@@ -2399,7 +2402,7 @@ class GaiaDr4CoreLayer(_StrictFrozen):
     astrometric_gof_al: float | None
     astrometric_excess_noise_mas: float | None
     ruwe: float | None
-    duplicated_source: _FlagText | None
+    duplicated_source: _BoolFlagText | None
     astrometric_duplicate_source_id: GaiaSourceIdStr | None
     raw_g_mean_mag: float | None
 
@@ -2412,7 +2415,7 @@ class GaiaDr4ConsolidatedLayer(_StrictFrozen):
     source_id: GaiaSourceIdStr
     winning_source_id_astro: GaiaSourceIdStr | None
     astrometry_origin: _FlagText | None
-    unreliable_astrometry: _FlagText | None
+    unreliable_astrometry: _BoolFlagText | None
     ref_epoch_yr: float | None
     ra_deg: float | None
     ra_error_mas: float | None
@@ -2440,10 +2443,10 @@ class GaiaDr4FlagsLayer(_StrictFrozen):
     """One ``gaiadr4.all_source_flags`` row."""
 
     source_id: GaiaSourceIdStr
-    in_gaia_source: _FlagText | None
+    in_gaia_source: _BoolFlagText | None
     non_single_star: _FlagText | None
     sea_env_flag: _FlagText | None
-    has_epoch_astrometry: _FlagText | None
+    has_epoch_astrometry: _BoolFlagText | None
 
 
 class GaiaDr4BrightLayer(_StrictFrozen):
