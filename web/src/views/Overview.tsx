@@ -2,6 +2,7 @@ import { get, post, type Adversary, type CompareRequest, type CompareResponse, t
 import { ErrorBox, StatusPill, TierBadge, TierSetBadge, useApi } from "../components/ui";
 import { realizedEig } from "../lib/boed";
 import { bfReading, fmtLog10, fmtMultiplier, fmtNum } from "../lib/format";
+import { healthGaia } from "../lib/gaiaDr4";
 import { fmtInt, healthLargeN } from "../lib/largeN";
 import { adversaryFacts, archivalSummary } from "../lib/overview";
 import type { View } from "./MacroDesk";
@@ -37,6 +38,7 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
   const archival = archivalSummary(queue.data);
   const top = archival?.topOpen ?? null;
   const largeN = healthLargeN(health?.large_n_false_alarm_3sigma);
+  const gaia = healthGaia(health);
   const servedSeeds = health?.allowed_seeds ?? null;
   const nOpen = queue.data ? [...queue.data.tier1_archival, ...queue.data.tier0_compute].filter((j) => j.status === "open").length : null;
   const head = cmp.data?.receipt.results.headline.headline;
@@ -93,6 +95,16 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
                   · 3σ false alarms {largeN}
                 </span>
               ) : null}
+            </p>
+          ) : null}
+          {gaia ? (
+            <p data-stat="gaia-dr4">
+              + <span className="muted">Gaia DR4 audit of the</span> <span className="num">{radioSurvey ? radioSurvey.n_targets : dash}</span>{" "}
+              <span className="muted">primaries</span> {gaia.tier ? <TierBadge tier={gaia.tier} /> : null}
+              <span className="small num muted">
+                {" "}
+                · {gaia.decision} · {gaia.mirrors}
+              </span>
             </p>
           ) : null}
           <p className="tele-foot">

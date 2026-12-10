@@ -13,6 +13,11 @@ observed_detections: 0
 catalog_path: "data/catalogs/bl_692_targets.csv"
 catalog_sha256: "c299d61df3cd5f7eb9f2a28111fbcb1ae0c375a1dc7f219b2e86fdb005716ee2"
 catalog_provenance_path: "data/catalogs/bl_692_targets.provenance.json"
+# v0.3.0e (Pilot Mission 3): the promoted, dual-mirror-verified Gaia DR4 astrometric audit of
+# the 692 primaries (reproduced_archive). A non-destructive overlay: no likelihood reads it,
+# and catalog_path above is unchanged. Re-verified offline by `fermi-desk validate`.
+gaia_dr4_overlay_path: "data/catalogs/bl_692_gaia_dr4_overlay.json"
+gaia_dr4_overlay_sha256: "51ff0873e48292e29c87c29f48897a80b7df891302828a2c5c295549fb035fa1"
 radio_sensitivity:
   data_tier: published_catalog
   sefd_jy: 10.0

@@ -1314,6 +1314,7 @@ def test_prewarm_fills_the_seed_42_caches_offline(ro_env):
         "compare:thin_disk_2d",
         "compare:finite_disk_3d",
         "radio_drilldown",
+        "gaia_dr4_audit",  # v0.3.0e: the pinned overlay, parsed and re-verified once
         "infrared_drilldown",
         "adversary",
         "queue",  # v0.2.3b: the read-only /api/queue load

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { CliInvocation, Queue, Tier0Job, Tier1Job } from "../api";
-import { QueueProvenance, Tier0, Tier1, tabOfJob } from "./QueueView";
+import type { CliInvocation, GaiaDr4LinkedEvidence, Queue, Tier0Job, Tier1Job } from "../api";
+import { GaiaDr4Evidence, QueueProvenance, Tier0, Tier1, tabOfJob } from "./QueueView";
 
 const SPEC_M1 = "cf3766958b4160dd2f69696c860e2980db98c00e6c84a2f0250960edffd625d4";
 const SPEC_M2 = "c3fad9d76514cd9fc36d8ebfd4dd8491771560ff1837c5540e1936832d892abd";
@@ -327,5 +327,73 @@ describe("Action Queue: Tier-1 typed contract and the witnessed assignment", () 
     expect(text(renderToStaticMarkup(<Tier1 q={{ ...QUEUE, tier1_archival: [methods] }} />))).toContain("Methods Lane");
     // Lane / witness / chip marks never borrow the data-tier classes.
     expect(m2).not.toMatch(/class="(lane-badge|witness|chip)[^"]*\btier-/);
+  });
+});
+
+// ------------------------------------------------------------------ v0.3.0e
+describe("Gaia DR4 audit linked evidence (completed by the pinned overlay)", () => {
+  const split = (n: number, d: number, m: number, h: number) => ({ n_targets: n, n_with_dr4_distance: d, n_major_eirp_shift: m, n_hip1692_class_jump: h });
+  const row = (target_name: string, dr4_source_id: string, ratio: number, flags: string[]) => ({
+    target_name,
+    dr4_source_id,
+    d_old_pc: 1,
+    d_dr4_pc: 2,
+    eirp_ratio_dr4_vs_baseline: ratio,
+    is_hip1692_class_jump: ratio >= 10,
+    ruwe: 1,
+    n_nss_rows: 0,
+    flags,
+  });
+  const ev: GaiaDr4LinkedEvidence = {
+    kind: "gaia_dr4_astrometric_audit",
+    linked_archival_job: "gaia_dr4_bl692_astrometric_audit",
+    artifact_path: "data/catalogs/bl_692_gaia_dr4_overlay.json",
+    artifact_sha256: "51ff0873e48292e29c87c29f48897a80b7df891302828a2c5c295549fb035fa1",
+    artifact_content_sha256: "3a3d7ba0e8b7d73de739133cb2c7ceb96a3164be5c74446b9f9bfe14c27a0977",
+    artifact_data_tier: "reproduced_archive",
+    artifact_code_git_sha: "71ac39c5feb5c1bf117e0010a2c59f8ed7a5d03e",
+    assembled_at_utc: "2026-12-09T14:45:27Z",
+    query_window_utc: ["2026-12-03T01:59:22Z", "2026-12-03T19:22:09Z"],
+    decision: {
+      outcome: "qualified_null",
+      n_established_identities: 618,
+      min_established_identities: 554,
+      n_evaluable_dr3_baseline: 475,
+      min_evaluable_dr3_baseline: 414,
+      n_major_eirp_shift_dr3_baseline: 0,
+      controls_passed: true,
+    },
+    controls: { n_controls: 479, n_controls_recovered: 478, recovery_rate: 478 / 479, min_controls: 400, min_recovery_rate: 0.9, controls_passed: true },
+    mirror_verification: {
+      status: "dual_mirror_verified",
+      primary_mirror: "aip_gaia_tap",
+      verifier_mirror: "esa_gaia_tap",
+      identical: true,
+      n_targets_compared: 692,
+      n_identity_differences: 0,
+      n_astrometry_differences: 0,
+      n_batch_count_differences: 0,
+    },
+    counts: {},
+    baselines: { dr3_parallax: split(517, 475, 0, 0), legacy_distance: split(175, 109, 3, 1) },
+    major_eirp_shifts: [
+      row("HIP 30756", "3375636800495628160", 350.60434355005344, ["clean_single_star_fit"]),
+      row("HIP 39896", "902175202130167936", 2.289855184340773, ["high_ruwe", "high_ruwe_without_nss"]),
+    ],
+    registered_expected_eig_bits: 0,
+    statement: "s",
+    tier_note: "Every count and distance is reproduced_archive.",
+    commands: { report: "uv run fermi-desk gaia-dr4-audit", validate: "uv run fermi-desk validate" },
+  };
+
+  it("states the decision, the mirror parity and the kept 0-bit prediction", () => {
+    const html = renderToStaticMarkup(<GaiaDr4Evidence ev={ev} />);
+    expect(html).toContain('data-evidence="gaia-dr4"');
+    expect(html).toContain('class="tier tier-archive"');
+    expect(html).toContain("✓ dual-mirror verified");
+    expect(html).toContain("qualified_null (controls passed, position control 478/479)");
+    expect(html).toContain("HIP 30756 350.60×");
+    expect(html).toContain("HIP 39896 2.29× (high-RUWE binary caveat)");
+    expect(html).toContain("Registered prediction 0 bits kept");
   });
 });

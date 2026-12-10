@@ -520,8 +520,45 @@ def _now_utc() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _mission_card(mission: Mission, state: JobState, as_of_commit: str) -> dict[str, Any]:
+def mission_completion(
+    mission: Mission, state: JobState, job_row: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """How a mission was completed, or ``None`` while it is open.
+
+    A Data-Lane mission is completed only by an active ledger record that closes it. A
+    fixed-catalog Methods-Lane audit has no ledger record by construction (nothing is drawn
+    or claimed): it is completed when its queue row is, i.e. when its promoted,
+    SHA-256-pinned artifact passed the full offline verification (``queue seed`` /
+    ``rebuild``). The artifact's file digest and commit are the row's.
+    """
+    if state.closing is not None:
+        return {"completed_by": "ledger_record", "record_id": state.closing.record.record_id}
+    if (
+        mission.is_fixed_catalog
+        and job_row is not None
+        and job_row.get("status") == "completed"
+        and job_row.get("output_sha256")
+    ):
+        return {
+            "completed_by": "pinned_artifact",
+            "output_path": job_row.get("output_path"),
+            "output_sha256": job_row["output_sha256"],
+            "code_git_sha": job_row.get("code_git_sha"),
+            "completed_at": job_row.get("completed_at"),
+        }
+    return None
+
+
+def _mission_card(
+    mission: Mission,
+    state: JobState,
+    as_of_commit: str,
+    job_row: Mapping[str, Any] | None = None,
+    artifact_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     spec = mission.spec
+    completion = mission_completion(mission, state, job_row)
+    by_artifact = completion is not None and completion["completed_by"] == "pinned_artifact"
     return {
         "job_id": mission.job_id,
         "title": spec.title,
@@ -538,7 +575,12 @@ def _mission_card(mission: Mission, state: JobState, as_of_commit: str) -> dict[
         "max_cones": spec.max_cones,
         "qualified_null_criteria": spec.qualified_null_criteria.model_dump(mode="json"),
         "recovery_control_rules": spec.recovery_control_rules.model_dump(mode="json"),
-        "status": "completed" if state.closing is not None else "open",
+        "status": "completed" if completion is not None else "open",
+        # v0.3.0e: "ledger_record" (an active closing record), "pinned_artifact" (a
+        # fixed-catalog audit completed by its verified overlay) or null while open.
+        "completed_by": None if completion is None else completion["completed_by"],
+        "artifact_completion": completion if by_artifact else None,
+        "artifact_evidence": dict(artifact_evidence) if by_artifact and artifact_evidence else None,
         "n_records": len(state.records),
         "n_active_records": sum(entry.active for entry in state.records),
         **job_contract(mission.job_id, spec.tier, mission, state, as_of_commit),
@@ -614,8 +656,16 @@ def build_board(
     as_of_commit: str,
     as_of_head: str,
     generated_at_utc: str,
+    artifact_evidence: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """The board document. ``jobs`` are the rows of the queue database built beside it."""
+    """The board document. ``jobs`` are the rows of the queue database built beside it.
+
+    ``artifact_evidence`` (v0.3.0e) maps a fixed-catalog mission to the realized evidence of
+    its pinned artifact (``queue.runners.ARTIFACT_MISSION_EVIDENCE``); it is shown on the
+    mission card only when the queue row is completed by that artifact.
+    """
+    rows_by_id = {row["job_id"]: row for row in jobs}
+    evidence = artifact_evidence or {}
     job_rows = []
     for row in jobs:
         mission = snapshot.missions.get(row["job_id"])
@@ -648,21 +698,35 @@ def build_board(
         )
         for entry in snapshot.entries
     ]
+    missions = [
+        _mission_card(
+            mission,
+            snapshot.states[job_id],
+            as_of_commit,
+            rows_by_id.get(job_id),
+            evidence.get(job_id),
+        )
+        for job_id, mission in sorted(snapshot.missions.items())
+    ]
     return {
         "schema": BOARD_SCHEMA,
         "as_of_commit": as_of_commit,
         "as_of_head": as_of_head,
         "generated_at_utc": generated_at_utc,
         "repository": REPOSITORY_URL,
-        "missions": [
-            _mission_card(mission, snapshot.states[job_id], as_of_commit)
-            for job_id, mission in sorted(snapshot.missions.items())
-        ],
+        "missions": missions,
         "jobs": job_rows,
         "ledger": records,
         "counts": {
             "missions": len(snapshot.missions),
-            "missions_completed": sum(s.closing is not None for s in snapshot.states.values()),
+            # v0.3.0e: every completed mission, then the two ways a mission is completed.
+            "missions_completed": sum(m["status"] == "completed" for m in missions),
+            "missions_closed_by_ledger": sum(
+                s.closing is not None for s in snapshot.states.values()
+            ),
+            "missions_completed_by_artifact": sum(
+                m["completed_by"] == "pinned_artifact" for m in missions
+            ),
             "jobs": len(job_rows),
             "jobs_completed": sum(row["status"] == "completed" for row in job_rows),
             "ledger_records": len(records),
@@ -698,6 +762,24 @@ def queue_meta(path: Path) -> dict[str, str] | None:
             conn.close()
     except sqlite3.DatabaseError:
         return None
+
+
+def artifact_mission_evidence(graph, rows: Sequence[Mapping[str, Any]]) -> dict[str, dict]:
+    """Realized evidence of every queue job completed by a pinned mission artifact.
+
+    Read-only; each resolver re-verifies its artifact on load (v0.3.0e: the Gaia DR4 audit).
+    """
+    from fermi_desk.queue import runners  # the engine is imported only where it is needed
+
+    out: dict[str, dict] = {}
+    for row in rows:
+        resolver = runners.ARTIFACT_MISSION_EVIDENCE.get(row["job_id"])
+        if resolver is None or row["status"] != "completed":
+            continue
+        evidence = resolver(graph)
+        if evidence is not None:
+            out[row["job_id"]] = evidence
+    return out
 
 
 # ===================================================================== rebuild
@@ -793,6 +875,7 @@ def rebuild(
                 as_of_commit=as_of_commit,
                 as_of_head=as_of_head,
                 generated_at_utc=stamp,
+                artifact_evidence=artifact_mission_evidence(graph, rows),
             )
             raw = board_bytes(board)
             digest = hashlib.sha256(raw).hexdigest()

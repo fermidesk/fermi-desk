@@ -2859,6 +2859,13 @@ class GaiaDr4Bl692OverlayFile(_GaiaDr4OverlayDocument):
         failed = [b.batch_id for b in self.query_batches if b.status != "ok"]
         if failed:
             raise ProvenanceError(f"a promoted overlay may not carry failed batches: {failed[:5]}")
+        mv = self.mirror_verification
+        if mv is not None and mv.n_targets_compared != self.n_targets:
+            # v0.3.0e: a verification of a promoted overlay compares every target.
+            raise ProvenanceError(
+                f"the mirror verification compared {mv.n_targets_compared} targets, not the "
+                f"{self.n_targets} of the overlay"
+            )
         return self
 
 

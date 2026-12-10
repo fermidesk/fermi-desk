@@ -507,7 +507,10 @@ def submitted(desk) -> assembly.Submission:
         created_at_utc="2026-11-28T12:00:00Z",
     )
     before = _rebuild(desk)
-    assert before.board["counts"]["missions_completed"] == 0
+    # v0.3.0e: the desk copies the real data tree, whose Gaia DR4 audit is completed by its
+    # pinned overlay; no mission has been closed by the ledger yet.
+    assert before.board["counts"]["missions_closed_by_ledger"] == 0
+    assert before.board["counts"]["missions_completed"] == 1
     commit_files(desk, dict(bundle.files), "intake: import the contributor record")
     return bundle
 
@@ -567,13 +570,21 @@ def test_rebuild_writes_a_matching_board_and_queue_from_one_snapshot(desk, submi
     assert board["counts"] == {
         # The fast Mission 1, the real Mission 2 spec, the synthetic Tier-1 and, since
         # v0.3.0e-prep, the Methods-Lane Gaia DR4 audit (3 -> 4 missions, 8 -> 9 jobs).
+        # v0.3.0e: Mission 3 is completed by its pinned overlay, Mission 1 by the ledger.
         "missions": 4,
-        "missions_completed": 1,
+        "missions_completed": 2,
+        "missions_closed_by_ledger": 1,
+        "missions_completed_by_artifact": 1,
         "jobs": 9,
-        "jobs_completed": 3,  # the two artifact-completed Tier-1 jobs and Mission 1
+        "jobs_completed": 4,  # the three artifact-completed Tier-1 jobs and Mission 1
         "ledger_records": 1,
         "ledger_records_active": 1,
     }
+    gaia = next(m for m in board["missions"] if m["job_id"] == "gaia_dr4_bl692_astrometric_audit")
+    assert gaia["status"] == "completed" and gaia["completed_by"] == "pinned_artifact"
+    assert gaia["closed_by_record_id"] is None and gaia["evidence_status"] is None
+    assert gaia["artifact_evidence"]["decision"]["outcome"] == "qualified_null"
+    assert mission["completed_by"] == "ledger_record" and mission["artifact_evidence"] is None
     # A mission with no queue job (the synthetic Tier-1) is on the board, witnessed and open.
     tier1 = next(m for m in board["missions"] if m["job_id"] == "synthetic_cone_mission")
     assert tier1["status"] == "open" and tier1["assignment_status"] == "witnessed"
@@ -680,7 +691,9 @@ def test_rebuild_reflects_a_verifier_correction_by_reopening_the_job(desk, submi
     assert rows["ver-fix-1"]["referenced_by"] == []
     assert rows["ver-fix-1"]["credit_roles"] == ["Validation"]
     assert rows["ver-fix-1"]["output_sha256"] is None  # an audit note is not a result payload
-    assert board["counts"]["ledger_records_active"] == 1 and board["counts"]["jobs_completed"] == 2
+    # v0.3.0e: + the Gaia DR4 audit, completed by its pinned overlay (2 -> 3).
+    assert board["counts"]["ledger_records_active"] == 1 and board["counts"]["jobs_completed"] == 3
+    assert board["counts"]["missions_closed_by_ledger"] == 0
 
 
 # ==================================================================== CLI loop

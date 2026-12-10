@@ -23,6 +23,10 @@ Design rules:
   ``fermi-desk queue rebuild`` wrote it. Neither route writes a byte: a read-only server
   answers HTTP 503 when the board was not prebuilt, and a read-write one assembles the
   same document in memory.
+* **Gaia DR4 audit (v0.3.0e).** ``GET /api/radio/gaia-dr4`` serves the read-only summary of
+  the pinned, dual-mirror-verified overlay (``inference.gaia_dr4_summary``), prewarmed at
+  start-up. ``/api/radio/drilldown``, ``/api/compare`` and ``/api/infrared/drilldown`` are
+  unchanged; the completed queue job carries the realized decision as ``linked_evidence``.
 * **JSON-safe.** Non-finite floats (``inf`` / ``nan``) are emitted as ``null``; every
   ``gaia_dr3_source_id`` (and any integer beyond +-(2^53 - 1)) is emitted as a decimal
   string, because JavaScript rounds larger JSON numbers silently (ruling v0.2.1-R4).
@@ -293,6 +297,13 @@ class HealthOut(_Out):
     large_n_control_data_tier: str | None
     large_n_n_controls: int | None
     large_n_false_alarm_3sigma: dict | None
+    # v0.3.0e: the pinned Gaia DR4 astrometric audit overlay (None until a survey pins it).
+    # gaia_dr4_mirror_status is "dual_mirror_verified" or "single_mirror".
+    gaia_dr4_overlay_path: str | None = None
+    gaia_dr4_overlay_sha256: str | None = None
+    gaia_dr4_overlay_data_tier: str | None = None
+    gaia_dr4_decision: str | None = None
+    gaia_dr4_mirror_status: str | None = None
     receipt_schema_version: int
     read_only: bool
     # v0.2.3 public-host contract: the seeds this server answers (None = any valid seed)
@@ -513,8 +524,25 @@ def create_app(
                 "large_n_control_data_tier",
                 "large_n_n_controls",
                 "large_n_false_alarm_3sigma",
+                "gaia_dr4_overlay_path",
+                "gaia_dr4_overlay_sha256",
+                "gaia_dr4_overlay_data_tier",
+                "gaia_dr4_decision",
+                "gaia_dr4_mirror_status",
             )
         )
+        try:  # verified on load: pin, < 5 MB, schema, mirror verification, recomputation
+            gaia = gaia_dr4_cached(sha)
+        except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
+            gaia = {"promoted": False}  # validation (health.validation_failures) says why
+        if gaia["promoted"]:
+            out.update(
+                gaia_dr4_overlay_path=gaia["provenance"]["path"],
+                gaia_dr4_overlay_sha256=gaia["provenance"]["file_sha256"],
+                gaia_dr4_overlay_data_tier=gaia["data_tier"],
+                gaia_dr4_decision=gaia["decision"]["outcome"],
+                gaia_dr4_mirror_status=gaia["mirror_verification"]["status"],
+            )
         try:  # the background field is verified on load (pin, schema, offline recomputation)
             field = background_field.load_background_field(graph)
         except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
@@ -710,6 +738,26 @@ def create_app(
         assert job is not None
         ev = runners.control_fields_evidence(graph, job.parameters)
         return None if ev is None else json_safe(ev)
+
+    @lru_cache(maxsize=2)
+    def gaia_dr4_cached(sha: str) -> dict:
+        """Read-only Gaia DR4 audit summary (v0.3.0e), from the pinned, re-verified overlay.
+
+        Seed-independent and prewarmed: the overlay is parsed and fully re-verified once
+        (pin, < 5 MB, strict schema, mirror verification, offline recomputation), never per
+        request. Every 64-bit Gaia id is the decimal string the overlay stores.
+        """
+        summary = runners.gaia_dr4_audit_summary(graph)
+        if summary is None:
+            return {
+                "promoted": False,
+                "reason": (
+                    "no survey pins a Gaia DR4 overlay "
+                    "(scripts/run_gaia_dr4_bl692_audit.py --fetch, --verify-mirror, then "
+                    "--promote-from; pinning is a reviewed Methods-Lane step)"
+                ),
+            }
+        return json_safe({"promoted": True, **summary})
 
     @lru_cache(maxsize=2)
     def radio_cached(sha: str) -> dict:
@@ -933,6 +981,11 @@ def create_app(
     def radio_drilldown() -> dict:
         return radio_cached(sha())
 
+    @app.get("/api/radio/gaia-dr4")
+    def radio_gaia_dr4() -> dict:
+        """v0.3.0e: the Gaia DR4 astrometric audit of the 692 primaries (read-only)."""
+        return gaia_dr4_cached(sha())
+
     @app.get("/api/infrared/drilldown")
     def infrared_drilldown(seed: Annotated[int, Query(ge=0, le=MAX_SEED)] = 42) -> dict:
         check_seed(seed, f"uv run fermi-desk ir-drilldown --seed {seed}")
@@ -984,6 +1037,16 @@ def create_app(
                     "scope": ev["scope"],
                 },
             }
+        gaia = gaia_dr4_cached(sha())
+        if gaia["promoted"]:
+            # v0.3.0e: the realized decision, control and dual-mirror parity of the completed
+            # Methods-Lane audit; the registered 0-bit prediction above is kept.
+            from fermi_desk.inference.gaia_dr4_summary import queue_evidence
+
+            evidence = {
+                **(evidence or {}),
+                runners.GAIA_DR4_AUDIT_JOB_ID: json_safe(queue_evidence(gaia)),
+            }
         contracts, meta = job_contracts()
         t1 = []
         for r in arch:
@@ -1019,6 +1082,8 @@ def create_app(
                         if r["job_id"] == runners.BACKGROUND_JOB_ID and bg["promoted"]
                         else large_n["commands"]["report"]
                         if r["job_id"] == runners.CONTROL_FIELDS_JOB_ID and large_n is not None
+                        else gaia["commands"]["report"]
+                        if r["job_id"] == runners.GAIA_DR4_AUDIT_JOB_ID and gaia["promoted"]
                         else None,
                     },
                     "linked_evidence": (evidence or {}).get(r["job_id"]),
@@ -1078,12 +1143,19 @@ def create_app(
             finally:
                 s.close()
             git_sha, git_head = runtime_git()
+            gaia = gaia_dr4_cached(sha())
+            artifact_evidence = {}
+            if gaia["promoted"]:
+                from fermi_desk.inference.gaia_dr4_summary import queue_evidence
+
+                artifact_evidence[runners.GAIA_DR4_AUDIT_JOB_ID] = queue_evidence(gaia)
             doc = board_ledger.build_board(
                 snapshot,
                 rows,
                 as_of_commit=git_sha,
                 as_of_head=git_head,
                 generated_at_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                artifact_evidence=artifact_evidence,
             )
             return json_safe({**doc, "source": "live", "queue_consistent": None})
         meta = board_ledger.queue_meta(queue_path)
@@ -1195,6 +1267,8 @@ def create_app(
             lambda: compare(CompareRequest(geometry_mode="finite_disk_3d", seed=warm_seed)),
         ),
         ("radio_drilldown", radio_drilldown),
+        # v0.3.0e: the 4 MB Gaia DR4 overlay is parsed and re-verified once, at start-up.
+        ("gaia_dr4_audit", radio_gaia_dr4),
         ("infrared_drilldown", lambda: infrared_drilldown(warm_seed)),
         ("adversary", lambda: adversary(warm_seed)),
         # v0.2.3b: the queue's linked evidence (Gate #1 bounds, large-N campaign, background

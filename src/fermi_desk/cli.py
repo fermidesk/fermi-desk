@@ -1407,6 +1407,193 @@ def background_field_cmd(
     )
 
 
+def _gaia_row_text(r: dict) -> tuple[str, ...]:
+    """One target row of the Gaia DR4 summary as table cells (ids stay strings)."""
+    return (
+        r["target_name"],
+        r["dr4_source_id"] or "-",
+        f"{r['identity_status']} ({r['resolution_stage'] or '-'})",
+        f"{r['d_old_pc']:.2f} "
+        + ("(DR3)" if r["baseline_dist_source"] == "gaia_dr3_parallax" else "(legacy)"),
+        _fmt(r["d_dr4_pc"], ".2f"),
+        "-"
+        if r["eirp_ratio_dr4_vs_baseline"] is None
+        else f"{r['eirp_ratio_dr4_vs_baseline']:.3f}x",
+        "-" if r["ruwe"] is None else f"{r['ruwe']:.3f} ({r['ruwe_layer']})",
+        str(r["n_nss_rows"]),
+        r["outcome_class"],
+    )
+
+
+@app.command("gaia-dr4-audit")
+def gaia_dr4_audit_cmd(
+    root: Root = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print the summary as JSON (ids stay strings).")
+    ] = False,
+) -> None:
+    """Pinned Gaia DR4 astrometric audit of the 692 BL primaries: decision, parity, shifts.
+
+    Read-only and offline: the overlay is re-verified on load (pin, < 5 MB, strict schema,
+    mirror verification, offline recomputation) and nothing is written.
+    """
+    from fermi_desk.queue import runners
+
+    graph = load_factor_graph(root)
+    try:
+        s = runners.gaia_dr4_audit_summary(graph)
+    except FermiDeskError as exc:
+        _fail(exc)
+    if s is None:
+        console.print(
+            "[yellow]No Gaia DR4 overlay is pinned: no survey sets gaia_dr4_overlay_path "
+            "(scripts/run_gaia_dr4_bl692_audit.py --fetch, --verify-mirror, --promote-from).[/]"
+        )
+        raise typer.Exit(code=1)
+    if json_out:
+        typer.echo(json.dumps(s, indent=2, sort_keys=True, allow_nan=False))
+        return
+    prov, mv, dec, ctl = s["provenance"], s["mirror_verification"], s["decision"], s["controls"]
+    counts, base = s["counts"], s["baselines"]
+    console.rule(
+        f"fermi-desk gaia-dr4-audit | {s['job_id']} | tier={s['data_tier']} | "
+        f"decision={dec['outcome']}"
+    )
+    t = _table("Provenance (reproduced_archive; re-verified offline on load)", ("field", "value"))
+    for k, v in (
+        ("overlay", prov["path"]),
+        ("file sha256 (pinned)", prov["file_sha256"]),
+        ("content_sha256", prov["content_sha256"]),
+        ("code_git_sha", prov["code_git_sha"]),
+        ("rule version", prov["rule_version"]),
+        ("mission spec sha256", prov["mission_spec_sha256"]),
+        ("locked catalog sha256 (unmodified)", prov["bl_692_csv_sha256"]),
+        ("archive query window (UTC)", " .. ".join(prov["query_window_utc"])),
+        ("assembled (UTC)", prov["assembled_at_utc"]),
+        (
+            "query batches / pinned tables",
+            f"{prov['n_query_batches']} / {len(prov['pinned_tables'])}",
+        ),
+        (
+            "mirrors",
+            f"{mv['status']}: primary {mv['primary_mirror']}, verifier "
+            f"{mv['verifier_mirror'] or '-'}",
+        ),
+    ):
+        t.add_row(k, escape(str(v)))
+    if mv["status"] == "dual_mirror_verified":
+        t.add_row(
+            "mirror parity",
+            escape(
+                f"identical over {mv['n_targets_compared']} targets: "
+                f"{mv['n_identity_differences']} identity / {mv['n_astrometry_differences']} "
+                f"astrometry / {mv['n_batch_count_differences']} batch-count differences; "
+                f"report sha256 {mv['report_sha256']}; verified {mv['verified_at_utc']}"
+            ),
+        )
+    console.print(t)
+    ident, dist = counts["identity_status"], counts["dr4_dist_source"]
+    stage = counts["resolution_stage"]
+    t = _table("Counts (exact, from the stored summary)", ("quantity", "value"))
+    for k, v in (
+        (
+            "distinct targets (corrected pointings)",
+            f"{counts['n_distinct_targets']} ({counts['n_pointing_corrected']})",
+        ),
+        ("DR3 ids bridged", counts["n_bridge_dr3_ids"]),
+        (
+            "identity matched / ambiguous / unmatched",
+            f"{ident['matched']} (Stage A {stage['A']}, B {stage['B']}, C {stage['C']}) / "
+            f"{ident['ambiguous_match']} / {ident['unmatched']}",
+        ),
+        (
+            "DR4 distance / legacy fallback",
+            f"{dist['gaia_dr4_inverse_parallax']} (+{counts['n_first_gaia_parallax']} first Gaia "
+            f"parallaxes) / {dist['legacy_fallback']}",
+        ),
+        ("NSS rows / targets", f"{counts['n_nss_rows']} / {counts['n_with_nss_evidence']}"),
+        (
+            "position control",
+            f"{ctl['n_controls_recovered']}/{ctl['n_controls']} (min {ctl['min_controls']}, "
+            f"rate >= {ctl['min_recovery_rate']:g}); passed {ctl['controls_passed']}",
+        ),
+        (
+            "DR3-parallax baseline",
+            f"{base['dr3_parallax']['n_targets']} targets, {base['dr3_parallax']['n_with_dr4_distance']} "
+            f"with DR4 distance: {base['dr3_parallax']['n_major_eirp_shift']} major EIRP shift(s), "
+            f"{base['dr3_parallax']['n_hip1692_class_jump']} HIP 1692-class",
+        ),
+        (
+            "legacy-distance baseline",
+            f"{base['legacy_distance']['n_targets']} targets, "
+            f"{base['legacy_distance']['n_with_dr4_distance']} with DR4 distance: "
+            f"{base['legacy_distance']['n_major_eirp_shift']} major EIRP shift(s), "
+            f"{base['legacy_distance']['n_hip1692_class_jump']} HIP 1692-class",
+        ),
+        (
+            "decision",
+            f"{dec['outcome']} (identities {dec['n_established_identities']} >= "
+            f"{dec['min_established_identities']}; evaluable DR3 baseline "
+            f"{dec['n_evaluable_dr3_baseline']} >= {dec['min_evaluable_dr3_baseline']}; DR3 "
+            f"major shifts {dec['n_major_eirp_shift_dr3_baseline']})",
+        ),
+    ):
+        t.add_row(k, escape(str(v)))
+    console.print(t)
+    mc = s["magnitude_consistency"]
+    console.print(
+        escape(
+            f"  |V - G|: max {_fmt(mc['max_abs_v_minus_g_mag'], '.2f')} mag over "
+            f"{mc['n_with_v_and_g']} of {mc['n_with_dr4_distance']} DR4-distance targets; "
+            f"{mc['n_within_diagnostic_threshold']} within the "
+            f"{mc['diagnostic_threshold_mag']:g} mag display diagnostic (frozen Stage B "
+            f"tolerance {mc['frozen_stage_b_tolerance_mag']:g} mag)"
+        )
+    )
+    cols = (
+        "target",
+        "DR4 source_id",
+        "identity",
+        "d_old [pc]",
+        "d_DR4 [pc]",
+        "EIRP ratio",
+        "RUWE",
+        "NSS",
+        "class",
+    )
+    for title, rows in (
+        (
+            "Major EIRP shifts (ratio >= 2; every one is on the legacy-distance baseline)",
+            s["major_eirp_shifts"],
+        ),
+        ("Pre-registered sentinels (frozen mission spec)", s["sentinels"]),
+        (
+            "Position-control misses (Stage A identity off its J2000 position)",
+            s["diagnostics"]["position_control_misses"],
+        ),
+        ("Core-only or bright-table targets", s["diagnostics"]["core_or_bright_layer_targets"]),
+    ):
+        t = _table(title, cols)
+        for r in rows:
+            t.add_row(*(escape(c) for c in _gaia_row_text(r)))
+        console.print(t)
+        for r in rows:
+            if r["caveat"]:
+                console.print(escape(f"  {r['target_name']}: {r['caveat']}"))
+    for shared in s["diagnostics"]["shared_dr4_source_ids"]:
+        console.print(
+            escape(
+                f"  shared DR4 source_id {shared['dr4_source_id']}: "
+                f"{' / '.join(shared['targets'])} resolve to the same DR4 source"
+            )
+        )
+    console.print(escape(f"  {s['display_flags']['note']}"))
+    for caveat in s["caveats"]:
+        console.print(escape(f"  caveat: {caveat}"))
+    console.print(escape(f"  {s['tier_note']}"))
+    console.print("[green]" + escape(s["statement"]) + "[/]")
+
+
 # ---------------------------------------------------------------------- serve
 @app.command()
 def serve(
@@ -1641,8 +1828,33 @@ def queue_seed(db: DbOpt = None, root: Root = None) -> None:
                     f"(output_sha256 {r['output_sha256']}, code_git_sha {r['code_git_sha']})"
                 )
             )
+    _print_artifact_mission_evidence(graph, store.list_archival())
     console.print(f"Queue: {_rel(store.path, graph.root)} ({len(store.list())} jobs total)")
     store.close()
+
+
+def _print_artifact_mission_evidence(graph, rows: list[dict]) -> None:
+    """The realized evidence of every job completed by a pinned mission artifact (v0.3.0e)."""
+    from fermi_desk.intake.ledger import artifact_mission_evidence
+
+    for job_id, ev in sorted(artifact_mission_evidence(graph, rows).items()):
+        mv, dec = ev["mirror_verification"], ev["decision"]
+        parity = (
+            f"{mv['primary_mirror']} primary, {mv['verifier_mirror']} re-query identical over "
+            f"{mv['n_targets_compared']} targets ({mv['n_identity_differences']} / "
+            f"{mv['n_astrometry_differences']} / {mv['n_batch_count_differences']} differences)"
+            if mv["status"] == "dual_mirror_verified"
+            else f"single mirror {mv['primary_mirror']}"
+        )
+        console.print(
+            "[cyan]  linked evidence[/] "
+            + escape(
+                f"({job_id}): decision {dec['outcome']} (controls passed "
+                f"{dec['controls_passed']}); {mv['status']}: {parity}; registered EIG "
+                f"{ev['registered_expected_eig_bits']:g} bits kept. Report: "
+                f"`{ev['commands']['report']}`"
+            )
+        )
 
 
 @queue_app.command("list")
@@ -1698,6 +1910,7 @@ def queue_list(db: DbOpt = None, root: Root = None) -> None:
                 "N_bg and the published-scope contrast: `uv run fermi-desk background-field`"
             )
         )
+    _print_artifact_mission_evidence(graph, archival)
     t = _table(
         "Tier-0 Compute Queue (ranked by diagnostic priority; EIG = 0 bits by construction)",
         (
@@ -2449,6 +2662,22 @@ def queue_show(
                 ),
                 ("output (once promoted)", f"{fixed.output_path} ({fixed.output_data_tier})"),
             ]
+            if row is not None and row["status"] == "completed" and row["output_sha256"]:
+                from fermi_desk.inference.gaia_dr4_summary import REPORT_COMMAND
+                from fermi_desk.queue import runners
+
+                report = (
+                    f"; report: `{REPORT_COMMAND}`"
+                    if job_id == runners.GAIA_DR4_AUDIT_JOB_ID
+                    else ""
+                )
+                rows.append(
+                    (
+                        "completed by pinned artifact",
+                        f"{row['output_path']} sha256 {row['output_sha256']} (code_git_sha "
+                        f"{row['code_git_sha']}, completed {row['completed_at']}){report}",
+                    )
+                )
         elif mission.tier == "1_archival":
             rows.append(
                 (
@@ -2458,9 +2687,18 @@ def queue_show(
                     "least 30 minutes after the spec reached main",
                 )
             )
+        by_artifact = mission.is_fixed_catalog and row is not None and row["status"] == "completed"
         rows += [
             ("evidence_status", doc["evidence_status"] or "- (no ledger record)"),
-            ("closed by", doc["closed_by_record_id"] or "- (open)"),
+            (
+                "closed by",
+                doc["closed_by_record_id"]
+                or (
+                    "- (no ledger record: completed by its pinned artifact)"
+                    if by_artifact
+                    else "- (open)"
+                ),
+            ),
             ("issue", doc["issue_url"] or f"none recorded; title '{doc['issue_title']}'"),
             ("as_of_commit", as_of_commit),
         ]

@@ -249,11 +249,15 @@ JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
         notes=(
             "Tier-1 Methods-Lane audit of a fixed locked catalog: no cone is drawn, so there "
             "is no witnessed assignment (assignment_status not_applicable), no claim and no "
-            "Data-Lane record. Completed only by a promoted, SHA-256-pinned overlay "
-            "(data/catalogs/bl_692_gaia_dr4_overlay.json), which does not exist yet. "
-            "expected_eig_bits = 0 because no prior over DR3 -> DR4 parallax revisions is "
-            "registered; it is not a forecast that nothing changes. est_cpu_seconds is a "
-            "planning estimate of the rate-limited fetch, not a measured run."
+            "Data-Lane record. Completed only by its promoted, SHA-256-pinned overlay "
+            "(data/catalogs/bl_692_gaia_dr4_overlay.json, pinned in v0.3.0e by "
+            "data/surveys/bl_enriquez_2017_692.yaml): `queue seed` records the overlay's file "
+            "SHA-256 and code_git_sha once the full offline verification passes, and the "
+            "realized decision and dual-mirror parity are served as linked evidence "
+            "(`fermi-desk gaia-dr4-audit`). expected_eig_bits = 0 because no prior over "
+            "DR3 -> DR4 parallax revisions is registered; it is kept as registered, not a "
+            "forecast that nothing changes. est_cpu_seconds is a planning estimate of the "
+            "rate-limited fetch, not a measured run."
         ),
         mission=True,
     ),

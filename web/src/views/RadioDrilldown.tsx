@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { get, type BackgroundFieldBlock, type BeamPair, type PointingCentreAudit, type RadioDrill, type Target } from "../api";
+import { get, type BackgroundFieldBlock, type BeamPair, type GaiaDr4Block, type GaiaDr4Summary, type PointingCentreAudit, type RadioDrill, type Target } from "../api";
 import { BeamRolloff } from "../components/charts/BeamRolloff";
 import { HipWink } from "../components/eggs";
 import { Command, Control, ErrorBox, Hash, HelpPopover, Loading, Panel, TierBadge, useApi } from "../components/ui";
@@ -22,6 +22,7 @@ import {
   utcWindow,
 } from "../lib/background";
 import { decadeTicks, fmtMultiplier, fmtNum, isCleanGitSha } from "../lib/format";
+import { diagnosticRows, keyStats, magnitudeLine, parity, shiftRows, shiftTitle, verdict, type TableRow } from "../lib/gaiaDr4";
 
 const SOURCE_TIER: Record<string, string> = {
   gaia_dr3_parallax: "reproduced_archive",
@@ -55,8 +56,172 @@ export function RadioDrilldown() {
       >
         <Scatter targets={data.targets} fmin={data.f_min_w_m2} />
       </Panel>
+      <GaiaDr4Audit />
       <Pairs pairs={data.beam_sharing_pairs} fwhm={data.beam_fwhm_arcmin} note={data.beam_sharing_interpretation} />
       <BackgroundField block={data.background_field} />
+    </div>
+  );
+}
+
+/**
+ * v0.3.0e (Pilot Mission 3): the Gaia DR4 astrometric audit of the 692 primaries, from the
+ * pinned, dual-mirror-verified overlay (GET /api/radio/gaia-dr4, its own request so the
+ * drill-down above never waits for it). Tier discipline: every value is reproduced_archive
+ * (cyan); the verdict and chips are outcome-neutral; amber marks only a caveat a reader must
+ * see (a high-RUWE source without an NSS solution). Gaia ids are rendered as received strings.
+ */
+function GaiaDr4Audit() {
+  const { data, error, loading } = useApi(() => get<GaiaDr4Block>("/api/radio/gaia-dr4"), []);
+  const title = "Gaia DR4 Astrometric Audit";
+  if (error) {
+    return (
+      <Panel title={title}>
+        <ErrorBox error={error} />
+      </Panel>
+    );
+  }
+  if (loading || !data) return <Loading what="Gaia DR4 astrometric audit" />;
+  if (!data.promoted) {
+    return (
+      <Panel title={`${title} — not promoted`}>
+        <p className="muted">{data.reason}</p>
+      </Panel>
+    );
+  }
+  return <GaiaDr4Section s={data} />;
+}
+
+export function GaiaDr4Section({ s }: { s: GaiaDr4Summary }) {
+  const v = verdict(s);
+  const p = parity(s.mirror_verification);
+  const prov = s.provenance;
+  return (
+    <Panel
+      className="panel-archive"
+      title={`Gaia DR4 Astrometric Audit — ${s.counts.n_distinct_targets} Breakthrough Listen primaries`}
+      aside={
+        <span className="legend">
+          <TierBadge tier={s.data_tier} /> <code className="small">{s.job_id}</code>
+        </span>
+      }
+    >
+      <div className="gaia-verdict" data-gaia="verdict" aria-label="Gaia DR4 audit verdict">
+        <span className="gaia-outcome num" data-outcome={v.outcome}>
+          {v.outcome}
+        </span>
+        <span className={p.ok ? "chip chip-settled" : "chip chip-problem"} data-gaia="parity">
+          <span className="chip-key">mirrors</span>
+          <span className="chip-val">
+            {p.ok ? "✓ " : ""}
+            {p.label}
+          </span>
+        </span>
+        <span className="small num">
+          {p.mirrors} · {p.detail}
+        </span>
+        <HelpPopover
+          label="the Gaia DR4 astrometric audit"
+          title="What the Gaia DR4 audit checks, and what it does not change"
+          tradeoff={
+            `Each of the ${s.counts.n_distinct_targets} targets is matched to its Gaia DR4 source (by its DR3 id, else by position at J2000) and given an ` +
+            `inverse-parallax distance when the parallax has signal-to-noise ≥ ${s.rules["min_parallax_snr"]}. The ratio (d_DR4 / d_baseline)² says how ` +
+            `far a target's minimum detectable EIRP would move. The overlay is non-destructive: no likelihood reads it, so the verified headline ` +
+            `and every committed result are unchanged.`
+          }
+          invariant={
+            `Frozen mission rule ${prov.rule_version}; overlay pinned by SHA-256 and re-verified offline on every load (strict schema, string-only ` +
+            `64-bit ids, mirror verification, recomputation of every derived value). Rulings v0.3.0-M3-R2 / R3 (SPEC.md).`
+          }
+          cli={[s.commands.report, s.commands.validate]}
+        />
+      </div>
+      <p className="statement">
+        {v.headline}. <span className="muted">{v.detail}</span>
+      </p>
+      <div className="gaia-stats">
+        {keyStats(s).map((st) => (
+          <div key={st.key} className="stat-card" data-stat={st.key}>
+            <p className="eyebrow">{st.label}</p>
+            <p className="stat-big num">{st.value}</p>
+            <p className="small muted">{st.sub}</p>
+          </div>
+        ))}
+      </div>
+      <p className="small muted">
+        Overlay <code className="num">{prov.path}</code> · SHA-256 <Hash sha={prov.file_sha256} n={16} /> · content <Hash sha={prov.content_sha256} n={16} /> · built
+        at <Hash sha={prov.code_git_sha} n={12} /> · {prov.n_query_batches} archive batches over {prov.pinned_tables.length} pinned tables ·{" "}
+        <span className="num">{utcWindow(prov.query_window_utc)}</span> · locked catalog <Hash sha={prov.bl_692_csv_sha256} n={12} /> unmodified
+      </p>
+
+      <p className="eyebrow">{shiftTitle(s)}</p>
+      <GaiaTable rows={shiftRows(s)} label="major EIRP shifts" />
+      <p className="small muted">{magnitudeLine(s)}.</p>
+
+      <p className="eyebrow">Sentinel &amp; catalog diagnostics</p>
+      <GaiaTable rows={diagnosticRows(s)} label="sentinel and catalog diagnostics" withTags />
+      <p className="small muted">{s.display_flags.note}</p>
+      <details>
+        <summary>the overlay's own caveats ({s.caveats.length})</summary>
+        <ul className="small">
+          {s.caveats.map((c) => (
+            <li key={c}>{c}</li>
+          ))}
+        </ul>
+      </details>
+      <p className="caveat small">{s.tier_note}</p>
+      <Command text={s.commands.report} />
+    </Panel>
+  );
+}
+
+function GaiaTable({ rows, label, withTags = false }: { rows: TableRow[]; label: string; withTags?: boolean }) {
+  return (
+    <div className="scroll-x">
+      <table className="tbl tbl-compact gaia-tbl" aria-label={label}>
+        <thead>
+          <tr>
+            <th>target</th>
+            {withTags ? <th>why listed</th> : null}
+            <th>Gaia DR4 source_id</th>
+            <th>stage</th>
+            <th className="r">baseline d [pc]</th>
+            <th className="r">DR4 d [pc]</th>
+            <th className="r">EIRP ratio</th>
+            <th className="r">RUWE</th>
+            <th>NSS</th>
+            <th>note</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.key} className={`gaia-tone-${r.tone}`} data-target={r.target}>
+              <td>{r.target}</td>
+              {withTags ? (
+                <td>
+                  {r.tags.map((t) => (
+                    <span key={t} className="gaia-tag">
+                      {t}
+                    </span>
+                  ))}
+                </td>
+              ) : null}
+              <td className="num">{r.dr4Id}</td>
+              <td className="num">{r.stage}</td>
+              <td className="r num">
+                {r.dOld} <span className="muted small">{r.baseline}</span>
+              </td>
+              <td className="r num">{r.dDr4}</td>
+              <td className="r num">
+                {r.ratio}
+                {r.hip1692Class ? <span className="gaia-tag gaia-tag-strong">HIP 1692-class</span> : null}
+              </td>
+              <td className="r num">{r.ruwe}</td>
+              <td className="num small">{r.nss}</td>
+              <td className="gaia-caveat small">{r.note}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

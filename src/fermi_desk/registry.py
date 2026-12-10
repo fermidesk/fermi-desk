@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -43,6 +44,7 @@ from fermi_desk.models.expansion import DISK_PROFILES, FINITE_DISK, ExpansionMod
 from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
     BACKGROUND_SUMMARY_PATH,
+    GAIA_DR4_MIRRORS,
     GAIA_DR4_OVERLAY_MAX_BYTES,
     GAIA_DR4_OVERLAY_PATH,
     POINTING_MERGE_POLICIES,
@@ -2588,11 +2590,83 @@ class GaiaDr4OverlayResult:
     file_sha256: str
     record: GaiaDr4Bl692OverlayFile
     detail: str
+    n_bytes: int = 0
 
 
 def gaia_dr4_mission_spec_sha256(root: Path) -> str:
     """SHA-256 of the frozen spec of the Gaia DR4 audit mission under ``root``."""
     return _gaia_dr4_mission(root).spec_sha256
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def verify_gaia_dr4_mirror_verification(
+    doc: Mapping, rec: GaiaDr4Bl692OverlayFile | GaiaDr4Bl692RehearsalFile
+) -> str | None:
+    """Offline check of an embedded mirror verification (``None`` when none is recorded).
+
+    Fails closed (``ProvenanceError``) unless every one of these holds:
+
+    - ``verifier_mirror`` and ``mirror_verification`` are given together, and the verifier is
+      a pinned mirror other than ``primary_mirror``;
+    - ``identical`` is exactly ``True`` and the identity, astrometry and batch-count
+      difference counts are all zero;
+    - ``n_targets_compared`` equals the overlay's target count (692 for a promoted overlay);
+    - ``report_sha256`` and ``subject_content_sha256`` are lower-case 64-hex digests;
+    - ``subject_content_sha256`` is the content digest of this very document as it stood
+      before the verification was embedded (``verifier_mirror`` and ``mirror_verification``
+      null), so a verification cannot be transplanted from another candidate.
+
+    The verifier's report file itself is not part of the tree; its digest is recorded.
+    """
+    mv, verifier = rec.mirror_verification, rec.verifier_mirror
+    if mv is None and verifier is None:
+        return None
+    if mv is None or verifier is None:
+        raise ProvenanceError("Gaia DR4 overlay: verifier_mirror and mirror_verification differ")
+    if verifier == rec.primary_mirror or verifier not in GAIA_DR4_MIRRORS:
+        raise ProvenanceError(
+            f"Gaia DR4 overlay: verifier mirror {verifier!r} is not an independent pinned mirror "
+            f"(primary {rec.primary_mirror!r})"
+        )
+    diffs = {
+        "n_identity_differences": mv.n_identity_differences,
+        "n_astrometry_differences": mv.n_astrometry_differences,
+        "n_batch_count_differences": mv.n_batch_count_differences,
+    }
+    if mv.identical is not True or any(diffs.values()):
+        raise ProvenanceError(
+            f"Gaia DR4 overlay: the mirror verification is not a clean parity ({diffs}, "
+            f"identical={mv.identical!r})"
+        )
+    if mv.n_targets_compared != rec.n_targets:
+        raise ProvenanceError(
+            f"Gaia DR4 overlay: the mirror verification compared {mv.n_targets_compared} "
+            f"targets, the overlay holds {rec.n_targets}"
+        )
+    for name in ("report_sha256", "subject_content_sha256"):
+        if not _HEX64.match(getattr(mv, name)):
+            raise ProvenanceError(f"Gaia DR4 overlay: mirror_verification.{name} is not 64-hex")
+    before = {
+        key: value
+        for key, value in doc.items()
+        if key not in ("content_sha256", "verifier_mirror", "mirror_verification")
+    }
+    subject = gaia_dr4_audit.canonical_sha256(
+        {**before, "verifier_mirror": None, "mirror_verification": None}
+    )
+    if subject != mv.subject_content_sha256:
+        raise ProvenanceError(
+            "Gaia DR4 overlay: mirror_verification.subject_content_sha256 is not the content "
+            f"digest of this document before verification ({subject[:16]}...)"
+        )
+    return (
+        f"dual-mirror verified: {rec.primary_mirror} primary, {verifier} re-query identical over "
+        f"{mv.n_targets_compared} targets (0 identity / 0 astrometry / 0 batch-count "
+        f"differences), report sha256 {mv.report_sha256[:16]}..., subject bound to this "
+        f"document ({mv.subject_content_sha256[:16]}...), verified {mv.verified_at_utc}"
+    )
 
 
 def verify_gaia_dr4_overlay(
@@ -2664,6 +2738,10 @@ def verify_gaia_dr4_overlay(
             "Gaia DR4 overlay disagrees with its own offline recomputation: "
             + "; ".join(mismatches[:5])
         )
+    # After the content digest is known to be right: the subject binding hashes the same body.
+    mirror = verify_gaia_dr4_mirror_verification(doc, rec) or (
+        f"single mirror ({rec.primary_mirror}): no verification re-query is recorded"
+    )
     summary, decision = recomputed["summary"], recomputed["decision"]
     identity, outcome = summary["identity_status"], summary["outcome_class"]
     base = summary["dr3_parallax_baseline"]
@@ -2678,7 +2756,7 @@ def verify_gaia_dr4_overlay(
         f"{outcome['first_gaia_parallax']}; position control "
         f"{recomputed['controls']['n_controls_recovered']}/{recomputed['controls']['n_controls']}; "
         f"decision {decision['outcome']}; every derived value and content_sha256 recomputed "
-        "from the stored per-target inputs"
+        f"from the stored per-target inputs; {mirror}"
     )
 
 
@@ -2686,8 +2764,10 @@ def load_gaia_dr4_overlay(graph: FactorGraph) -> GaiaDr4OverlayResult | None:
     """Load and fully verify the pinned Gaia DR4 overlay (``None`` if no survey pins one).
 
     Checks: file size < 5 MB; file SHA-256 == survey pin; strict schema
-    (``reproduced_archive``, clean commit, 692 targets, every batch ``ok``); then everything
-    in :func:`verify_gaia_dr4_overlay`.
+    (``reproduced_archive``, clean commit, 692 targets, every batch ``ok``, string-only 64-bit
+    ids, canonical ``"true"`` / ``"false"`` flags); then everything in
+    :func:`verify_gaia_dr4_overlay`, including the embedded mirror verification
+    (:func:`verify_gaia_dr4_mirror_verification`).
     """
     pinned = [s for s in graph.surveys.values() if s.gaia_dr4_overlay_path is not None]
     if not pinned:
@@ -2717,15 +2797,16 @@ def load_gaia_dr4_overlay(graph: FactorGraph) -> GaiaDr4OverlayResult | None:
     detail = verify_gaia_dr4_overlay(
         doc, rec, inputs, mission_spec_sha256=gaia_dr4_mission_spec_sha256(graph.root)
     )
-    return GaiaDr4OverlayResult(survey.id, rel, sha, rec, detail)
+    return GaiaDr4OverlayResult(survey.id, rel, sha, rec, detail, len(raw))
 
 
 def _check_gaia_dr4_overlay_promotion(graph: FactorGraph) -> str:
     """The Gaia DR4 overlay must be absent, or pinned and fully re-verified.
 
-    Unpinned (v0.3.0e-prep) it passes with a note. Once a survey pins it, the SHA-256, the
-    strict schema, the 692-distinct-target check and the offline recomputation are all
-    enforced here. A file at the overlay path that no survey pins is an error.
+    Unpinned (v0.3.0e-prep) it passes with a note. Once a survey pins it (v0.3.0e), the
+    SHA-256, the < 5 MB cap, the strict schema, the 692-distinct-target check, the embedded
+    mirror verification and the offline recomputation are all enforced here. A file at the
+    overlay path that no survey pins is an error.
     """
     pinned = [s for s in graph.surveys.values() if s.gaia_dr4_overlay_path is not None]
     if (graph.root / GAIA_DR4_OVERLAY_PATH).is_file() and not pinned:
@@ -2746,10 +2827,12 @@ def _check_gaia_dr4_overlay_promotion(graph: FactorGraph) -> str:
     result = load_gaia_dr4_overlay(graph)
     assert result is not None
     rec = result.record
+    status = "DUAL-MIRROR VERIFIED" if rec.mirror_verification is not None else "single mirror"
     return (
         f"pinned by {result.survey_id} -> {result.path}: sha256 {result.file_sha256[:16]}..., "
-        f"{rec.data_tier}, git {rec.code_git_sha[:12]}, primary mirror {rec.primary_mirror}"
-        f"{', verified on ' + rec.verifier_mirror if rec.verifier_mirror else ''}; "
+        f"{result.n_bytes:,} bytes (< 5 MB), {rec.data_tier}, git {rec.code_git_sha[:12]}, "
+        f"content_sha256 {rec.content_sha256[:16]}..., primary mirror {rec.primary_mirror}"
+        f"{', verified on ' + rec.verifier_mirror if rec.verifier_mirror else ''} [{status}]; "
         f"{result.detail}"
     )
 

@@ -32,6 +32,9 @@ export function realizedEig(job: Tier1Job): Realized | null {
   const ev = job.linked_evidence;
   if (!ev || job.status !== "completed") return null;
   if ("kind" in ev) {
+    // v0.3.0e: the Gaia DR4 audit claims no bits (no registered prior over DR3 -> DR4
+    // revisions); its evidence is a decision and a mirror parity, not a realized EIG.
+    if (ev.kind !== "background_field_eig") return null;
     const primary = job.eig_details["radio_mode_primary"];
     const row = ev.comparison.find((r) => r.radio_mode === primary) ?? ev.comparison.find((r) => r.physical);
     return row ? { bits: row.realized_eig_bits, basis: `realized, ${row.radio_mode} (${row.label})` } : null;

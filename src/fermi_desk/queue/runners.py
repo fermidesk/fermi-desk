@@ -730,10 +730,49 @@ def gaia_dr4_audit_completion(graph: FactorGraph) -> dict | None:
     }
 
 
+def gaia_dr4_audit_summary(graph: FactorGraph) -> dict | None:
+    """Read-only summary of the pinned Gaia DR4 overlay, or None until it is pinned.
+
+    Loading the overlay re-runs its full verification (pin, < 5 MB, strict schema, 692
+    targets, mirror verification, offline recomputation); the summary only reorganises what
+    it stores (``inference.gaia_dr4_summary``).
+    """
+    from fermi_desk.inference import gaia_dr4_summary
+
+    overlay = load_gaia_dr4_overlay(graph)
+    if overlay is None:
+        return None
+    doc = overlay.record.model_dump(mode="json")
+    return gaia_dr4_summary.audit_summary(
+        doc,
+        survey_id=overlay.survey_id,
+        path=overlay.path,
+        file_sha256=overlay.file_sha256,
+        validation_detail=overlay.detail,
+    )
+
+
+def gaia_dr4_audit_evidence(graph: FactorGraph) -> dict | None:
+    """Realized evidence of the completed Gaia DR4 audit (None until its overlay is pinned).
+
+    The registered prediction (0 bits) is kept, never overwritten: the evidence is the
+    mechanical decision, its control and the dual-mirror parity the overlay records.
+    """
+    from fermi_desk.inference import gaia_dr4_summary
+
+    summary = gaia_dr4_audit_summary(graph)
+    return None if summary is None else gaia_dr4_summary.queue_evidence(summary)
+
+
 ARCHIVAL_COMPLETIONS: dict[str, Callable[[FactorGraph], dict | None]] = {
     BACKGROUND_JOB_ID: background_extension_completion,
     CONTROL_FIELDS_JOB_ID: control_fields_completion,
     GAIA_DR4_AUDIT_JOB_ID: gaia_dr4_audit_completion,
+}
+# Realized evidence of a fixed-catalog mission completed by its pinned artifact (no ledger
+# record closes such a mission): shown on its queue row and on its board mission card.
+ARTIFACT_MISSION_EVIDENCE: dict[str, Callable[[FactorGraph], dict | None]] = {
+    GAIA_DR4_AUDIT_JOB_ID: gaia_dr4_audit_evidence,
 }
 
 

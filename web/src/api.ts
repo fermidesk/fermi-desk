@@ -75,6 +75,12 @@ export interface Health {
     clopper_pearson_95: [number, number];
     nominal_false_alarm: number;
   } | null;
+  /** v0.3.0e: the pinned Gaia DR4 audit overlay (absent/null until a survey pins it). */
+  gaia_dr4_overlay_path?: string | null;
+  gaia_dr4_overlay_sha256?: string | null;
+  gaia_dr4_overlay_data_tier?: string | null;
+  gaia_dr4_decision?: string | null;
+  gaia_dr4_mirror_status?: string | null;
   receipt_schema_version: number;
   read_only: boolean;
   /** v0.2.3 public-host contract: seeds this server answers (null = any valid seed). */
@@ -1314,7 +1320,215 @@ export interface Tier1Job extends JobCore {
   eig_details: Record<string, unknown>;
   archival_script: string | null;
   commands: { claim: string; script: string | null; report?: string | null };
-  linked_evidence: SmallSampleBounds | BackgroundLinkedEvidence | null;
+  linked_evidence: SmallSampleBounds | BackgroundLinkedEvidence | GaiaDr4LinkedEvidence | null;
+}
+
+// ------------------------------------- GET /api/radio/gaia-dr4 (v0.3.0e, Pilot Mission 3)
+/**
+ * A 64-bit Gaia identifier (source_id, solution_id ...). ALWAYS the decimal string the
+ * server sends (ruling v0.2.1-R4): a 19-digit id does not survive a JavaScript number, so it
+ * is rendered as text and never passed through Number(...).
+ */
+export type GaiaId = string;
+
+export interface GaiaDr4Nss {
+  table: string;
+  matched_role: "primary" | "secondary";
+  source_id: GaiaId;
+  solution_id: GaiaId | null;
+  solution_type: string | null;
+  period_days: number | null;
+}
+
+/** One target of the audit as the summary shows it (stored values + rule-derived flags). */
+export interface GaiaDr4Row {
+  target_index: number;
+  target_name: string;
+  sentinel_role: string | null;
+  vmag: number | null;
+  pointing_corrected: boolean;
+  baseline_dist_source: "gaia_dr3_parallax" | "isaacson_2017_vizier";
+  d_old_pc: number;
+  dist_legacy_pc: number | null;
+  catalog_dr3_source_id: GaiaId | null;
+  bridge_dr3_source_id: GaiaId | null;
+  bridge_id_origin: string | null;
+  stage_a_topology: string | null;
+  dr4_id_changed: boolean;
+  identity_status: "matched" | "ambiguous_match" | "unmatched";
+  resolution_stage: "A" | "B" | "C" | null;
+  dr4_source_id: GaiaId | null;
+  layer_source_id: GaiaId | null;
+  bright_source_id: GaiaId | null;
+  dr4_basis: "consolidated" | "core" | "bright" | null;
+  dr4_dist_source: "gaia_dr4_inverse_parallax" | "legacy_fallback";
+  parallax_mas: number | null;
+  parallax_error_mas: number | null;
+  parallax_snr: number | null;
+  d_dr4_pc: number | null;
+  dr4_adopted_dist_pc: number;
+  eirp_ratio_dr4_vs_baseline: number | null;
+  is_major_eirp_shift: boolean;
+  is_hip1692_class_jump: boolean;
+  outcome_class: string;
+  consolidated_differs_from_core: boolean | null;
+  d_dr4_core_pc: number | null;
+  eirp_ratio_core_vs_baseline: number | null;
+  ruwe: number | null;
+  ruwe_layer: string | null;
+  core_ruwe: number | null;
+  consolidated_ruwe: number | null;
+  g_mag: number | null;
+  v_minus_g_mag: number | null;
+  identity_position_separation_arcsec: number | null;
+  identity_position_consistent: boolean | null;
+  n_nss_rows: number;
+  nss: GaiaDr4Nss[];
+  flags: string[];
+  caveat: string | null;
+  /** Sentinel rows only: the frozen spec's role and the overlay's verdict. */
+  role?: string;
+  verdict?: string;
+}
+
+export interface GaiaDr4MirrorVerification {
+  status: "dual_mirror_verified" | "single_mirror" | "differs";
+  primary_mirror: string;
+  verifier_mirror: string | null;
+  identical: boolean | null;
+  report_sha256?: string;
+  subject_content_sha256?: string;
+  verified_at_utc?: string;
+  n_targets_compared?: number;
+  n_identity_differences?: number;
+  n_astrometry_differences?: number;
+  n_batch_count_differences?: number;
+}
+
+export interface GaiaDr4Decision {
+  outcome: "qualified_null" | "qualified_failed_screen" | "inconclusive" | "underpowered";
+  n_established_identities: number;
+  min_established_identities: number;
+  n_evaluable_dr3_baseline: number;
+  min_evaluable_dr3_baseline: number;
+  n_major_eirp_shift_dr3_baseline: number;
+  controls_passed: boolean;
+}
+
+export interface GaiaDr4Controls {
+  n_controls: number;
+  n_controls_recovered: number;
+  recovery_rate: number | null;
+  min_controls: number;
+  min_recovery_rate: number;
+  controls_passed: boolean;
+}
+
+export interface GaiaDr4BaselineSplit {
+  n_targets: number;
+  n_with_dr4_distance: number;
+  n_major_eirp_shift: number;
+  n_hip1692_class_jump: number;
+}
+
+export interface GaiaDr4Summary {
+  schema: string;
+  job_id: string;
+  survey_id: string;
+  data_tier: string;
+  provenance: {
+    path: string;
+    file_sha256: string;
+    content_sha256: string;
+    data_tier: string;
+    code_git_sha: string;
+    rule_version: string;
+    mission_spec_sha256: string;
+    bl_692_csv_sha256: string;
+    isaacson_overlay_sha256: string;
+    cache_manifest_sha256: string;
+    fetched_at_utc: string;
+    assembled_at_utc: string;
+    query_window_utc: string[];
+    reference_epoch: string;
+    n_query_batches: number;
+    pinned_tables: string[];
+    endpoints: Record<string, string>;
+  };
+  mirror_verification: GaiaDr4MirrorVerification;
+  validation_detail: string;
+  decision: GaiaDr4Decision;
+  controls: GaiaDr4Controls;
+  counts: {
+    n_targets: number;
+    n_distinct_targets: number;
+    n_pointing_corrected: number;
+    n_bridge_dr3_ids: number;
+    identity_status: Record<"matched" | "ambiguous_match" | "unmatched", number>;
+    resolution_stage: Record<string, number>;
+    dr4_dist_source: Record<"gaia_dr4_inverse_parallax" | "legacy_fallback", number>;
+    dr4_basis: Record<string, number>;
+    outcome_class: Record<string, number>;
+    n_first_gaia_parallax: number;
+    n_with_nss_evidence: number;
+    n_nss_rows: number;
+    n_core_only: number;
+    n_dr4_id_changed: number;
+    n_shared_dr4_source_ids: number;
+    n_identity_position_inconsistent: number;
+    [key: string]: unknown;
+  };
+  baselines: { dr3_parallax: GaiaDr4BaselineSplit; legacy_distance: GaiaDr4BaselineSplit };
+  rules: Record<string, number>;
+  magnitude_consistency: {
+    n_with_dr4_distance: number;
+    n_with_v_and_g: number;
+    max_abs_v_minus_g_mag: number | null;
+    diagnostic_threshold_mag: number;
+    n_within_diagnostic_threshold: number;
+    frozen_stage_b_tolerance_mag: number;
+    note: string;
+  };
+  major_eirp_shifts: GaiaDr4Row[];
+  sentinels: GaiaDr4Row[];
+  diagnostics: {
+    position_control_misses: GaiaDr4Row[];
+    shared_dr4_source_ids: { dr4_source_id: GaiaId; targets: string[]; rows: GaiaDr4Row[] }[];
+    core_or_bright_layer_targets: GaiaDr4Row[];
+  };
+  display_flags: { ruwe_flag: number; note: string };
+  caveats: string[];
+  statement: string;
+  tier_note: string;
+  commands: { report: string; validate: string };
+}
+
+export type GaiaDr4Block = ({ promoted: true } & GaiaDr4Summary) | { promoted: false; reason: string };
+
+/** v0.3.0e: realized evidence of the completed Gaia DR4 audit (Methods Lane, no ledger record). */
+export interface GaiaDr4LinkedEvidence {
+  kind: "gaia_dr4_astrometric_audit";
+  linked_archival_job: string;
+  artifact_path: string;
+  artifact_sha256: string;
+  artifact_content_sha256: string;
+  artifact_data_tier: string;
+  artifact_code_git_sha: string;
+  assembled_at_utc: string;
+  query_window_utc: string[];
+  decision: GaiaDr4Decision;
+  controls: GaiaDr4Controls;
+  mirror_verification: GaiaDr4MirrorVerification;
+  counts: Record<string, unknown>;
+  baselines: { dr3_parallax: GaiaDr4BaselineSplit; legacy_distance: GaiaDr4BaselineSplit };
+  major_eirp_shifts: Pick<
+    GaiaDr4Row,
+    "target_name" | "dr4_source_id" | "d_old_pc" | "d_dr4_pc" | "eirp_ratio_dr4_vs_baseline" | "is_hip1692_class_jump" | "ruwe" | "n_nss_rows" | "flags"
+  >[];
+  registered_expected_eig_bits: number;
+  statement: string;
+  tier_note: string;
+  commands: { report: string; validate: string };
 }
 
 /** v0.2.1b: realized-vs-predicted EIG linked to the completed background-field job. */
@@ -1383,6 +1597,20 @@ export interface BoardMission extends JobContract {
   status: string;
   n_records: number;
   n_active_records: number;
+  /**
+   * v0.3.0e (optional: an older board lacks them). How the mission was completed: by an
+   * active closing ledger record, or (a fixed-catalog Methods-Lane audit, which has no
+   * ledger record) by its pinned, verified artifact.
+   */
+  completed_by?: "ledger_record" | "pinned_artifact" | null;
+  artifact_completion?: {
+    completed_by: "pinned_artifact";
+    output_path: string | null;
+    output_sha256: string;
+    code_git_sha: string | null;
+    completed_at: string | null;
+  } | null;
+  artifact_evidence?: GaiaDr4LinkedEvidence | null;
 }
 
 export type AuthorRole = "contributor" | "verifier";
@@ -1440,7 +1668,11 @@ export interface LedgerRow {
 
 export interface BoardCounts {
   missions: number;
+  /** Every completed mission (since v0.3.0e: ledger-closed + artifact-completed). */
   missions_completed: number;
+  /** v0.3.0e (optional on older boards, where missions_completed meant exactly this). */
+  missions_closed_by_ledger?: number;
+  missions_completed_by_artifact?: number;
   jobs: number;
   jobs_completed: number;
   ledger_records: number;

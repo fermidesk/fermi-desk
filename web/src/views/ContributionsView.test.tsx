@@ -349,3 +349,88 @@ describe("Contributions & Provenance: board not prebuilt and Hall of Findings", 
     expect(html.match(/class="hall-headline num">computing…</g)).toHaveLength(4);
   });
 });
+
+// ------------------------------------------------------------------ v0.3.0e
+describe("a Methods-Lane audit completed by its pinned artifact", () => {
+  const SHA = "51ff0873e48292e29c87c29f48897a80b7df891302828a2c5c295549fb035fa1";
+  const mv = {
+    status: "dual_mirror_verified" as const,
+    primary_mirror: "aip_gaia_tap",
+    verifier_mirror: "esa_gaia_tap",
+    identical: true,
+    n_targets_compared: 692,
+    n_identity_differences: 0,
+    n_astrometry_differences: 0,
+    n_batch_count_differences: 0,
+  };
+  const split = (n: number, d: number, m: number, h: number) => ({ n_targets: n, n_with_dr4_distance: d, n_major_eirp_shift: m, n_hip1692_class_jump: h });
+  const gaia = mission({
+    job_id: "gaia_dr4_bl692_astrometric_audit",
+    tier: "1_archival",
+    lane: "methods",
+    title: "Gaia DR4 astrometric audit of the 692 Breakthrough Listen primaries",
+    status: "completed",
+    completed_by: "pinned_artifact",
+    closed_by_record_id: null,
+    artifact_completion: {
+      completed_by: "pinned_artifact",
+      output_path: "data/catalogs/bl_692_gaia_dr4_overlay.json",
+      output_sha256: SHA,
+      code_git_sha: "71ac39c5feb5c1bf117e0010a2c59f8ed7a5d03e",
+      completed_at: "2026-12-09T14:45:27Z",
+    },
+    artifact_evidence: {
+      kind: "gaia_dr4_astrometric_audit",
+      linked_archival_job: "gaia_dr4_bl692_astrometric_audit",
+      artifact_path: "data/catalogs/bl_692_gaia_dr4_overlay.json",
+      artifact_sha256: SHA,
+      artifact_content_sha256: "3a3d7ba0e8b7d73de739133cb2c7ceb96a3164be5c74446b9f9bfe14c27a0977",
+      artifact_data_tier: "reproduced_archive",
+      artifact_code_git_sha: "71ac39c5feb5c1bf117e0010a2c59f8ed7a5d03e",
+      assembled_at_utc: "2026-12-09T14:45:27Z",
+      query_window_utc: ["2026-12-03T01:59:22Z", "2026-12-03T19:22:09Z"],
+      decision: {
+        outcome: "qualified_null",
+        n_established_identities: 618,
+        min_established_identities: 554,
+        n_evaluable_dr3_baseline: 475,
+        min_evaluable_dr3_baseline: 414,
+        n_major_eirp_shift_dr3_baseline: 0,
+        controls_passed: true,
+      },
+      controls: { n_controls: 479, n_controls_recovered: 478, recovery_rate: 478 / 479, min_controls: 400, min_recovery_rate: 0.9, controls_passed: true },
+      mirror_verification: mv,
+      counts: {},
+      baselines: { dr3_parallax: split(517, 475, 0, 0), legacy_distance: split(175, 109, 3, 1) },
+      major_eirp_shifts: [],
+      registered_expected_eig_bits: 0,
+      statement: "s",
+      tier_note: "t",
+      commands: { report: "uv run fermi-desk gaia-dr4-audit", validate: "uv run fermi-desk validate" },
+    },
+  });
+  const b = board([], {
+    missions: [mission({}), gaia],
+    counts: { missions: 2, missions_completed: 1, missions_closed_by_ledger: 0, missions_completed_by_artifact: 1, jobs: 9, jobs_completed: 3, ledger_records: 0, ledger_records_active: 0 },
+  });
+  const html = renderToStaticMarkup(<ContributionsBoard board={b} openJob={noop} />);
+
+  it("keeps 'closed by the ledger' exact and lists the artifact completion separately", () => {
+    expect(html).toContain('data-stat="missions-closed">0<span');
+    expect(html).toContain('data-stat="missions-by-artifact"');
+    expect(html).toContain("+1 completed by a pinned Methods-Lane artifact");
+    expect(html).toContain('data-mission="gaia_dr4_bl692_astrometric_audit"');
+    expect(html).toContain("data/catalogs/bl_692_gaia_dr4_overlay.json");
+    expect(html).toContain("✓ dual-mirror verified");
+    expect(html).toContain("qualified_null (controls passed, position control 478/479)");
+    expect(html).toContain("legacy-distance baseline 3 of 109 (1 HIP 1692-class)");
+    // The ledger stays empty: the launch state is still shown, and nothing is ranked.
+    expect(html).toContain('data-state="launch-empty"');
+  });
+
+  it("renders nothing extra for an older board without completed_by", () => {
+    const old = renderToStaticMarkup(<ContributionsBoard board={board([])} openJob={noop} />);
+    expect(old).not.toContain("artifact-mission");
+    expect(old).not.toContain("missions-by-artifact");
+  });
+});

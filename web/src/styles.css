@@ -483,3 +483,15 @@ button.door:hover { border-color: var(--accent); }
   .glyph-sweep { transform: none; animation: egg-fade 1.5s ease-out 1 both; }
   .zoo-wrap, .zoo-alien { transition: none; }
 }
+
+/* v0.3.0e: Gaia DR4 astrometric audit (Radio drill-down). reproduced_archive accent (cyan);
+   the verdict is outcome-neutral; amber only for a caveat a reader must see. */
+.gaia-verdict { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; border: 1px solid var(--line); border-left: 3px solid var(--cyan); background: var(--panel-2); border-radius: 8px; padding: 10px 14px; margin-bottom: 10px; }
+.gaia-outcome { font: 700 18px/1.3 var(--mono); letter-spacing: 0.02em; }
+.gaia-stats { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); margin: 10px 0; }
+.gaia-tbl td.gaia-caveat { min-width: 260px; color: var(--muted); }
+.gaia-tbl tr.gaia-tone-binary td.gaia-caveat, .gaia-tbl tr.gaia-tone-miss td.gaia-caveat { color: var(--amber); }
+.gaia-tag { display: inline-block; font: 11px/1.6 var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin: 0 4px 2px 0; color: var(--muted); white-space: nowrap; }
+.gaia-tag-strong { border-color: var(--amber); color: var(--amber); margin-left: 6px; }
+.artifact-mission { border-left: 3px solid var(--line); padding: 4px 10px; margin: 6px 0; }
+.artifact-mission p { margin: 3px 0; }

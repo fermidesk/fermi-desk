@@ -2603,6 +2603,11 @@ def rehearse(
 
 
 # ===================================================================== dry run
+def _file_digest(path: Path) -> str | None:
+    """SHA-256 of a file, or None when it does not exist."""
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
 def _snapshot(root: Path) -> set[str]:
     """Every file under the paths a run could write to (dry-run proof of zero writes)."""
     out: set[str] = set()
@@ -2734,6 +2739,7 @@ def refusal_rehearsal(frozen: Frozen, tables: SyntheticTables) -> list[str]:
 def dry_run(args: argparse.Namespace) -> int:
     root = ROOT
     before = _snapshot(root)
+    overlay_before = _file_digest(root / GAIA_DR4_OVERLAY_PATH)
     print(f"DRY RUN (offline): {JOB_ID}")
     frozen = load_frozen(root)
     inputs = frozen.inputs
@@ -2851,8 +2857,9 @@ def dry_run(args: argparse.Namespace) -> int:
 
     if _snapshot(root) != before:
         raise RunnerError("the dry run changed a file in the repository")
-    if (root / GAIA_DR4_OVERLAY_PATH).exists():
-        raise RunnerError(f"{GAIA_DR4_OVERLAY_PATH} exists: it is not written in v0.3.0e-prep")
+    # v0.3.0e: a promoted overlay may exist (it is locked); a rehearsal never writes it.
+    if _file_digest(root / GAIA_DR4_OVERLAY_PATH) != overlay_before:
+        raise RunnerError(f"the dry run changed {GAIA_DR4_OVERLAY_PATH}")
     print("DRY RUN PASSED: no network request, nothing written to the repository")
     return EXIT_OK
 

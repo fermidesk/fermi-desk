@@ -1284,6 +1284,97 @@ No live query was sent in `v0.3.0e-prep`: the dry run and every test use a seede
 `synthetic_proxy` TAP service that answers the exact frozen ADQL. The live fetch, the mirror
 verification, the promotion and any UI wiring belong to Part B.
 
+**Rulings recorded with Part B (`v0.3.0e`; proposed, pending planning ratification).**
+
+- **`v0.3.0-M3-R2` (bounded retry of a full archive job queue; shipped in `v0.3.0e-prep2`).**
+  Gaia@AIP (Daiquiri) answers HTTP 400 with a body containing `Too many active jobs` when its
+  anonymous asynchronous job queue is full. That one reply is saturation, not a refused
+  query: it is retried under exactly the limits of HTTP 429 / 5xx (at most 2 retries with
+  seeded jitter, at least 1.5 s spacing, and the batch counts toward the 3-failure circuit
+  breaker once retries are exhausted), and every retry is written to the run receipt with
+  `reason: "queue_full"`. Every other non-429 4xx (HTTP 400 with any other body, 401, 403,
+  404, ...) is still refused on the first attempt and never retried. The same hotfix reads
+  a null 64-bit id cell written as the text `0` (Gaia@AIP) as null at the archive boundary
+  only (`archive_optional_id`), treats a `source_id` of `0` with every other column null as
+  a LEFT JOIN miss and refuses it beside populated columns; a stored overlay holds positive
+  decimal-string ids or null, never `0`.
+- **`v0.3.0-M3-R3` (mirror-independent documents; shipped in `v0.3.0e-prep3`).** Three rules
+  make the two mirrors' documents comparable byte for byte:
+  1. *Boolean flags normalized at the archive boundary.* The VOTable `boolean` columns
+     `BOOL_FLAG_COLUMNS` (`unreliable_astrometry`, `in_gaia_source`, `duplicated_source`,
+     `has_epoch_astrometry`: six layer fields) are spelled `T` / `F` by ESA and
+     `true` / `false` by Gaia@AIP. `archive_optional_bool_flag` maps exactly those four
+     spellings (and an empty cell to null) and refuses anything else; it is used on raw
+     archive cells only. A stored overlay accepts only the canonical `"true"` / `"false"`
+     strings (`_BoolFlagText`), never a JSON boolean or `T` / `F`.
+  2. *Total canonical order of NSS rows.* A target's `gaiadr4.nss_*` rows are stored sorted
+     by `NSS_ORDER_FIELDS` (every field of a row, a null before any value), so the order a
+     mirror returns rows in never reaches a record; a record holding them in any other order
+     is refused.
+  3. *Mirror diff over data queries.* `mirror_diff()` compares summed row counts per query
+     over the 11 data queries only and excludes `schema_probe` (a mirror may publish tables
+     the audit never reads: Gaia@AIP served 130 `gaiadr4` tables and ESA 120 on 2026-12-09).
+     The schema check stays fail-closed without it: the probe refuses a run whose mirror lacks
+     a pinned table or column before any science query, and the two documents'
+     `pinned_tables` must be the same list (a mismatch counts as a batch-count difference).
+
+**`v0.3.0e` additions (Pilot Mission 3, Part B; offline; proposed, pending planning
+ratification).** The overlay promoted from the live run is pinned and wired into the desk.
+No archive was queried in Part B.
+
+- *Promoted overlay provenance.* `data/catalogs/bl_692_gaia_dr4_overlay.json`
+  (`reproduced_archive`, 4,165,265 bytes < 5 MB), file SHA-256
+  `51ff0873e48292e29c87c29f48897a80b7df891302828a2c5c295549fb035fa1`, `content_sha256`
+  `3a3d7ba0e8b7d73de739133cb2c7ceb96a3164be5c74446b9f9bfe14c27a0977`, built at commit
+  `71ac39c5feb5c1bf117e0010a2c59f8ed7a5d03e` (`v0.3.0e-prep3`), archive window
+  2026-12-03T01:59:22Z .. 19:22:09Z, 74 query batches. The run's `primary_mirror` is
+  `aip_gaia_tap` and its `verifier_mirror` `esa_gaia_tap` (the frozen spec names
+  `esa_gaia_tap` primary and `aip_gaia_tap` mirror; the schema accepts either pinned mirror
+  as the run's primary and requires the verifier to be the other). Embedded
+  `mirror_verification`: `identical: true` over 692 targets with 0 identity / 0 astrometry
+  / 0 batch-count differences, `report_sha256`
+  `d87561792acbbee451705676621dc94242f3cf52914079d49eccc73e14c7d898`,
+  `subject_content_sha256`
+  `5f05add395065e8a72774f77eacbc7434acebb63f4e78f7d905251a643578d0f`, verified
+  2026-12-09T17:19:17Z. Pinned on `bl_enriquez_2017_692` by `gaia_dr4_overlay_path` /
+  `gaia_dr4_overlay_sha256`; `catalog_path`, `catalog_sha256`, the locked catalog and every
+  likelihood and sensitivity parameter are unchanged, and the canonical `compare` and
+  `ir-drilldown` `results_sha256` are byte-identical.
+- *Mechanical result (frozen rule `gaia-dr4-bl692-audit-v1`): `qualified_null`*, controls
+  passed (position control 478/479). 692 distinct targets (14 corrected pointings in
+  memory), 524 DR3 ids bridged; identity matched 618 (479 Stage A, 139 Stage B) / ambiguous
+  57 / unmatched 17; 584 DR4 inverse-parallax distances (+109 first Gaia parallaxes) / 108
+  legacy fallback; 206 NSS rows across 139 targets. DR3-parallax baseline (517 targets, 475
+  with a DR4 distance): 0 major EIRP shifts, 0 HIP 1692-class. Legacy-distance baseline (175
+  targets, 109 with a DR4 distance): 3 major EIRP shifts, 1 HIP 1692-class. The overlay is
+  still read by no likelihood.
+- *Strict offline verification.* `gaia_dr4_overlay_promotion` now also checks the embedded
+  mirror verification (`registry.verify_gaia_dr4_mirror_verification`), failing closed on:
+  half a verification, a verifier equal to the primary or not a pinned mirror,
+  `identical != true`, any non-zero difference count, `n_targets_compared` not the overlay's
+  target count (692), a `report_sha256` or `subject_content_sha256` that is not 64-hex, and a
+  `subject_content_sha256` that is not the content digest of this very document with
+  `verifier_mirror` / `mirror_verification` null (a verification cannot be transplanted from
+  another candidate). The schema adds the `n_targets_compared` check for a promoted overlay.
+- *Queue and board.* `queue seed` completes `gaia_dr4_bl692_astrometric_audit` from the
+  verified overlay (non-destructive; `output_sha256` = the file SHA-256, `code_git_sha` =
+  the building commit, no seed); the registered `expected_eig_bits = 0` is kept. The realized
+  decision, control and mirror parity are served as the job's `linked_evidence` on
+  `/api/queue` (`kind: gaia_dr4_astrometric_audit`) and `commands.report` names
+  `fermi-desk gaia-dr4-audit`; `commands.script` still offers `--dry-run` only. A fixed-catalog
+  mission has no ledger record by construction, so its board card is completed by its queue
+  row (`completed_by: "pinned_artifact"`, `artifact_completion`, `artifact_evidence`); counts
+  add `missions_closed_by_ledger` and `missions_completed_by_artifact`, and
+  `missions_completed` is their sum.
+- *Read-only surfaces.* `inference/gaia_dr4_summary.py` (pure; no target named in code)
+  reorganizes the verified overlay; `GET /api/radio/gaia-dr4` serves it (prewarmed) and
+  `fermi-desk gaia-dr4-audit [--json]` prints it; `/api/health` adds the overlay path,
+  SHA-256, tier, decision and mirror status. Two display diagnostics are labelled as such and
+  change no stored value: RUWE > 1.4 (with no NSS solution it raises a mandatory high-RUWE
+  binary caveat) and the |V - G| spread over the DR4-distance targets (max 2.07 mag; the
+  frozen Stage B tolerance is 4 mag). `/api/compare`, `/api/infrared/drilldown` and
+  `/api/radio/drilldown` payloads are unchanged.
+
 ---
 
 ## 5. Three-Vertical Roadmap & Launch Gate

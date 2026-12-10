@@ -35,6 +35,7 @@ import {
   type HallEntry,
   type LedgerFilter,
 } from "../lib/contributions";
+import { evidenceLine, parity } from "../lib/gaiaDr4";
 
 // The Hall's numbers come from the same seed-42 payloads the other tabs use (and that a
 // read-only host answers from its start-up caches).
@@ -87,6 +88,7 @@ export function ContributionsBoard({ board, openJob, initialFilter = "all" }: { 
   return (
     <>
       <BoardProvenance board={board} />
+      <ArtifactCompletions missions={board.missions} />
       {board.ledger.length === 0 ? (
         <LaunchEmptyState mission={board.missions.find((m) => m.job_id === ONBOARDING_MISSION_ID) ?? null} openJob={openJob} />
       ) : (
@@ -98,7 +100,11 @@ export function ContributionsBoard({ board, openJob, initialFilter = "all" }: { 
 
 export function BoardProvenance({ board }: { board: Board }) {
   const c = board.counts;
-  const closed = board.missions.filter((m) => m.status === "completed");
+  // v0.3.0e: a fixed-catalog Methods-Lane audit is completed by its pinned artifact, never by
+  // the ledger; it is listed below, not under "closed by the ledger". An older board has no
+  // completed_by and only ledger closings.
+  const closed = board.missions.filter((m) => m.status === "completed" && (m.completed_by ?? "ledger_record") === "ledger_record");
+  const byLedger = c.missions_closed_by_ledger ?? c.missions_completed;
   const cleanCommit = hexOrNull(board.as_of_commit) !== null;
   return (
     <section className="board-prov" aria-label="board provenance" data-board-source={board.source}>
@@ -130,16 +136,64 @@ export function BoardProvenance({ board }: { board: Board }) {
       <div className="board-stat">
         <p className="eyebrow">Missions closed by the ledger</p>
         <p className="board-big num" data-stat="missions-closed">
-          {c.missions_completed}
+          {byLedger}
           <span className="tele-unit"> of {c.missions} registered</span>
         </p>
         <p className="small muted">
           {closed.length > 0
             ? closed.map((m) => `${m.job_id}${m.closed_by_record_id ? ` (record ${m.closed_by_record_id})` : ""}`).join(" · ")
             : "only an active qualified null with passing controls closes a mission"}
+          {c.missions_completed_by_artifact ? (
+            <span data-stat="missions-by-artifact">
+              {" "}
+              · +{c.missions_completed_by_artifact} completed by a pinned Methods-Lane artifact (below)
+            </span>
+          ) : null}
         </p>
       </div>
     </section>
+  );
+}
+
+/**
+ * v0.3.0e: missions completed by a pinned, verified artifact instead of a ledger record (a
+ * fixed-catalog Methods-Lane audit: nothing is drawn or claimed, a maintainer runs the
+ * opt-in script). Shown beside the ledger, never inside it, and never ranked.
+ */
+export function ArtifactCompletions({ missions }: { missions: readonly BoardMission[] }) {
+  const done = missions.filter((m) => m.completed_by === "pinned_artifact" && m.artifact_completion);
+  if (!done.length) return null;
+  return (
+    <Panel title="Methods-Lane audits completed by a pinned artifact" aside={<span className="small muted">no ledger record by construction · not ranked</span>}>
+      {done.map((m) => {
+        const a = m.artifact_completion!;
+        const ev = m.artifact_evidence ?? null;
+        const p = ev ? parity(ev.mirror_verification) : null;
+        return (
+          <article key={m.job_id} className="artifact-mission" data-mission={m.job_id}>
+            <p>
+              <code>{m.job_id}</code> <LaneBadge lane={m.lane} /> {ev ? <TierBadge tier={ev.artifact_data_tier} /> : null}{" "}
+              {p ? (
+                <span className={p.ok ? "chip chip-settled" : "chip chip-problem"}>
+                  <span className="chip-key">mirrors</span>
+                  <span className="chip-val">
+                    {p.ok ? "✓ " : ""}
+                    {p.label}
+                  </span>
+                </span>
+              ) : null}
+            </p>
+            <p className="small">{m.title}</p>
+            <p className="small num">
+              artifact <code>{a.output_path}</code> <HashCopy label="output_sha256" sha={a.output_sha256} />{" "}
+              {a.code_git_sha ? <HashCopy label="code_git_sha" sha={a.code_git_sha} /> : null}
+            </p>
+            {ev ? <p className="small num">{evidenceLine(ev)}</p> : <p className="small muted">evidence not served by this board</p>}
+            {ev ? <p className="small muted">{p?.detail}</p> : null}
+          </article>
+        );
+      })}
+    </Panel>
   );
 }
 

@@ -99,6 +99,31 @@ ID_KEYS = frozenset(
     }
 )
 SID = "9100000000000000001"  # 19 digits: not representable in float64
+# v0.3.0e: the promoted, dual-mirror-verified overlay pinned by SURVEY_YAML (locked bytes).
+PINNED_OVERLAY_SHA256 = "51ff0873e48292e29c87c29f48897a80b7df891302828a2c5c295549fb035fa1"
+PINNED_CONTENT_SHA256 = "3a3d7ba0e8b7d73de739133cb2c7ceb96a3164be5c74446b9f9bfe14c27a0977"
+PINNED_REPORT_SHA256 = "d87561792acbbee451705676621dc94242f3cf52914079d49eccc73e14c7d898"
+PINNED_SUBJECT_SHA256 = "5f05add395065e8a72774f77eacbc7434acebb63f4e78f7d905251a643578d0f"
+PINNED_CODE_GIT_SHA = "71ac39c5feb5c1bf117e0010a2c59f8ed7a5d03e"
+PINNED_OVERLAY_BYTES = 4_165_265
+
+
+def _strip_promotion(root):
+    """The pre-promotion (v0.3.0e-prep) state of a data copy: no overlay, no survey pin."""
+    (root / GAIA_DR4_OVERLAY_PATH).unlink(missing_ok=True)
+    path = root / SURVEY_YAML
+    lines = path.read_text("utf-8").splitlines(keepends=True)
+    path.write_text("".join(line for line in lines if "gaia_dr4_overlay" not in line), "utf-8")
+    return root
+
+
+@pytest.fixture
+def data_copy(data_copy):
+    """This module's promotion tests start from the pre-promotion tree (conftest copy, stripped).
+
+    The real tree is promoted since v0.3.0e; tests of the real tree use ``ROOT`` directly.
+    """
+    return _strip_promotion(data_copy)
 
 
 def _load_script():
@@ -3072,7 +3097,8 @@ def test_dry_run_passes_offline_and_writes_nothing(mod, capsys):
     ):
         assert needle in out, needle
     assert mod._snapshot(ROOT) == before
-    assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
+    # v0.3.0e: the promoted overlay is locked; a rehearsal never touches it.
+    assert _sha(ROOT / GAIA_DR4_OVERLAY_PATH) == PINNED_OVERLAY_SHA256
     assert _live_cache_state() == LIVE_CACHE_BEFORE  # a live cache, if any, is untouched
 
 
@@ -3474,12 +3500,13 @@ def test_a_verification_report_must_be_about_the_candidate_and_must_pass(
 
 
 def test_an_unpinned_tree_validates_and_the_survey_pin_is_checked(data_copy):
-    row = _row(ROOT)
+    # data_copy is the pre-promotion tree (this module's fixture strips the v0.3.0e pin).
+    row = _row(data_copy)
     assert row.ok and row.detail.startswith("not promoted yet - belongs to v0.3.0e Part B")
     assert "692 targets, 14 pointing corrections applied in memory" in row.detail
-    assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
-    assert load_gaia_dr4_overlay(load_factor_graph(ROOT)) is None
-    assert _check_gaia_dr4_overlay_promotion(load_factor_graph(ROOT)) == row.detail
+    assert not (data_copy / GAIA_DR4_OVERLAY_PATH).exists()
+    assert load_gaia_dr4_overlay(load_factor_graph(data_copy)) is None
+    assert _check_gaia_dr4_overlay_promotion(load_factor_graph(data_copy)) == row.detail
     # A pin without its file is an error, and so is half a pin.
     _pin(data_copy, "0" * 64)
     row = _row(data_copy)
@@ -3665,14 +3692,24 @@ def test_the_mission_check_ties_the_spec_to_the_kernel(graph, tmp_path):
     assert "0 pre-registered sentinels" in check(graph, _parse(doc))
 
 
-def test_the_queue_job_is_tier_1_and_never_completed_or_scored_by_fiat(graph):
+def test_the_queue_job_is_tier_1_and_never_completed_or_scored_by_fiat(graph, data_copy):
     (job,) = [j for j in JOB_DEFINITIONS if j.job_id == JOB]
     assert runners.GAIA_DR4_AUDIT_JOB_ID == audit.JOB_ID == JOB
     assert (job.tier, job.mission) == ("1_archival", True)
     assert job.archival_script == SCRIPT and (ROOT / SCRIPT).is_file()
     assert job.target_module == "fermi_desk.models.gaia_dr4_audit"
     assert job.parameters == {"survey": "bl_enriquez_2017_692", "n_targets": 692}
-    assert runners.ARCHIVAL_COMPLETIONS[JOB](graph) is None  # no pinned overlay: still open
+    assert "which does not exist yet" not in job.notes
+    # Without a pinned overlay the job stays open; with it (v0.3.0e), it is completed only
+    # by the verified artifact: its file digest and the commit that built it.
+    assert runners.ARCHIVAL_COMPLETIONS[JOB](load_factor_graph(data_copy)) is None
+    assert runners.ARCHIVAL_COMPLETIONS[JOB](graph) == {
+        "output_sha256": PINNED_OVERLAY_SHA256,
+        "output_path": GAIA_DR4_OVERLAY_PATH,
+        "code_git_sha": PINNED_CODE_GIT_SHA,
+        "completed_at": "2026-12-09T14:45:27Z",
+        "rng_seed": None,
+    }
     forecast = runners.ARCHIVAL_EIG[JOB](graph, dict(job.parameters))
     assert forecast.bits == 0.0 and forecast.prior == {"type": "none"}
     assert "no expected information is claimed" in forecast.basis
@@ -3760,10 +3797,31 @@ def test_api_queue_and_board_serve_the_methods_lane_mission(tmp_path):
     assert job["assignment_status"] == "not_applicable"
     assert job["mission_registered"] is True and job["spec_sha256"] == SPEC_SHA256
     assert job["assignment_sha256"] is None and job["n_assigned_cones"] is None
-    assert job["status"] == "open" and job["output_sha256"] is None
+    # v0.3.0e: completed by the pinned, dual-mirror-verified overlay; no ledger record.
+    assert job["status"] == "completed" and job["output_sha256"] == PINNED_OVERLAY_SHA256
+    assert job["code_git_sha"] == PINNED_CODE_GIT_SHA and job["rng_seed"] is None
+    assert job["evidence_status"] is None and job["closed_by_record_id"] is None
     assert job["archival_script"] == SCRIPT
     assert job["commands"]["script"] == f"uv run python {SCRIPT} --dry-run"  # offline mode only
+    assert job["commands"]["report"] == "uv run fermi-desk gaia-dr4-audit"
     assert "--fetch" not in json.dumps(job) and "--promote" not in json.dumps(job)
+    ev = job["linked_evidence"]
+    assert ev["kind"] == "gaia_dr4_astrometric_audit" and ev["linked_archival_job"] == JOB
+    assert ev["artifact_sha256"] == PINNED_OVERLAY_SHA256
+    assert ev["artifact_content_sha256"] == PINNED_CONTENT_SHA256
+    assert ev["artifact_data_tier"] == "reproduced_archive"
+    assert ev["decision"]["outcome"] == "qualified_null" and ev["decision"]["controls_passed"]
+    mv = ev["mirror_verification"]
+    assert mv["status"] == "dual_mirror_verified" and mv["identical"] is True
+    assert (mv["primary_mirror"], mv["verifier_mirror"]) == ("aip_gaia_tap", "esa_gaia_tap")
+    assert mv["report_sha256"] == PINNED_REPORT_SHA256 and mv["n_targets_compared"] == 692
+    assert ev["registered_expected_eig_bits"] == 0.0
+    assert [r["target_name"] for r in ev["major_eirp_shifts"]] == [
+        "HIP 30756",
+        "HIP 77349",
+        "HIP 39896",
+    ]
+    assert all(isinstance(r["dr4_source_id"], str) for r in ev["major_eirp_shifts"])
     assert [s["step"] for s in job["cli_steps"]] == ["show"]
     assert job["cli_invocation"] == {
         "step": "show",
@@ -3784,15 +3842,399 @@ def test_api_queue_and_board_serve_the_methods_lane_mission(tmp_path):
     board = client.get("/api/board").json()
     (mission,) = [m for m in board["missions"] if m["job_id"] == JOB]
     assert (mission["lane"], mission["assignment_status"]) == ("methods", "not_applicable")
+    # v0.3.0e: the mission card says how it was completed and carries the same evidence.
+    assert mission["status"] == "completed" and mission["completed_by"] == "pinned_artifact"
+    assert mission["closed_by_record_id"] is None and mission["n_records"] == 0
+    assert mission["artifact_completion"]["output_sha256"] == PINNED_OVERLAY_SHA256
+    assert mission["artifact_evidence"]["decision"]["outcome"] == "qualified_null"
+    assert mission["artifact_evidence"]["mirror_verification"]["status"] == "dual_mirror_verified"
     assert board["counts"]["missions"] == 3 and board["counts"]["jobs"] == 9
+    assert board["counts"]["missions_completed_by_artifact"] == 1
+    assert board["counts"]["missions_completed"] == (
+        board["counts"]["missions_closed_by_ledger"] + 1
+    )
     assert board["ledger"] == [] or all(r["job_id"] != JOB for r in board["ledger"])
+
+
+# ===================================================== v0.3.0e: the promoted overlay
+@pytest.fixture(scope="module")
+def promoted_doc():
+    """The real promoted overlay, parsed (read-only: tests mutate deep copies only)."""
+    return json.loads((ROOT / GAIA_DR4_OVERLAY_PATH).read_bytes())
+
+
+@pytest.fixture(scope="module")
+def promoted_summary(graph):
+    return runners.gaia_dr4_audit_summary(graph)
+
+
+def _promoted_copy(tmp_path):
+    """A writable copy of the promoted tree (the conftest copy without this module's strip)."""
+    import shutil
+
+    shutil.copytree(
+        ROOT / "data", tmp_path / "data", ignore=shutil.ignore_patterns("cache", "fits")
+    )
+    shutil.copy(ROOT / "CITATION.cff", tmp_path / "CITATION.cff")
+    return tmp_path
+
+
+def test_the_promoted_overlay_is_pinned_and_dual_mirror_verified_by_validate():
+    row = _row(ROOT)
+    assert row.ok, row.detail
+    for needle in (
+        f"pinned by bl_enriquez_2017_692 -> {GAIA_DR4_OVERLAY_PATH}",
+        PINNED_OVERLAY_SHA256[:16],
+        f"{PINNED_OVERLAY_BYTES:,} bytes (< 5 MB)",
+        "reproduced_archive",
+        f"git {PINNED_CODE_GIT_SHA[:12]}",
+        f"content_sha256 {PINNED_CONTENT_SHA256[:16]}",
+        "primary mirror aip_gaia_tap, verified on esa_gaia_tap [DUAL-MIRROR VERIFIED]",
+        "692 distinct targets (14 corrected pointings), 524 DR3 ids bridged",
+        "identity matched 618 / ambiguous 57 / unmatched 17",
+        "DR4 distance for 584, legacy fallback for 108",
+        "DR3-parallax baseline: 0 major EIRP shift(s), 0 HIP 1692-class",
+        "first Gaia parallax 109",
+        "position control 478/479",
+        "decision qualified_null",
+        "every derived value and content_sha256 recomputed",
+        "dual-mirror verified: aip_gaia_tap primary, esa_gaia_tap re-query identical over 692",
+        f"report sha256 {PINNED_REPORT_SHA256[:16]}",
+        f"subject bound to this document ({PINNED_SUBJECT_SHA256[:16]}",
+    ):
+        assert needle in row.detail, needle
+    loaded = load_gaia_dr4_overlay(load_factor_graph(ROOT))
+    assert loaded.file_sha256 == PINNED_OVERLAY_SHA256 and loaded.n_bytes == PINNED_OVERLAY_BYTES
+    rec = loaded.record
+    assert (rec.content_sha256, rec.code_git_sha) == (PINNED_CONTENT_SHA256, PINNED_CODE_GIT_SHA)
+    assert rec.decision.outcome == "qualified_null" and rec.decision.controls_passed is True
+
+
+def test_the_mirror_verification_subject_is_this_document_before_verification(promoted_doc):
+    body = {
+        k: v
+        for k, v in promoted_doc.items()
+        if k not in ("content_sha256", "verifier_mirror", "mirror_verification")
+    }
+    pre = {**body, "verifier_mirror": None, "mirror_verification": None}
+    assert audit.canonical_sha256(pre) == PINNED_SUBJECT_SHA256
+    assert (
+        audit.canonical_sha256(
+            {
+                **body,
+                **{
+                    "verifier_mirror": promoted_doc["verifier_mirror"],
+                    "mirror_verification": promoted_doc["mirror_verification"],
+                },
+            }
+        )
+        == PINNED_CONTENT_SHA256
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"identical": False, "n_identity_differences": 1}, "never records a failed"),
+        ({"identical": True, "n_astrometry_differences": 2}, "identical disagrees"),
+        ({"n_targets_compared": 691}, "compared 691 targets"),
+        ({"report_sha256": "D" * 64}, "report_sha256"),
+        ({"subject_content_sha256": "not-a-digest"}, "subject_content_sha256"),
+    ],
+)
+def test_a_promoted_overlay_refuses_an_unclean_mirror_verification(promoted_doc, change, match):
+    doc = _copy(promoted_doc)
+    doc["mirror_verification"].update(change)
+    with pytest.raises((ValidationError, FermiDeskError), match=match):
+        GaiaDr4Bl692OverlayFile.model_validate(doc)
+
+
+def test_a_mirror_cannot_verify_itself_and_half_a_verification_is_refused(promoted_doc):
+    doc = _copy(promoted_doc)
+    doc["verifier_mirror"] = doc["primary_mirror"]
+    with pytest.raises((ValidationError, FermiDeskError), match="does not verify itself"):
+        GaiaDr4Bl692OverlayFile.model_validate(doc)
+    doc = _copy(promoted_doc)
+    doc["mirror_verification"] = None
+    with pytest.raises((ValidationError, FermiDeskError), match="given together"):
+        GaiaDr4Bl692OverlayFile.model_validate(doc)
+
+
+def test_the_registry_check_fails_closed_even_on_a_constructed_record(promoted_doc):
+    """Defence in depth: the registry re-checks what the schema already refuses."""
+    from fermi_desk.registry import verify_gaia_dr4_mirror_verification
+
+    rec = GaiaDr4Bl692OverlayFile.model_validate(promoted_doc)
+    detail = verify_gaia_dr4_mirror_verification(promoted_doc, rec)
+    assert detail.startswith("dual-mirror verified: aip_gaia_tap primary, esa_gaia_tap")
+    mv = rec.mirror_verification
+    for bad_mv, match in (
+        (mv.model_copy(update={"n_batch_count_differences": 1}), "not a clean parity"),
+        (mv.model_copy(update={"identical": False}), "not a clean parity"),
+        (mv.model_copy(update={"n_targets_compared": 0}), "compared 0 targets"),
+        (mv.model_copy(update={"report_sha256": "x" * 64}), "report_sha256 is not 64-hex"),
+        (mv.model_copy(update={"subject_content_sha256": "0" * 64}), "before verification"),
+    ):
+        forged = rec.model_copy(update={"mirror_verification": bad_mv})
+        with pytest.raises(ProvenanceError, match=match):
+            verify_gaia_dr4_mirror_verification(promoted_doc, forged)
+    same = rec.model_copy(update={"verifier_mirror": rec.primary_mirror})
+    with pytest.raises(ProvenanceError, match="not an independent pinned mirror"):
+        verify_gaia_dr4_mirror_verification(promoted_doc, same)
+    half = rec.model_copy(update={"mirror_verification": None})
+    with pytest.raises(ProvenanceError, match="differ"):
+        verify_gaia_dr4_mirror_verification(promoted_doc, half)
+
+
+def test_a_transplanted_verification_fails_validate_even_when_resealed_and_repinned(
+    promoted_doc, tmp_path
+):
+    root = _promoted_copy(tmp_path)
+    assert _row(root).ok
+    doc = _copy(promoted_doc)
+    doc["mirror_verification"]["subject_content_sha256"] = "e" * 64  # another candidate's
+    resealed = audit.seal_overlay(doc)
+    target = root / GAIA_DR4_OVERLAY_PATH
+    target.write_bytes(audit.overlay_bytes(resealed))
+    survey = root / SURVEY_YAML
+    survey.write_text(
+        survey.read_text("utf-8").replace(PINNED_OVERLAY_SHA256, _sha(target)), "utf-8"
+    )
+    row = _row(root)
+    assert not row.ok and "subject_content_sha256 is not the content digest" in row.detail
+
+
+def test_the_summary_reports_the_overlay_findings_without_inflating_or_hiding_any(
+    promoted_summary,
+):
+    s = promoted_summary
+    assert s["schema"] == "fermi-desk/v0.3/gaia-dr4-audit-summary/1"
+    assert (s["job_id"], s["survey_id"], s["data_tier"]) == (
+        JOB,
+        "bl_enriquez_2017_692",
+        "reproduced_archive",
+    )
+    prov, mv, c = s["provenance"], s["mirror_verification"], s["counts"]
+    assert (prov["file_sha256"], prov["content_sha256"]) == (
+        PINNED_OVERLAY_SHA256,
+        PINNED_CONTENT_SHA256,
+    )
+    assert mv["status"] == "dual_mirror_verified" and mv["n_targets_compared"] == 692
+    assert (mv["n_identity_differences"], mv["n_astrometry_differences"]) == (0, 0)
+    assert mv["n_batch_count_differences"] == 0
+    assert s["decision"]["outcome"] == "qualified_null"
+    assert (s["controls"]["n_controls_recovered"], s["controls"]["n_controls"]) == (478, 479)
+    assert c["n_distinct_targets"] == 692 and c["n_pointing_corrected"] == 14
+    assert c["n_bridge_dr3_ids"] == 524
+    assert c["identity_status"] == {"matched": 618, "ambiguous_match": 57, "unmatched": 17}
+    assert (c["resolution_stage"]["A"], c["resolution_stage"]["B"]) == (479, 139 + 57)
+    assert c["dr4_dist_source"] == {"gaia_dr4_inverse_parallax": 584, "legacy_fallback": 108}
+    assert c["n_first_gaia_parallax"] == 109
+    assert (c["n_nss_rows"], c["n_with_nss_evidence"]) == (206, 139)
+    assert s["baselines"]["dr3_parallax"] == {
+        "n_targets": 517,
+        "n_with_dr4_distance": 475,
+        "n_major_eirp_shift": 0,
+        "n_hip1692_class_jump": 0,
+    }
+    assert s["baselines"]["legacy_distance"] == {
+        "n_targets": 175,
+        "n_with_dr4_distance": 109,
+        "n_major_eirp_shift": 3,
+        "n_hip1692_class_jump": 1,
+    }
+    mc = s["magnitude_consistency"]
+    assert mc["n_with_dr4_distance"] == mc["n_with_v_and_g"] == 584
+    assert mc["n_within_diagnostic_threshold"] == 584 and mc["max_abs_v_minus_g_mag"] < 3.0
+    assert mc["frozen_stage_b_tolerance_mag"] == 4.0
+
+    shifts = {r["target_name"]: r for r in s["major_eirp_shifts"]}
+    assert list(shifts) == ["HIP 30756", "HIP 77349", "HIP 39896"]  # by EIRP ratio
+    hd = shifts["HIP 30756"]
+    assert hd["dr4_source_id"] == "3375636800495628160" and hd["resolution_stage"] == "B"
+    assert (round(hd["d_old_pc"], 2), round(hd["d_dr4_pc"], 2)) == (18.0, 337.04)
+    assert round(hd["eirp_ratio_dr4_vs_baseline"], 2) == 350.60 and hd["is_hip1692_class_jump"]
+    assert round(hd["ruwe"], 3) == 1.019 and "clean_single_star_fit" in hd["flags"]
+    sb1 = shifts["HIP 77349"]
+    assert sb1["bridge_dr3_source_id"] == "6268621389764361344"
+    assert sb1["dr4_source_id"] == "6268621389766127872" and sb1["stage_a_topology"] == "split"
+    assert (round(sb1["d_dr4_pc"], 2), round(sb1["d_dr4_core_pc"], 2)) == (24.50, 18.82)
+    assert round(sb1["eirp_ratio_dr4_vs_baseline"], 2) == 2.50
+    assert (sb1["ruwe_layer"], round(sb1["ruwe"], 1)) == ("core", 68.5)
+    assert [(n["table"], n["solution_type"]) for n in sb1["nss"]] == [
+        ("gaiadr4.nss_two_body_orbit", "SB1")
+    ]
+    assert round(sb1["nss"][0]["period_days"], 3) == 3.609
+    assert {"nss_solution", "consolidated_differs_from_core", "dr4_id_changed"} <= set(sb1["flags"])
+    gj = shifts["HIP 39896"]
+    assert gj["dr4_source_id"] == "902175202130167936" and gj["n_nss_rows"] == 0
+    assert round(gj["eirp_ratio_dr4_vs_baseline"], 2) == 2.29
+    # The binary caveat is mandatory: a high-RUWE source with no NSS solution is never
+    # presented as a clean single-star distance shift.
+    assert "high_ruwe_without_nss" in gj["flags"] and "clean_single_star_fit" not in gj["flags"]
+    assert "RUWE 73.67" in gj["caveat"] and "not a clean single-star distance shift" in gj["caveat"]
+
+    sentinels = {r["target_name"]: r for r in s["sentinels"]}
+    assert set(sentinels) == set(SENTINEL_ROLES)
+    hip = sentinels["HIP 1692"]
+    assert (round(hip["d_old_pc"], 2), round(hip["d_dr4_pc"], 2)) == (788.71, 791.76)
+    assert round(hip["eirp_ratio_dr4_vs_baseline"], 3) == 1.008 and round(hip["ruwe"], 3) == 1.008
+    assert hip["verdict"] == "dr3_distance_confirmed" and not hip["is_major_eirp_shift"]
+    two = sentinels["HIP 34104"]
+    assert two["dr4_source_id"] == "3046530292874936448" and two["n_nss_rows"] == 2
+    assert round(two["ruwe"], 2) == 23.54 and round(two["d_dr4_pc"], 2) == 15.51
+    assert all(round(n["period_days"]) in (1322, 1323) for n in two["nss"])
+
+    (miss,) = s["diagnostics"]["position_control_misses"]
+    assert miss["target_name"] == "HIP 14669" and miss["dr4_source_id"] == "434690036551517952"
+    assert miss["d_dr4_pc"] is None and miss["d_old_pc"] == 15.4
+    assert round(miss["identity_position_separation_arcsec"], 2) == 5.58
+    assert round(miss["g_mag"], 2) == 17.71 and miss["vmag"] == 10.1
+    (shared,) = s["diagnostics"]["shared_dr4_source_ids"]
+    assert shared["dr4_source_id"] == "4468557611984384512"
+    assert shared["targets"] == ["GJ 702A", "GJ 702B"]
+    assert [r["target_name"] for r in s["diagnostics"]["core_or_bright_layer_targets"]] == [
+        "HIP 36850",
+        "HIP 54061",
+        "HIP 62956",
+        "HIP 72607",
+    ]
+    # Every 64-bit Gaia id in the payload is a decimal string, including the two row keys
+    # this summary adds (the catalog's DR3 id and the id Stage A bridged).
+    ids = list(_walk_ids(s))
+    assert ids and all(isinstance(v, str) and v.isdigit() for _, v in ids if v is not None)
+    rows = [*s["major_eirp_shifts"], *s["sentinels"], *s["diagnostics"]["position_control_misses"]]
+    for r in rows:
+        for key in ("catalog_dr3_source_id", "bridge_dr3_source_id"):
+            assert r[key] is None or (isinstance(r[key], str) and r[key].isdigit()), key
+
+
+def test_the_summary_is_deterministic_and_names_no_target_in_code(graph, promoted_summary):
+    from fermi_desk.inference import gaia_dr4_summary
+
+    again = runners.gaia_dr4_audit_summary(graph)
+    assert again == promoted_summary
+    assert audit.canonical_sha256(again) == audit.canonical_sha256(promoted_summary)
+    source = (ROOT / "src/fermi_desk/inference/gaia_dr4_summary.py").read_text("utf-8")
+    # AGENTS.md law 2: no target is named, not even in display text (the class-jump
+    # threshold is named by its frozen rule key, hip1692_class_eirp_ratio).
+    assert re.search(r"\b(HIP|HD|GJ)\s?\d", source) is None
+    assert gaia_dr4_summary.RUWE_FLAG == 1.4
+    ev = gaia_dr4_summary.queue_evidence(promoted_summary)
+    assert ev["statement"] == promoted_summary["statement"]
+    for needle in (
+        "Decision qualified_null",
+        "matched 618, ambiguous 57, unmatched 17",
+        "584 (+109 first Gaia parallaxes), legacy fallback for 108",
+        "0 major EIRP shift(s) of 475 evaluable",
+        "0 major EIRP shift(s) of 475 evaluable (0 at or above the hip1692_class_eirp_ratio of 10x)",
+        "3 major EIRP shift(s) of 109 (1 at or above the hip1692_class_eirp_ratio of 10x)",
+        "206 NSS rows across 139 targets",
+        "Dual-mirror verified: aip_gaia_tap primary, esa_gaia_tap re-query identical over 692",
+    ):
+        assert needle in ev["statement"], needle
+
+
+def test_api_serves_the_gaia_dr4_summary_with_string_ids_and_keeps_other_routes(tmp_path):
+    app = create_app(ROOT, queue_path=tmp_path / "queue.sqlite", runs_dir=tmp_path / "runs")
+    names = [name for name, _ in app.state.prewarm_targets]
+    assert names.index("gaia_dr4_audit") == names.index("radio_drilldown") + 1
+    client = TestClient(app)
+    reply = client.get("/api/radio/gaia-dr4")
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["promoted"] is True and body["provenance"]["file_sha256"] == PINNED_OVERLAY_SHA256
+    assert body["decision"]["outcome"] == "qualified_null"
+    ids = list(_walk_ids(body))
+    assert len(ids) > 20
+    assert all(isinstance(v, str) and v.isdigit() for _, v in ids if v is not None)
+    # No id key is ever followed by a bare JSON number in the wire text.
+    keys = "|".join(sorted(ID_KEYS | {"catalog_dr3_source_id", "bridge_dr3_source_id"}))
+    assert re.search(rf'"({keys})":\s*-?[0-9]', reply.text) is None
+    health = client.get("/api/health").json()
+    assert health["gaia_dr4_overlay_sha256"] == PINNED_OVERLAY_SHA256
+    assert health["gaia_dr4_overlay_path"] == GAIA_DR4_OVERLAY_PATH
+    assert health["gaia_dr4_overlay_data_tier"] == "reproduced_archive"
+    assert health["gaia_dr4_decision"] == "qualified_null"
+    assert health["gaia_dr4_mirror_status"] == "dual_mirror_verified"
+    assert health["validation_passed"] is True
+
+
+def test_cli_gaia_dr4_audit_reports_read_only_and_as_json(tmp_path):
+    runner = CliRunner()
+    before = _sha(ROOT / GAIA_DR4_OVERLAY_PATH)
+    text = runner.invoke(cli_app, ["gaia-dr4-audit", "--root", str(ROOT)])
+    flat = " ".join(text.output.split())
+    assert text.exit_code == 0, text.output
+    for needle in (
+        "decision=qualified_null",
+        PINNED_OVERLAY_SHA256,
+        "dual_mirror_verified: primary aip_gaia_tap, verifier esa_gaia_tap",
+        "618 (Stage A 479, B 196, C 0) / 57 / 17",
+        "584 (+109 first Gaia parallaxes) / 108",
+        "478/479",
+        "HIP 30756",
+        "3375636800495628160",
+        "High-RUWE binary caveat: RUWE 73.67",
+        "shared DR4 source_id 4468557611984384512: GJ 702A / GJ 702B",
+    ):
+        assert needle in flat, needle
+    as_json = runner.invoke(cli_app, ["gaia-dr4-audit", "--root", str(ROOT), "--json"])
+    assert as_json.exit_code == 0, as_json.output
+    doc = json.loads(as_json.output)
+    assert doc["schema"] == "fermi-desk/v0.3/gaia-dr4-audit-summary/1"
+    assert all(isinstance(v, str) for _, v in _walk_ids(doc) if v is not None)
+    assert _sha(ROOT / GAIA_DR4_OVERLAY_PATH) == before
+    # Unpinned tree: the command says so and exits 1.
+    bare = _strip_promotion(_promoted_copy(tmp_path))
+    missing = runner.invoke(cli_app, ["gaia-dr4-audit", "--root", str(bare)])
+    assert missing.exit_code == 1 and "No Gaia DR4 overlay is pinned" in missing.output
+
+
+def test_queue_seed_completes_the_job_non_destructively_and_keeps_its_prediction(tmp_path):
+    from fermi_desk.queue.store import JobStore
+
+    graph = load_factor_graph(ROOT)
+    db = tmp_path / "queue.sqlite"
+    runner = CliRunner()
+    seeded = runner.invoke(cli_app, ["queue", "seed", "--root", str(ROOT), "--db", str(db)])
+    flat = " ".join(seeded.output.split())
+    assert seeded.exit_code == 0, seeded.output
+    assert f"Completed by promoted artifact: {JOB} -> {GAIA_DR4_OVERLAY_PATH}" in flat
+    assert f"output_sha256 {PINNED_OVERLAY_SHA256}" in flat
+    assert f"linked evidence ({JOB}): decision qualified_null" in flat
+    assert "dual_mirror_verified: aip_gaia_tap primary, esa_gaia_tap re-query identical" in flat
+    store = JobStore(db)
+    try:
+        row = store.get(JOB)
+        assert row["status"] == "completed" and row["output_sha256"] == PINNED_OVERLAY_SHA256
+        assert row["code_git_sha"] == PINNED_CODE_GIT_SHA and row["rng_seed"] is None
+        assert row["output_path"] == GAIA_DR4_OVERLAY_PATH
+        assert row["expected_eig_bits"] == 0.0 and row["utility_bits_per_hour"] == 0.0
+        # Idempotent: a second seed / sync changes nothing about the completed row.
+        store.seed(graph)
+        assert store.sync_archival_completions(graph) == []
+        assert store.get(JOB) == row
+    finally:
+        store.close()
+    shown = runner.invoke(cli_app, ["queue", "show", JOB, "--root", str(ROOT), "--db", str(db)])
+    flat = " ".join(shown.output.split())
+    assert shown.exit_code == 0, shown.output
+    assert "completed by pinned artifact" in flat and PINNED_OVERLAY_SHA256 in flat
+    assert "no ledger record: completed by its pinned artifact" in flat
 
 
 def test_nothing_in_the_repository_was_written_by_these_tests():
     assert _sha(ROOT / audit.LOCKED_CATALOG_PATH) == audit.LOCKED_CATALOG_SHA256
     assert _sha(ROOT / audit.POINTING_OVERLAY_PATH) == audit.POINTING_OVERLAY_SHA256
     assert _sha(ROOT / "data/missions" / JOB / "spec.json") == SPEC_SHA256
-    assert not (ROOT / GAIA_DR4_OVERLAY_PATH).exists()
+    # v0.3.0e: the promoted overlay is locked, byte for byte, and pinned exactly once.
+    overlay = ROOT / GAIA_DR4_OVERLAY_PATH
+    assert _sha(overlay) == PINNED_OVERLAY_SHA256
+    assert overlay.stat().st_size == PINNED_OVERLAY_BYTES < 5 * 1024 * 1024
     # The gitignored caches of a real live run may exist; these tests never touch them.
     assert _live_cache_state() == LIVE_CACHE_BEFORE
-    assert "gaia_dr4_overlay" not in (ROOT / SURVEY_YAML).read_text("utf-8")
+    survey = (ROOT / SURVEY_YAML).read_text("utf-8")
+    assert f'gaia_dr4_overlay_path: "{GAIA_DR4_OVERLAY_PATH}"\n' in survey
+    assert f'gaia_dr4_overlay_sha256: "{PINNED_OVERLAY_SHA256}"\n' in survey
+    assert survey.count("gaia_dr4_overlay_sha256:") == 1

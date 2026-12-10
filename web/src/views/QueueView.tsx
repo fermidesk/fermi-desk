@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ApiError, get, post, type LargeNQueueEvidence, type Queue, type ReplayResult, type RunResult, type RunSummary, type Tier0Job } from "../api";
+import { ApiError, get, post, type GaiaDr4LinkedEvidence, type LargeNQueueEvidence, type Queue, type ReplayResult, type RunResult, type RunSummary, type Tier0Job } from "../api";
+import { evidenceLine, fmtRatio, isGaiaDr4Evidence, parity } from "../lib/gaiaDr4";
 import { BoedScatter } from "../components/charts/BoedScatter";
 import { ContractStrip, HashCopy, hasTypedSteps } from "../components/contract";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
@@ -161,7 +162,9 @@ export function Tier1({ q, focusJob = null }: { q: Queue; focusJob?: string | nu
             <p className="muted small">{j.eig_basis}</p>
             {j.linked_evidence ? (
               <div className="linked">
-                {"kind" in j.linked_evidence ? (
+                {isGaiaDr4Evidence(j.linked_evidence) ? (
+                  <GaiaDr4Evidence ev={j.linked_evidence} />
+                ) : "kind" in j.linked_evidence ? (
                   <>
                     <p className="eyebrow">
                       linked evidence — completed by the promoted artifact <TierBadge tier={j.linked_evidence.summary_data_tier} />{" "}
@@ -192,6 +195,42 @@ export function Tier1({ q, focusJob = null }: { q: Queue; focusJob?: string | nu
         );
       })}
     </Panel>
+  );
+}
+
+/**
+ * v0.3.0e: realized outcome of `gaia_dr4_bl692_astrometric_audit` (Methods Lane). It is
+ * completed by its pinned, dual-mirror-verified overlay, not by a ledger record; the
+ * registered 0-bit prediction is kept and no realized EIG is claimed.
+ */
+export function GaiaDr4Evidence({ ev }: { ev: GaiaDr4LinkedEvidence }) {
+  const p = parity(ev.mirror_verification);
+  return (
+    <div data-evidence="gaia-dr4">
+      <p className="eyebrow">
+        linked evidence — completed by the pinned overlay <TierBadge tier={ev.artifact_data_tier} /> <Hash sha={ev.artifact_sha256} n={16} />{" "}
+        <span className={p.ok ? "chip chip-settled" : "chip chip-problem"}>
+          <span className="chip-key">mirrors</span>
+          <span className="chip-val">
+            {p.ok ? "✓ " : ""}
+            {p.label}
+          </span>
+        </span>
+      </p>
+      <p className="small num">{evidenceLine(ev)}</p>
+      <p className="small num">{p.detail}</p>
+      {ev.major_eirp_shifts.length ? (
+        <p className="small num">
+          Legacy-baseline major shifts:{" "}
+          {ev.major_eirp_shifts
+            .map((r) => `${r.target_name} ${fmtRatio(r.eirp_ratio_dr4_vs_baseline)}${r.flags.includes("high_ruwe_without_nss") ? " (high-RUWE binary caveat)" : ""}`)
+            .join(" · ")}
+        </p>
+      ) : null}
+      <p className="small muted">
+        Registered prediction {fmtNum(ev.registered_expected_eig_bits, 3)} bits kept (no prior over DR3 → DR4 revisions is registered). {ev.tier_note}
+      </p>
+    </div>
   );
 }
 
