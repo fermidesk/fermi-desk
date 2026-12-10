@@ -137,8 +137,8 @@ def test_no_zenodo_json_no_claude_md_no_doi_and_one_pinned_trust_root():
     assert len(read_public_key_file(intake / "trust_root.pub")) == 32
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     assert "doi" not in citation.lower()
-    assert 'version: "0.3.0"' in citation
-    assert 'version = "0.3.0"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "0.3.1"' in citation
+    assert 'version = "0.3.1"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
 
 # ================================================================== pure arithmetic
@@ -862,7 +862,7 @@ def test_validate_fails_on_a_missing_citation_a_doi_or_a_zenodo_json(data_copy):
     text = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     (data_copy / "CITATION.cff").write_text(text + 'doi: "10.5281/zenodo.0000000"\n', "utf-8")
     assert not citation(data_copy).ok and "DOI" in citation(data_copy).detail
-    (data_copy / "CITATION.cff").write_text(text.replace('"0.3.0"', '"0.3.1"'), "utf-8")
+    (data_copy / "CITATION.cff").write_text(text.replace('"0.3.1"', '"0.3.2"'), "utf-8")
     assert not citation(data_copy).ok and "package version" in citation(data_copy).detail
     (data_copy / "CITATION.cff").write_text(text.replace("fermidesk/fermi-desk", "x/y"), "utf-8")
     assert not citation(data_copy).ok

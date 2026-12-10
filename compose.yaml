@@ -20,7 +20,7 @@
 services:
   desk:
     build: .
-    image: fermi-desk:0.3.0
+    image: fermi-desk:0.3.1
     # Default command (Dockerfile):
     #   uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --static-dir web/dist
     # Seeds other than 42 are refused with HTTP 400. To serve more, append e.g.

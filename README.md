@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.0`).
+An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.1`).
 
 Instead of cataloging verbal hypotheses or static Drake Equation sliders, this repository encodes Galactic-scale Fermi resolutions as parameterized probability models over a shared physical registry, evaluates them against SHA-256-locked astronomical catalogs and archive calibrations, audits catalog and geometric assumptions adversarially, and ranks the highest-leverage next archival queries and diagnostic compute sweeps by **Expected Information Gain (bits per hour)** and **diagnostic priority**.
 
@@ -18,6 +18,8 @@ From the interactive desk (starting on the live **Overview** landing view), you 
 - **Mid-IR Drill-Down (`reproduced_archive` + `illustrative_calibration`):** Inspect two live archive experiments on 154 isolated Gaia M dwarfs (77 calibration / 77 withheld), the 252-star `unWISE` fresh-split gate and the 1,248-star large-N false-alarm campaign alongside synthetic Gaussian-PSF brackets, anchored on **Project Hephaistos Candidates D and E** and the Suazo (2024) vs. Zackrisson (2026) contamination-convention flip.
 - **Adversary Feed & Tier-3 Quarantine Shelf:** Automated checks for catalog revisions, duplicate pointings, 2D-vs-3D symmetries, and infinite-disk cutoffs, with unfalsifiable resolutions (*Zoo Hypothesis*, *Dark Forest*) quarantined from empirical scoring and audited for **monoculture fragility**.
 - **Split BOED Action Queue:** Separates **Tier-1 archival queries** ranked by EIG bits/hr (`wise_independent_control_fields`: `1.058 bits` registered, completed in `v0.2.3`; `wlodarczyk_sroka_288k_background_extension`: `0.0145 bits` physical vs. `0.827 bits` flat) from **Tier-0 diagnostic compute sweeps** (`EIG = 0.0 bits`) with deterministic `output_sha256` replay.
+
+Since `v0.3.1` the desk discloses detail progressively: a slim header with a `Provenance` popover, an `Overview` verdict spotlight on a Jeffreys-scale gauge, two-tier `Macro Desk` controls beside a visual stage, `Radio` / `Infrared` sub-tabs, and views loaded as lazy chunks.
 
 ---
 
@@ -108,7 +110,7 @@ uv run fermi-desk queue replay lookback_window_t_sweep # Reproduces output_sha25
 ### Interactive Research Desk (FastAPI + React/TypeScript/Vite, 100% Offline)
 
 ```bash
-cd web && npm ci && npm test && npm run build && cd .. # 408 Vitest tests (26 files) + production bundle -> web/dist
+cd web && npm ci && npm test && npm run build && cd .. # 434 Vitest tests (28 files) + production bundle -> web/dist
 uv run fermi-desk serve                                # [http://127.0.0.1:8000](http://127.0.0.1:8000) (UI at /, API at /api/*, docs at /docs)
 # UI hot-reload dev: run `uv run fermi-desk serve` and, in web/, `npm run dev` (proxies /api)
 uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue Run/Replay return 403 (CLI only)
@@ -116,7 +118,7 @@ uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue 
 
 `serve` fails closed (exit code `2`) on any non-loopback `--host` unless `--read-only` is passed, preventing unauthenticated synchronous compute jobs from being exposed over the network.
 
-### Production Read-Only Serving (Docker, `v0.3.0`)
+### Production Read-Only Serving (Docker, `v0.3.1`)
 
 ```bash
 # The image runs `fermi-desk validate` and `fermi-desk queue rebuild` at build time, then serves as a non-root user
@@ -124,8 +126,8 @@ docker compose build --build-arg GIT_SHA="$(git rev-parse HEAD)" && docker compo
 curl -s http://127.0.0.1:8000/api/health
 
 # Or build and run the image directly (as in the Dockerfile header)
-docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.0 .
-docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.0
+docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.1 .
+docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.1
 
 # The container's command; the same line works without Docker after `fermi-desk queue rebuild` and a web build
 uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --allowed-seeds 42 --static-dir web/dist

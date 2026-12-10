@@ -1528,7 +1528,7 @@ def test_artifact_only_passes_a_valid_bundle_and_writes_nothing(tier, tmp_path, 
     assert doc["qualified_null_controls_passed"] is True
     assert doc["json_guard_policy_sha256"] == P0_JSON_GUARD_POLICY.policy_sha256
     assert doc["protocol_version"] == "fermi-desk/v0.3/p0"
-    assert doc["validator_version"] == "0.3.0"
+    assert doc["validator_version"] == "0.3.1"
     assert doc["total_bytes"] == sum(len(raw) for raw in bundle.files.values())
     for row in doc["sha256_inventory"]:
         assert row["sha256"] == sha256_hex(bundle.files[row["path"]])
