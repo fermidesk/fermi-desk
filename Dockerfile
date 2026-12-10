@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-# Public read-only desk (v0.2.3): fermi-desk serve --read-only --prewarm behind any reverse proxy.
+# Public read-only desk (v0.3.0): fermi-desk serve --read-only --prewarm behind any reverse proxy.
 #
-#   docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.2.3 .
-#   docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.2.3
+#   docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.0 .
+#   docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.0
 #
 # GIT_SHA is the release commit the image was built from. The image has no .git (see
 # .dockerignore), so without it /api/health and every served payload report git_sha

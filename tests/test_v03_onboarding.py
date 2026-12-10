@@ -34,15 +34,16 @@ def test_citation_cff_is_the_single_citation_source_with_no_doi():
     assert doc["title"] == (
         "fermi-desk: Empirical Constraint & Experimental Design Desk for the Fermi Paradox"
     )
-    assert doc["version"] == "0.2.3" == __version__  # no version bump in v0.3.0c
+    assert doc["version"] == "0.3.0" == __version__  # v0.3.0 release bump
     assert doc["license"] == "MIT"
     assert doc["repository-code"] == "https://github.com/fermidesk/fermi-desk"
     assert doc["authors"] == [{"name": "fermi-desk Maintainers"}]
     assert len(doc["message"]) > 40 and len(doc["keywords"]) >= 5
-    assert "doi" not in doc and "identifiers" not in doc and "date-released" not in doc
+    assert "doi" not in doc and "identifiers" not in doc
     assert not re.search(r"10\.\d{4,}/", _read("CITATION.cff"))  # no DOI-shaped string at all
     assert not (ROOT / ".zenodo.json").exists()
-    assert 'version = "0.2.3"' in _read("pyproject.toml")
+    assert doc["date-released"] == "2026-12-10"  # v0.3.0 release date (a quoted CFF date)
+    assert 'version = "0.3.0"' in _read("pyproject.toml")
 
 
 # ========================================================================== AGENTS.md

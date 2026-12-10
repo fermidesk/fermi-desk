@@ -260,7 +260,7 @@ def test_receipt_binds_every_field_of_an_accepted_verification(world):
     receipt, result = world.receipt, world.result
     assert receipt.accepted is True and receipt.errors == []
     assert receipt.schema_version == RECEIPT_SCHEMA_VERSION
-    assert receipt.protocol_version == "fermi-desk/v0.3/p0" and receipt.validator_version == "0.2.3"
+    assert receipt.protocol_version == "fermi-desk/v0.3/p0" and receipt.validator_version == "0.3.0"
     assert (receipt.upstream_repo_id, receipt.upstream_owner_repo) == (REPO_ID, f"{OWNER}/{REPO}")
     assert (receipt.head_repo_id, receipt.pr_number) == (FORK_REPO_ID, PR_NUMBER)
     assert (receipt.base_commit_sha, receipt.head_commit_sha) == (world.base, world.head)

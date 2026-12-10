@@ -87,7 +87,7 @@ def test_health_reports_provenance(client):
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
     assert h["receipt_schema_version"] == 5 and h["git_sha"]
-    assert h["version"] == "0.2.3"  # v0.2.0-R6: one version string everywhere
+    assert h["version"] == "0.3.0"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
     # v0.2.3a: the promoted large-N campaign at the frozen Gate #1 floor, read from the file.
@@ -846,7 +846,7 @@ def test_version_is_synchronised_across_pyproject_package_and_api(client, env):
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     declared = pyproject["project"]["version"]
-    assert declared == "0.2.3"
+    assert declared == "0.3.0"
     assert fermi_desk.__version__ == declared
     assert installed_version("fermi-desk") == declared, "stale install: run `uv sync`"
     assert client.app.version == declared

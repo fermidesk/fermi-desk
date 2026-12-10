@@ -847,13 +847,14 @@ and every live-fetch / promotion script (`scripts/fetch_wlodarczyk_sroka_288k.py
 `scripts/run_wise_fits_gate2.py`, `scripts/run_wise_control_experiment.py`). A clean-commit
 gate can therefore be passed only by a clean live `.git` tree, never by a declaration.
 
-### 4.6 `v0.3.0` Intake, Witness, Mission Registry & Ledger Contract (v0.3.0a / v0.3.0b / v0.3.0c; **proposed, pending planning ratification**)
+### 4.6 `v0.3.0` Intake, Witness, Mission Registry & Ledger Contract (v0.3.0a – v0.3.0e; ratified at the `v0.3.0` release)
 Implements `docs/V0_3_SPEC.md` Sections 2.2, 3, 4.2, 5, 6 and 7 under `src/fermi_desk/intake/`.
 Importing the CLI loads no intake module, and `compare` and `ir-drilldown` load none either:
 their digests are unchanged. Since v0.3.0c `fermi-desk validate` loads the strict intake
 schemas, to verify the mission registry and the ledger (below). Rulings `v0.3.0-P1` to
-`v0.3.0-P7` below are **proposed**; `docs/V0_3_SPEC.md` was brought in line with them in
-v0.3.0c.
+`v0.3.0-P7` and `v0.3.0-M3-R1` to `v0.3.0-M3-R3` below, and the v0.3.0d, `v0.3.0e-prep` and
+`v0.3.0e` additions, were ratified at the `v0.3.0` release (2026-12-10);
+`docs/V0_3_SPEC.md` was brought in line with `v0.3.0-P1` to `v0.3.0-P7` in v0.3.0c.
 
 **Pinned witness (`intake/drand.py`, `intake/witness.py`).** drand quicknet only: chain hash
 `52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971`, scheme
@@ -882,7 +883,7 @@ streaming pre-parser before any parser. The audited P0 limits (file < 5,000,000 
 `3e4c6aaaf3657ceab801a37dd6f337290480ff4483878f8a5689de560a321d5f`. Verdicts and receipts
 carry this digest; a receipt made under another digest cannot be imported.
 
-**Proposed rulings.**
+**Ratified rulings (`v0.3.0`).**
 
 - **`v0.3.0-P1` (orthogonal ledger status).** `LedgerRecord` has no `outcome`. It carries
   `execution_status` (`completed | technical_failure | audit_pending | expired |
@@ -901,7 +902,8 @@ carry this digest; a receipt made under another digest cannot be imported.
   committed on the base commit at `data/missions/<job_id>/spec.json` and
   `data/missions/<job_id>/assignment.json` (the registry root is configurable). A
   self-consistent envelope with its own witness therefore cannot fabricate
-  `server_created_at_utc`. No file exists under `data/missions/` yet (P1).
+  `server_created_at_utc`. No file existed under `data/missions/` when this ruling was made
+  (v0.3.0b); the registry was populated from v0.3.0c (below).
 - **`v0.3.0-P3` (`assignment_id` is not `attempt_id`).** Seed field 3 is `assignment_id`, the
   identity of one sky draw, carried by `WitnessedAssignment`. `attempt_id` names one
   operator's run and lives on `ArtifactManifest`, `LedgerRecord`, the result payload and the
@@ -1164,7 +1166,7 @@ trust root is committed and that Mission 2's assignment is pending describe v0.3
 that commit. The spec bytes (`c3fad9d76514cd9f...`) are unchanged: they are the freeze the
 draw is bound to.
 
-**v0.3.0d additions (proposed; additive, no key removed or renamed).** The job contract
+**v0.3.0d additions (ratified at `v0.3.0`; additive, no key removed or renamed).** The job contract
 (`GET /api/queue` rows, board `jobs` and `missions`) also carries the witnessed draw:
 `assignment_id`, `drand_round` and `n_assigned_cones` (`null` without a registered
 assignment). A registered assignment was re-verified end to end when the registry was loaded,
@@ -1201,7 +1203,7 @@ failed attempts and then sends nothing. Raw replies and FITS cutouts stay in a g
 cache under `data/cache/` with a SHA-256 manifest, bound to one (spec, assignment, role).
 The live modes were not exercised against the archives in v0.3.0d.
 
-**`v0.3.0e-prep` additions (proposed; Pilot Mission 3, Part A; offline only).** Mission
+**`v0.3.0e-prep` additions (ratified at `v0.3.0`; Pilot Mission 3, Part A; offline only).** Mission
 `gaia_dr4_bl692_astrometric_audit` (`data/missions/`, spec SHA-256 `c33e24367b000e45...`)
 asks whether the distances of the 692 Breakthrough Listen primaries survive Gaia DR4. It is
 the first **fixed-catalog** mission: a Tier-1 archival job in the **Methods Lane**.
@@ -1284,8 +1286,21 @@ No live query was sent in `v0.3.0e-prep`: the dry run and every test use a seede
 `synthetic_proxy` TAP service that answers the exact frozen ADQL. The live fetch, the mirror
 verification, the promotion and any UI wiring belong to Part B.
 
-**Rulings recorded with Part B (`v0.3.0e`; proposed, pending planning ratification).**
+**Pilot Mission 3 rulings (`v0.3.0-M3-R1` recorded with Part A, `R2` / `R3` with Part B;
+ratified at `v0.3.0`).**
 
+- **`v0.3.0-M3-R1` (fixed-catalog Methods-Lane audit; shipped in `v0.3.0e-prep`).**
+  `gaia_dr4_bl692_astrometric_audit` is a Tier-1 archival audit of a fixed target list in the
+  Methods Lane, not a witnessed Data-Lane draw. Its output is a non-destructive pinned overlay:
+  `data/catalogs/bl_692_targets.csv` (`c299d61d...`) stays byte-identical and no likelihood
+  reads the overlay. The named targets are pre-registered as data in the frozen `spec.json`
+  (`fixed_catalog.sentinels`, eight with roles), never in `models/` (Law 2). The frozen
+  decision thresholds are 80% coverage (at least 554 of 692 established identities and at
+  least 414 of the 517 Gaia DR3-parallax baselines evaluable) and a known-identity position
+  control of at least 400 Stage A identities with at least 90% of them within 3 arcsec at
+  J2000.0. The job's EIG is registered as `0.0` bits: no prior over DR3 to DR4 parallax
+  revisions exists in the registry, so the 0 is the absence of a registered forecast, not a
+  sky-photon forecast that nothing changes.
 - **`v0.3.0-M3-R2` (bounded retry of a full archive job queue; shipped in `v0.3.0e-prep2`).**
   Gaia@AIP (Daiquiri) answers HTTP 400 with a body containing `Too many active jobs` when its
   anonymous asynchronous job queue is full. That one reply is saturation, not a refused
@@ -1318,19 +1333,22 @@ verification, the promotion and any UI wiring belong to Part B.
      a pinned table or column before any science query, and the two documents'
      `pinned_tables` must be the same list (a mismatch counts as a batch-count difference).
 
-**`v0.3.0e` additions (Pilot Mission 3, Part B; offline; proposed, pending planning
-ratification).** The overlay promoted from the live run is pinned and wired into the desk.
-No archive was queried in Part B.
+**`v0.3.0e` additions (Pilot Mission 3, Part B; offline; ratified at `v0.3.0`).** The
+overlay promoted from the live run is pinned and wired into the desk. No archive was queried
+in Part B.
 
 - *Promoted overlay provenance.* `data/catalogs/bl_692_gaia_dr4_overlay.json`
   (`reproduced_archive`, 4,165,265 bytes < 5 MB), file SHA-256
   `51ff0873e48292e29c87c29f48897a80b7df891302828a2c5c295549fb035fa1`, `content_sha256`
   `3a3d7ba0e8b7d73de739133cb2c7ceb96a3164be5c74446b9f9bfe14c27a0977`, built at commit
   `71ac39c5feb5c1bf117e0010a2c59f8ed7a5d03e` (`v0.3.0e-prep3`), archive window
-  2026-12-03T01:59:22Z .. 19:22:09Z, 74 query batches. The run's `primary_mirror` is
-  `aip_gaia_tap` and its `verifier_mirror` `esa_gaia_tap` (the frozen spec names
-  `esa_gaia_tap` primary and `aip_gaia_tap` mirror; the schema accepts either pinned mirror
-  as the run's primary and requires the verifier to be the other). Embedded
+  2026-12-03T01:59:22Z .. 19:22:09Z, 74 query batches. *Verified mirror-role swap:* the
+  run's `primary_mirror` is `aip_gaia_tap` and its `verifier_mirror` `esa_gaia_tap`, because
+  the ESA Gaia TAP service was under release load on Days 1–2 after the Gaia DR4 release (the
+  frozen spec names `esa_gaia_tap` primary and `aip_gaia_tap` mirror; the schema accepts
+  either pinned mirror as the run's primary and requires the verifier to be the other). The
+  ESA re-query verified the AIP run: `identical: true`, with 0 differences across all 692
+  targets. Embedded
   `mirror_verification`: `identical: true` over 692 targets with 0 identity / 0 astrometry
   / 0 batch-count differences, `report_sha256`
   `d87561792acbbee451705676621dc94242f3cf52914079d49eccc73e14c7d898`,

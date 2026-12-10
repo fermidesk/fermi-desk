@@ -13,7 +13,8 @@ abstract: >-
 type: software
 authors:
   - name: "fermi-desk Maintainers"
-version: "0.2.3"
+version: "0.3.0"
+date-released: "2026-12-10"
 license: MIT
 repository-code: "https://github.com/fermidesk/fermi-desk"
 url: "https://fermidesk.org"
