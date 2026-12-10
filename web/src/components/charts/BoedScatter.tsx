@@ -10,7 +10,7 @@
 import type { Tier1Job } from "../../api";
 import { efficiencyContours, fmtEig, fmtHours, fmtRate, pointSummary, realizedShare, scatterDomains, scatterPoints } from "../../lib/boed";
 import { decadesWithin, logScale, px } from "../../lib/svg";
-import { ChartFigure } from "./common";
+import { ChartFigure, useReadout } from "./common";
 
 const W = 860;
 const M = { l: 70, r: 290, t: 18, b: 46 };
@@ -19,6 +19,7 @@ const LABEL_STEP = 72;
 const tick = (v: number) => (v >= 0.01 && v < 1000 ? String(v) : `1e${Math.round(Math.log10(v))}`);
 
 export function BoedScatter({ jobs }: { jobs: readonly Tier1Job[] }) {
+  const { bind, readout } = useReadout("Hover or Tab to a job for its predicted (and realized) EIG, effort and bits per hour.");
   const points = scatterPoints(jobs);
   if (points.length === 0) return null;
   const d = scatterDomains(points);
@@ -32,6 +33,7 @@ export function BoedScatter({ jobs }: { jobs: readonly Tier1Job[] }) {
       label={`BOED priority scatter of ${points.length} Tier-1 archival jobs: effort in hours against expected information gain in bits`}
       width={W}
       height={H}
+      readout={readout}
       caption={
         <>
           Up and to the left is better: more bits for less effort. Diagonals are lines of equal efficiency (bits per hour), the queue's ranking key.{" "}
@@ -89,7 +91,9 @@ export function BoedScatter({ jobs }: { jobs: readonly Tier1Job[] }) {
         const yReal = p.realized ? sy(p.realized.bits) : null;
         const labelY = M.t + 12 + i * LABEL_STEP;
         return (
-          <g key={p.jobId} data-job={p.jobId} data-status={p.status}>
+          <g key={p.jobId} data-job={p.jobId} data-status={p.status} {...bind(`job-${p.jobId}`, `#${p.rank} ${pointSummary(p)} · illustrative inputs`)}>
+            <circle cx={px(x)} cy={px(yPred)} r={13} className="c-hit" />
+            <rect x={W - M.r + 12} y={labelY - 14} width={M.r - 14} height={60} className="c-hit" />
             {yReal !== null ? <line x1={px(x)} x2={px(x)} y1={px(yPred)} y2={px(yReal)} className="s-illustrative" strokeWidth={1.5} /> : null}
             <circle cx={px(x)} cy={px(yPred)} r={7} className="s-illustrative f-bg" strokeWidth={2} {...(p.completed ? {} : { style: { strokeDasharray: "none" } })}>
               <title>{pointSummary(p)}</title>

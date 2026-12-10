@@ -5,7 +5,7 @@
 // Layout math lives in lib/psf.ts; this file only draws it.
 import { flipHalfDecades, flipVerdict, flipX, fmtLr, fmtLrTick, type BracketPoint, type FlipPair } from "../../lib/psf";
 import { px } from "../../lib/svg";
-import { ChartFigure } from "./common";
+import { ChartFigure, useReadout } from "./common";
 
 const W = 860;
 const X0 = 232;
@@ -44,12 +44,14 @@ export function FlipStrip({ pairs, bracket, numerator, denominator }: { pairs: r
   const bTop = aBottom + 62;
   const bBottom = bTop + Math.max(1, lanes.length) * ROW + 4;
   const H = bracket.length > 0 ? bBottom + 30 : aBottom + 30;
+  const { bind, readout } = useReadout("Hover or Tab to a row or a bracket point for its exact likelihood ratio (all illustrative_calibration).");
   return (
     <ChartFigure
       id="V8-flip"
       label={`Likelihood-ratio flip strip centred at LR = 1: ${pairs.length} contamination-convention pairs and a ${bracket.length}-point calibration bracket`}
       width={W}
       height={H}
+      readout={readout}
       caption={
         <>
           {flipVerdict(pairs, bracket)} Left of the centre line the data favour <code>{denominator}</code>, right of it <code>{numerator}</code>.
@@ -74,7 +76,16 @@ export function FlipStrip({ pairs, bracket, numerator, denominator }: { pairs: r
         const xs = p.suazo !== null ? flipX(p.suazo, halfA, X0, X1) : null;
         const xz = p.zackrisson !== null ? flipX(p.zackrisson, halfA, X0, X1) : null;
         return (
-          <g key={p.label} data-pair={p.label} data-flips={p.flips}>
+          <g
+            key={p.label}
+            data-pair={p.label}
+            data-flips={p.flips}
+            {...bind(
+              `pair-${p.label}`,
+              `${p.label}: Suazo (2024) LR = ${fmtLr(p.suazo)} → Zackrisson (2026) LR = ${fmtLr(p.zackrisson)}${p.flips ? " · flips across LR = 1" : " · same side of LR = 1"} · illustrative_calibration`,
+            )}
+          >
+            <rect x={0} y={y - ROW / 2} width={W} height={ROW} className="c-hit" />
             <text x={X0 - 10} y={y + 4} textAnchor="end">
               {p.label}
             </text>
@@ -121,9 +132,12 @@ export function FlipStrip({ pairs, bracket, numerator, denominator }: { pairs: r
           {bracket.map((b) => {
             const y = bTop + lanes.indexOf(b.completeness) * ROW + ROW / 2;
             return (
-              <circle key={b.id} cx={px(flipX(b.lr, halfB, X0, X1))} cy={y} r={4.5} className="s-illustrative f-bg" strokeWidth={2} data-calibration={b.id}>
-                <title>{`${b.id} · completeness ${b.completeness} · false-positive rate ${b.falsePositiveRate.toExponential(1)} · LR = ${fmtLr(b.lr)}`}</title>
-              </circle>
+              <g key={b.id} {...bind(`cal-${b.id}`, `${b.id} · completeness ${b.completeness} · false-positive rate ${b.falsePositiveRate.toExponential(1)} · LR = ${fmtLr(b.lr)} · illustrative_calibration`)}>
+                <circle cx={px(flipX(b.lr, halfB, X0, X1))} cy={y} r={8} className="c-hit" />
+                <circle cx={px(flipX(b.lr, halfB, X0, X1))} cy={y} r={4.5} className="s-illustrative f-bg" strokeWidth={2} data-calibration={b.id}>
+                  <title>{`${b.id} · completeness ${b.completeness} · false-positive rate ${b.falsePositiveRate.toExponential(1)} · LR = ${fmtLr(b.lr)}`}</title>
+                </circle>
+              </g>
             );
           })}
           <text x={X1 + 10} y={bTop + ROW / 2 + 4} className="tx-illustrative">

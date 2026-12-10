@@ -6,7 +6,7 @@ import type { TierClass } from "../../lib/format";
 import { fmtLog10 } from "../../lib/format";
 import { bfAxisHalfRange, fmtTKyr, lookbackDomainKyr, tScale, tTicksKyr, type SweepSeries } from "../../lib/lookback";
 import { linePath, linearScale, px, steppedTicks } from "../../lib/svg";
-import { ChartFigure, TIER_STROKE, TIER_TEXT } from "./common";
+import { ChartFigure, TIER_STROKE, TIER_TEXT, useReadout } from "./common";
 
 const W = 860;
 const H = 280;
@@ -36,6 +36,7 @@ export function LookbackSweep({
   const yStep = half <= 0.8 ? 0.5 : half <= 3 ? 1 : Math.ceil(half / 3);
   const cut = tValidKyr !== null && tValidKyr >= domain[0] && tValidKyr <= domain[1] ? sx(tValidKyr) : null;
   const anyFinite = all.some((p) => p.finite);
+  const { bind, readout } = useReadout("Hover or Tab to a T node for its fixed-T log10 BF and validity.");
   return (
     <ChartFigure
       id="V6"
@@ -43,6 +44,7 @@ export function LookbackSweep({
       width={W}
       height={H}
       caption={caption}
+      readout={readout}
     >
       {/* Jeffreys null band: anything inside it does not separate the two regimes. */}
       <rect x={M.l} y={px(sy(Math.min(0.5, half)))} width={W - M.r - M.l} height={px(sy(-Math.min(0.5, half)) - sy(Math.min(0.5, half)))} className="band-null" />
@@ -98,9 +100,12 @@ export function LookbackSweep({
             <path d={linePath(pts)} className={TIER_STROKE[tier]} strokeWidth={2} strokeDasharray={DASH[i % DASH.length]} />
             {s.points.map((p) =>
               p.log10Bf === null ? null : (
-                <circle key={p.tKyr} cx={px(sx(p.tKyr))} cy={px(sy(p.log10Bf))} r={p.violated ? 4 : 3.4} className={p.violated ? "node-violated" : "node-ok"}>
-                  <title>{`${s.label} · T = ${fmtTKyr(p.tKyr)} · log10 BF = ${fmtLog10(p.log10Bf, 4)}${p.violated ? " · LOCAL APPROX VIOLATED" : p.finite ? " · finite Galaxy" : ""}`}</title>
-                </circle>
+                <g key={p.tKyr} data-node={p.tKyr} {...bind(`${s.key}-${p.tKyr}`, `${s.label} · T = ${fmtTKyr(p.tKyr)} · log10 BF = ${fmtLog10(p.log10Bf, 5)}${p.violated ? " · LOCAL APPROX VIOLATED" : p.finite ? " · finite Galaxy" : " · within the local limit"}`)}>
+                  <circle cx={px(sx(p.tKyr))} cy={px(sy(p.log10Bf))} r={9} className="c-hit" />
+                  <circle cx={px(sx(p.tKyr))} cy={px(sy(p.log10Bf))} r={p.violated ? 4 : 3.4} className={p.violated ? "node-violated" : "node-ok"}>
+                    <title>{`${s.label} · T = ${fmtTKyr(p.tKyr)} · log10 BF = ${fmtLog10(p.log10Bf, 4)}${p.violated ? " · LOCAL APPROX VIOLATED" : p.finite ? " · finite Galaxy" : ""}`}</title>
+                  </circle>
+                </g>
               ),
             )}
             {last && last.log10Bf !== null ? (

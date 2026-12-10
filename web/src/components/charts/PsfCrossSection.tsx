@@ -2,9 +2,10 @@
 // AllWISE Atlas and unsmoothed unWISE W3 PSFs, each with a neighbour 1 arcsec off-star, to
 // show why Candidate D hides inside the Atlas PSF and why close blends stay unresolved.
 // Math lives in lib/psf.ts; this file only draws it.
-import { CANDIDATE_D_OFFSET_ARCSEC, overlapRows, profileCurve, psfReading, type PsfSource } from "../../lib/psf";
-import { linePath, linearScale, px } from "../../lib/svg";
-import { ChartFigure } from "./common";
+import { useState, type KeyboardEvent, type PointerEvent } from "react";
+import { CANDIDATE_D_OFFSET_ARCSEC, gaussianProfile, overlapRows, profileCurve, psfReading, type PsfSource } from "../../lib/psf";
+import { clamp, linePath, linearScale, px } from "../../lib/svg";
+import { ChartFigure, svgPoint, useReadout } from "./common";
 
 const W = 860;
 const H = 284;
@@ -19,12 +20,37 @@ export function PsfCrossSection({ sources, blendLimitArcsec }: { sources: readon
   const rows = overlapRows(sources, blendLimitArcsec);
   const measured = sources.filter((s) => s.key !== "nominal");
   const nominal = sources.find((s) => s.key === "nominal");
+  const { bind, readout, setActive } = useReadout("Hover the profiles (or Tab to them and use ← →) to read every PSF's height at any offset; hover a legend entry for its width.");
+  // Crosshair: profile heights are recomputed from the same Gaussian that draws each curve.
+  const [x, setX] = useState<number | null>(null);
+  const showX = (v: number | null) => {
+    setX(v);
+    if (v === null) {
+      setActive((a) => (a?.key === "psf-cursor" ? null : a));
+      return;
+    }
+    const heights = sources.map((src) => `${src.key === "nominal" ? "nominal" : src.key === "atlas" ? "Atlas" : "unWISE"} ${src.fwhmArcsec.toFixed(2)}″: ${gaussianProfile(v, src.fwhmArcsec).toFixed(3)}`);
+    setActive({ key: "psf-cursor", text: `offset ${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(1)}″ from the star · normalised W3 profile ${heights.join(" · ")}` });
+  };
+  const onMove = (e: PointerEvent<SVGRectElement>) => {
+    const p = svgPoint(e);
+    if (p) showX(Math.round(clamp(-SPAN + ((p.x - M.l) / (W - M.r - M.l)) * 2 * SPAN, -SPAN, SPAN) * 10) / 10);
+  };
+  const onKey = (e: KeyboardEvent<SVGRectElement>) => {
+    const step = e.shiftKey ? 2 : 0.5;
+    const cur = x ?? CANDIDATE_D_OFFSET_ARCSEC;
+    const next = e.key === "ArrowRight" ? cur + step : e.key === "ArrowLeft" ? cur - step : e.key === "Home" ? 0 : e.key === "End" ? SPAN : null;
+    if (next === null) return;
+    e.preventDefault();
+    showX(Math.round(clamp(next, -SPAN, SPAN) * 10) / 10);
+  };
   return (
     <ChartFigure
       id="V8-psf"
       label={`One-dimensional W3 point-spread-function cross-sections: ${sources.map((s) => `${s.label} ${s.fwhmArcsec.toFixed(2)} arcsec`).join(", ")}`}
       width={W}
       height={H}
+      readout={readout}
       caption={
         <>
           {psfReading(rows, blendLimitArcsec)} Curves are Gaussians with the measured FWHM (cyan, <code>reproduced_archive</code>); dashed curves are
@@ -79,9 +105,43 @@ export function PsfCrossSection({ sources, blendLimitArcsec }: { sources: readon
         </g>
       ))}
 
+      {x !== null ? (
+        <g data-cursor="psf" pointerEvents="none">
+          <line x1={px(sx(x))} x2={px(sx(x))} y1={M.t} y2={H - M.b} className="c-cursor" />
+          {measured.map((s) => (
+            <circle key={s.key} cx={px(sx(x))} cy={px(sy(gaussianProfile(x, s.fwhmArcsec)))} r={4} className="f-archive" stroke="var(--text)" strokeWidth={1.2} />
+          ))}
+        </g>
+      ) : null}
+      <rect
+        x={M.l}
+        y={M.t}
+        width={W - M.r - M.l}
+        height={H - M.b - M.t}
+        className={x !== null ? "c-hit c-hot c-active" : "c-hit c-hot"}
+        tabIndex={0}
+        aria-label="W3 PSF cross-sections: use the left and right arrow keys to move the offset from the star"
+        data-hot="psf-cursor"
+        onPointerMove={onMove}
+        onPointerDown={onMove}
+        // A touch keeps its reading after the finger lifts; a mouse clears it on leaving.
+        onPointerLeave={(e) => e.pointerType !== "touch" && showX(null)}
+        onFocus={() => showX(x ?? CANDIDATE_D_OFFSET_ARCSEC)}
+        onBlur={() => showX(null)}
+        onKeyDown={onKey}
+      />
+
       {/* Direct labels in the right gutter. */}
       {sources.map((s, i) => (
-        <g key={s.key} transform={`translate(${W - M.r + 14}, ${M.t + 14 + i * 46})`}>
+        <g
+          key={s.key}
+          transform={`translate(${W - M.r + 14}, ${M.t + 14 + i * 46})`}
+          {...bind(
+            `src-${s.key}`,
+            `${s.label}: ${s.fwhmArcsec.toFixed(2)}″ FWHM${s.halfmaxArcsec !== null ? ` · ${s.halfmaxArcsec.toFixed(2)}″ direct half-max` : ""} · ${s.tier ?? "reference value, not a measurement"}`,
+          )}
+        >
+          <rect x={-6} y={-16} width={M.r - 14} height={44} className="c-hit" />
           <line x1={0} x2={26} y1={-4} y2={-4} className={s.key === "nominal" ? "s-model" : "s-archive"} strokeWidth={WIDTH[s.key]} strokeDasharray={s.key === "nominal" ? "1 4" : undefined} />
           <text x={32} y={0} className={s.key === "nominal" ? "c-strong" : "tx-archive"} fontWeight={700}>
             {s.fwhmArcsec.toFixed(2)}″ FWHM

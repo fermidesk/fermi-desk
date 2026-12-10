@@ -1,25 +1,40 @@
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import { get, type Health } from "./api";
 import { ObservatoryGlyph } from "./components/eggs";
+import { ProvenancePopover } from "./components/ProvenancePopover";
 import { ReferenceDrawer } from "./components/ReferenceDrawer";
-import { Hash, useApi } from "./components/ui";
-import { isCleanGitSha } from "./lib/format";
-import { AdversaryShelf } from "./views/AdversaryShelf";
-import { ContributionsView } from "./views/ContributionsView";
-import { InfraredDrilldown } from "./views/InfraredDrilldown";
-import { MacroDesk, type View } from "./views/MacroDesk";
+import { Loading, useApi } from "./components/ui";
+import type { View } from "./views/MacroDesk";
 import { Overview } from "./views/Overview";
-import { QueueView } from "./views/QueueView";
-import { RadioDrilldown } from "./views/RadioDrilldown";
 
-const NAV: { id: View; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "macro", label: "Macro Desk" },
-  { id: "radio", label: "Radio" },
-  { id: "infrared", label: "Infrared" },
-  { id: "adversary", label: "Adversary & Quarantine" },
-  { id: "queue", label: "Action Queue" },
-  { id: "contributions", label: "Contributions & Provenance" },
+// Mission Control loads with the page; every other view is its own same-origin chunk, fetched
+// from this server on first visit (no CDN, no outside request), so first paint stays light.
+const MacroDesk = lazy(() => import("./views/MacroDesk").then((m) => ({ default: m.MacroDesk })));
+const RadioDrilldown = lazy(() => import("./views/RadioDrilldown").then((m) => ({ default: m.RadioDrilldown })));
+const InfraredDrilldown = lazy(() => import("./views/InfraredDrilldown").then((m) => ({ default: m.InfraredDrilldown })));
+const AdversaryShelf = lazy(() => import("./views/AdversaryShelf").then((m) => ({ default: m.AdversaryShelf })));
+const QueueView = lazy(() => import("./views/QueueView").then((m) => ({ default: m.QueueView })));
+const ContributionsView = lazy(() => import("./views/ContributionsView").then((m) => ({ default: m.ContributionsView })));
+
+/** The seven views in three scannable clusters (DESIGN.md Sec. 1 law 4). */
+const NAV_GROUPS: { label: string; items: { id: View; label: string; title?: string }[] }[] = [
+  { label: "Mission Control", items: [{ id: "overview", label: "Overview" }] },
+  {
+    label: "Analysis & Data",
+    items: [
+      { id: "macro", label: "Macro Desk" },
+      { id: "radio", label: "Radio" },
+      { id: "infrared", label: "Infrared" },
+    ],
+  },
+  {
+    label: "Audit & Open Work",
+    items: [
+      { id: "adversary", label: "Adversary & Quarantine" },
+      { id: "queue", label: "Action Queue" },
+      { id: "contributions", label: "Contributions", title: "Contributions & Provenance" },
+    ],
+  },
 ];
 
 export function App() {
@@ -40,54 +55,62 @@ export function App() {
   const served = h?.allowed_seeds ?? null;
   return (
     <div className="app">
-      <header className="prov" aria-label="provenance">
+      <header className="prov" aria-label="desk status">
         <div className="brand">
           <ObservatoryGlyph /> Fermi Constraint Desk
         </div>
         <div className="prov-items">
-          <ReferenceDrawer />
-          <span>
-            git{" "}
-            <span className={isCleanGitSha(h?.git_sha) ? "" : "warn"} title={h?.git_head}>
-              <Hash sha={h?.git_sha} />
-            </span>
-          </span>
-          <span className={h ? (h.validation_passed ? "valid-ok" : "valid-bad") : ""}>
+          <span
+            className={h ? (h.validation_passed ? "status-pill valid-ok" : "status-pill valid-bad") : "status-pill muted"}
+            data-pill="validation"
+            title={h ? `fermi-desk validate: ${h.validation_checks_passed} of ${h.validation_checks_total} checks passed${h.validation_failures.length ? ` · failing: ${h.validation_failures.join(", ")}` : ""}` : "validating…"}
+          >
             {h ? `${h.validation_checks_passed}/${h.validation_checks_total} ${h.validation_passed ? "OK" : "FAIL"}` : "validating…"}
           </span>
-          <span>
-            catalog <Hash sha={h?.catalog_sha256} />
-          </span>
-          <span>
-            WISE σ_sys <Hash sha={h?.wise_calibration_sha256} />
-          </span>
-          <span>
-            rng_seed <span className="num">{seed}</span>
-          </span>
           {h?.read_only ? (
-            <span className="ro-pill" title="Queue run / replay are refused (HTTP 403) and only the listed seeds are answered; run anything else from a local clone.">
+            <span className="ro-pill" data-pill="read-only" title="Queue run / replay are refused (HTTP 403) and only the listed seeds are answered; run anything else from a local clone.">
               read-only{served ? ` · seed${served.length > 1 ? "s" : ""} ${served.join(", ")}` : ""}
             </span>
           ) : null}
-          <span className="muted">receipt v{h?.receipt_schema_version ?? "—"} · offline</span>
+          <ProvenancePopover health={h} seed={seed} />
+          <ReferenceDrawer />
         </div>
       </header>
       {health.error ? <div className="error-box">⚠ API unreachable — start it with `uv run fermi-desk serve`</div> : null}
-      <nav className="nav">
-        {NAV.map((n) => (
-          <button key={n.id} className={view === n.id ? "nav-btn on" : "nav-btn"} onClick={() => go(n.id)}>
-            {n.label}
-          </button>
+      <nav className="nav" aria-label="views">
+        {NAV_GROUPS.map((g) => (
+          <div key={g.label} className="nav-group" role="group" aria-label={g.label}>
+            <span className="nav-group-label" aria-hidden="true">
+              {g.label}
+            </span>
+            <div className="nav-group-items">
+              {g.items.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  className={view === n.id ? "nav-btn on" : "nav-btn"}
+                  aria-current={view === n.id ? "page" : undefined}
+                  title={n.title}
+                  data-nav={n.id}
+                  onClick={() => go(n.id)}
+                >
+                  {n.label}
+                </button>
+              ))}
+            </div>
+          </div>
         ))}
       </nav>
       <main>
-        {view === "overview" ? <Overview health={h} go={go} /> : null}
-        {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={go} allowedSeeds={served} /> : null}
-        {view === "radio" ? <RadioDrilldown /> : null}
-        {view === "infrared" ? <InfraredDrilldown seed={seed} /> : null}
-        {view === "adversary" ? <AdversaryShelf seed={seed} /> : null}
-        {view === "queue" ? <QueueView readOnly={h ? h.read_only : null} focusJob={queueFocus} /> : null}
-        {view === "contributions" ? <ContributionsView openJob={openJob} /> : null}
+        <Suspense fallback={<Loading what="view" />}>
+          {view === "overview" ? <Overview health={h} go={go} /> : null}
+          {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={go} allowedSeeds={served} /> : null}
+          {view === "radio" ? <RadioDrilldown /> : null}
+          {view === "infrared" ? <InfraredDrilldown seed={seed} /> : null}
+          {view === "adversary" ? <AdversaryShelf seed={seed} /> : null}
+          {view === "queue" ? <QueueView readOnly={h ? h.read_only : null} focusJob={queueFocus} /> : null}
+          {view === "contributions" ? <ContributionsView openJob={openJob} /> : null}
+        </Suspense>
       </main>
       <footer className="foot muted small">
         Every number is computed by the local fermi-desk engine (no network). Tier colours: <span className="tier tier-published">published_catalog</span>{" "}

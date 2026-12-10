@@ -10,7 +10,7 @@
 import { useState } from "react";
 import { fetchBoard, get, type Adversary, type Board, type BoardMission, type IrDrill, type LedgerRow } from "../api";
 import { HashCopy, LaneBadge, StatusChip } from "../components/contract";
-import { Command, Control, ErrorBox, Hash, Loading, Panel, TierBadge, useApi } from "../components/ui";
+import { Command, Control, Disclosure, ErrorBox, Hash, Loading, Panel, TierBadge, useApi } from "../components/ui";
 import {
   AGENT_DOCS,
   ATTRIBUTION_PILLARS,
@@ -184,12 +184,14 @@ export function ArtifactCompletions({ missions }: { missions: readonly BoardMiss
               ) : null}
             </p>
             <p className="small">{m.title}</p>
-            <p className="small num">
-              artifact <code>{a.output_path}</code> <HashCopy label="output_sha256" sha={a.output_sha256} />{" "}
-              {a.code_git_sha ? <HashCopy label="code_git_sha" sha={a.code_git_sha} /> : null}
-            </p>
             {ev ? <p className="small num">{evidenceLine(ev)}</p> : <p className="small muted">evidence not served by this board</p>}
             {ev ? <p className="small muted">{p?.detail}</p> : null}
+            <Disclosure data="artifact-digests" summary="Show artifact digests">
+              <p className="small num">
+                artifact <code>{a.output_path}</code> <HashCopy label="output_sha256" sha={a.output_sha256} />{" "}
+                {a.code_git_sha ? <HashCopy label="code_git_sha" sha={a.code_git_sha} /> : null}
+              </p>
+            </Disclosure>
           </article>
         );
       })}
@@ -329,13 +331,6 @@ export function LedgerRecord({ row }: { row: LedgerRow }) {
           Declares closes_job but does not close the mission: {row.closing_refusal}.
         </p>
       ) : null}
-      <p className="rec-hashes">
-        <HashCopy label="code_git_sha" sha={row.code_git_sha} />
-        {row.output_sha256 ? <HashCopy label="output_sha256" sha={row.output_sha256} /> : <span className="small muted">output_sha256 — (no result payload digest on this record)</span>}
-        <span className="small muted">
-          record file <Hash sha={row.sha256} n={12} />
-        </span>
-      </p>
       <p className="small rec-telemetry" data-telemetry={t ? "reported" : "none"}>
         {t ? (
           <>
@@ -384,10 +379,17 @@ export function LedgerRecord({ row }: { row: LedgerRow }) {
             ))}
         </ul>
       ) : null}
-      <details className="rec-files small">
+      <details className="rec-files disclose small" data-disclosure="record-digests">
         <summary>
-          {row.artifact_paths.length} artifact file{row.artifact_paths.length === 1 ? "" : "s"} · <code>{row.path}</code>
+          Show digests &amp; {row.artifact_paths.length} artifact file{row.artifact_paths.length === 1 ? "" : "s"} · <code>{row.path}</code>
         </summary>
+        <p className="rec-hashes">
+          <HashCopy label="code_git_sha" sha={row.code_git_sha} />
+          {row.output_sha256 ? <HashCopy label="output_sha256" sha={row.output_sha256} /> : <span className="small muted">output_sha256 — (no result payload digest on this record)</span>}
+          <span className="small muted">
+            record file <Hash sha={row.sha256} n={12} />
+          </span>
+        </p>
         <ul>
           {row.artifact_paths.map((p) => (
             <li key={p}>
@@ -427,15 +429,17 @@ export function HallOfFindings({ entries, loading = false, errors = [] }: { entr
             <h4>{f.title}</h4>
             <p className="hall-headline num">{f.headline ?? (loading ? "computing…" : "—")}</p>
             {f.detail ? <p className="small">{f.detail}</p> : null}
-            <p className="small muted">
-              {f.sourcePath ? (
-                <>
-                  evidence <code>{f.sourcePath}</code> {f.sourceSha256 ? <Hash sha={f.sourceSha256} n={12} /> : null} ·{" "}
-                </>
-              ) : null}
-              offline regression test <code>{f.regressionTest}</code>
-            </p>
-            {f.repro ? <Command text={f.repro} /> : null}
+            <Disclosure data="finding-evidence" summary="Show evidence, test & CLI">
+              <p className="small muted">
+                {f.sourcePath ? (
+                  <>
+                    evidence <code>{f.sourcePath}</code> {f.sourceSha256 ? <Hash sha={f.sourceSha256} n={12} /> : null} ·{" "}
+                  </>
+                ) : null}
+                offline regression test <code>{f.regressionTest}</code>
+              </p>
+              {f.repro ? <Command text={f.repro} /> : null}
+            </Disclosure>
           </li>
         ))}
       </ul>

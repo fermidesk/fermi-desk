@@ -5,11 +5,12 @@
 //
 // Colour discipline (DESIGN.md Sec. 1): emerald / cyan / amber-dashed belong to data tiers.
 // Everything here is neutral slate; only an attention or problem state is amber or red.
+import type { ReactNode } from "react";
 import type { CliInvocation, JobContract } from "../api";
 import { previewCliInvocation, stepLabel } from "../lib/cliInvocation";
 import { hexOrNull, issueLink, laneLabel, laneTitle, witnessBadge, type ChipTone } from "../lib/contributions";
 import { shortSha } from "../lib/format";
-import { CopyButton } from "./ui";
+import { CopyButton, Disclosure } from "./ui";
 
 /** `Data Lane` / `Methods Lane`; a job that is not a registered mission says so. */
 export function LaneBadge({ lane }: { lane: string | null | undefined }) {
@@ -127,13 +128,24 @@ export function hasTypedSteps(job: JobContract): boolean {
   return (job.cli_steps?.length ?? 0) > 0 || job.cli_invocation !== undefined;
 }
 
-/** The full v0.3 contract strip of one queue job. */
-export function ContractStrip({ job }: { job: JobContract }) {
+/** Number of typed CLI steps a job carries (0 for a server that predates them). */
+function stepCount(job: JobContract): number {
+  return job.cli_steps && job.cli_steps.length > 0 ? job.cli_steps.length : job.cli_invocation ? 1 : 0;
+}
+
+/**
+ * The full v0.3 contract strip of one queue job. Status marks stay up front (lane, evidence,
+ * witness, claim issue); the spec digest, the typed CLI steps and any extra commands passed
+ * as children fold behind "Show CLI steps & digests" (DESIGN.md Sec. 1 law 4). Folded content
+ * stays in the document, so nothing is dropped.
+ */
+export function ContractStrip({ job, children }: { job: JobContract; children?: ReactNode }) {
+  const n = stepCount(job);
+  const folded = !!job.spec_sha256 || n > 0 || !!children;
   return (
     <div className="contract" data-contract={job.mission_registered ? "mission" : "desk-job"}>
       <div className="contract-row">
         <LaneBadge lane={job.lane} />
-        {job.spec_sha256 ? <HashCopy label="spec_sha256" sha={job.spec_sha256} /> : null}
         <StatusChip
           label="Checked"
           value={job.evidence_status ?? "no ledger record yet"}
@@ -143,8 +155,30 @@ export function ContractStrip({ job }: { job: JobContract }) {
         {job.closed_by_record_id ? <span className="small muted">closed by {job.closed_by_record_id}</span> : null}
       </div>
       <WitnessedBadge job={job} />
-      <CliSteps job={job} />
       <IssueLine job={job} />
+      {folded ? (
+        <Disclosure
+          className="contract-details"
+          data="cli-digests"
+          summary={
+            <>
+              Show CLI steps &amp; digests{" "}
+              <span className="muted small">
+                · {n > 0 ? `${n} typed step${n === 1 ? "" : "s"}` : "commands"}
+                {job.spec_sha256 ? " · spec_sha256" : ""}
+              </span>
+            </>
+          }
+        >
+          {job.spec_sha256 ? (
+            <div className="contract-row">
+              <HashCopy label="spec_sha256" sha={job.spec_sha256} />
+            </div>
+          ) : null}
+          <CliSteps job={job} />
+          {children}
+        </Disclosure>
+      ) : null}
     </div>
   );
 }

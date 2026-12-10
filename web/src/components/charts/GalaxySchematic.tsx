@@ -4,7 +4,7 @@
 import type { RegimeSchematic, SchematicModel } from "../../lib/galaxy";
 import { expectedOriginsText, fmtKpc, fmtLookback, regimeCaption } from "../../lib/galaxy";
 import { px } from "../../lib/svg";
-import { ChartFigure, useChartId } from "./common";
+import { ChartFigure, useChartId, useReadout, type HotProps } from "./common";
 
 const W = 860;
 const H = 392;
@@ -22,7 +22,7 @@ const VIEW_KPC = 28;
 const VALIDITY_TEXT = { ok: "ok", violated: "LOCAL APPROX VIOLATED", finite: "VALID (FINITE GALAXY)" } as const;
 const VALIDITY_CLASS = { ok: "", violated: "tx-warn", finite: "tx-archive" } as const;
 
-function Panel({ m, r, x0, ids }: { m: SchematicModel; r: RegimeSchematic; x0: number; ids: { view: string; disk: string; slab: string; fade: string } }) {
+function Panel({ m, r, x0, ids, hot }: { m: SchematicModel; r: RegimeSchematic; x0: number; ids: { view: string; disk: string; slab: string; fade: string }; hot: HotProps }) {
   const s = PANEL_W / 2 / VIEW_KPC; // px per kpc, shared by both projections
   const cx = x0 + PANEL_W / 2;
   const cy = TOP_Y + TOP_H / 2;
@@ -40,7 +40,8 @@ function Panel({ m, r, x0, ids }: { m: SchematicModel; r: RegimeSchematic; x0: n
   const bubbleClass = r.hypothetical ? "bubble-hypo" : "bubble";
 
   return (
-    <g data-regime={r.hypothesisId} data-validity={r.validity}>
+    <g data-regime={r.hypothesisId} data-validity={r.validity} {...hot}>
+      <rect x={x0} y={0} width={PANEL_W} height={EDGE_Y + EDGE_HALF} className="c-hit" />
       <defs>
         <clipPath id={ids.view}>
           <rect x={x0} y={TOP_Y} width={PANEL_W} height={TOP_H} />
@@ -166,6 +167,7 @@ function Panel({ m, r, x0, ids }: { m: SchematicModel; r: RegimeSchematic; x0: n
 
 export function GalaxySchematic({ model }: { model: SchematicModel }) {
   const base = useChartId("v5");
+  const { bind, readout } = useReadout("Hover or Tab to a regime for its front size, expected origins and validity verdict.");
   const t = model.lookbackGyr;
   const windowText = t ? (t[0] === t[1] ? `T = ${fmtLookback(t[0])}` : `T from ${fmtLookback(t[0])} to ${fmtLookback(t[1])} (marginalised; solid = youngest node, dashed = oldest)`) : "T unavailable";
   return (
@@ -174,6 +176,7 @@ export function GalaxySchematic({ model }: { model: SchematicModel }) {
       label={`Galactic disk and settlement-front schematic for ${model.regimes.map((r) => r.hypothesisId).join(" and ")} under ${model.geometry}`}
       width={W}
       height={H}
+      readout={readout}
       caption={
         <>
           Schematic, drawn to scale horizontally for {windowText}. Front sizes, expected origin counts and the validity verdict are read from the receipt;
@@ -193,6 +196,7 @@ export function GalaxySchematic({ model }: { model: SchematicModel }) {
           r={r}
           x0={i * (PANEL_W + GAP)}
           ids={{ view: `${base}-view${i}`, disk: `${base}-disk${i}`, slab: `${base}-slab${i}`, fade: `${base}-fade${i}` }}
+          hot={bind(`regime-${r.hypothesisId}`, `${r.hypothesisId} · v = ${r.speedC ?? "—"} c · ${regimeCaption(model, r)}`)}
         />
       ))}
     </ChartFigure>

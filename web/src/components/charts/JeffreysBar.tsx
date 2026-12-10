@@ -1,9 +1,12 @@
 // V4 (DESIGN.md Sec. 3): diverging log10 BF channel bar on the Jeffreys scale.
 // Layout math lives in lib/jeffreys.ts; this file only draws it.
 import { fmtLog10 } from "../../lib/format";
-import { JEFFREYS_BAND_LABEL, headlineSentence, layoutJeffreys, type TermInput } from "../../lib/jeffreys";
+import { JEFFREYS_BAND_LABEL, headlineSentence, jeffreysReading, layoutJeffreys, type TermInput } from "../../lib/jeffreys";
 import { px } from "../../lib/svg";
-import { AmberHatch, ChartFigure, TIER_FILL, useChartId } from "./common";
+import { AmberHatch, ChartFigure, TIER_FILL, useChartId, useReadout } from "./common";
+
+/** "×0.9998" / "×31.6": the Bayes factor itself, for the readout. */
+const bfTimes = (v: number | null | undefined) => (v === null || v === undefined || !Number.isFinite(v) ? "—" : `×${Number((10 ** v).toPrecision(4))}`);
 
 const W = 860;
 const X0 = 176;
@@ -30,6 +33,7 @@ export function JeffreysBar({
   headlineIllustrative: boolean;
 }) {
   const hatch = useChartId("v4-hatch");
+  const { bind, readout } = useReadout("Hover or Tab to a term for its exact log10 BF, tier and Jeffreys band.");
   const L = layoutJeffreys(terms, headline, { x0: X0, x1: X1, y0: TOP, rowHeight: ROW_H, rowGap: ROW_GAP });
   const yHead = L.plot.y1 + 20;
   const yAxis = yHead + 22;
@@ -46,6 +50,7 @@ export function JeffreysBar({
       label={`Diverging log10 Bayes factor bar on the Jeffreys scale: reported headline ${fmtLog10(headline, 5)}`}
       width={W}
       height={H}
+      readout={readout}
       caption={
         <>
           {headlineSentence(headline, numerator, denominator)} Bars are drawn to true scale on a fixed ±{L.halfWidth} axis: a bar too short to see{" "}
@@ -94,7 +99,17 @@ export function JeffreysBar({
         const width = Math.max(0, r.x1 - r.x0);
         const illustrative = r.tier === "illustrative";
         return (
-          <g key={r.term} data-term={r.term} data-tier={r.tier} data-in-headline={r.inHeadline}>
+          <g
+            key={r.term}
+            data-term={r.term}
+            data-tier={r.tier}
+            data-in-headline={r.inHeadline}
+            {...bind(
+              `term-${r.term}`,
+              `${r.term}: log10 BF ${fmtLog10(r.log10Bf, 5)} (BF ${bfTimes(r.log10Bf)}) · ${r.tiers.length ? r.tiers.join(" + ") : "model term"} · ${r.inHeadline ? "in the reported headline" : "held out of the headline"} · Jeffreys: ${jeffreysReading(r.log10Bf).label}`,
+            )}
+          >
+            <rect x={6} y={r.y - ROW_GAP / 2} width={W - 8} height={ROW_H + ROW_GAP} className="c-hit" />
             <text x={X0 - 10} y={r.y + ROW_H - 4} textAnchor="end" className="c-strong">
               {r.term}
             </text>
@@ -122,7 +137,14 @@ export function JeffreysBar({
         HEADLINE
       </text>
       {L.xHeadline !== null ? (
-        <g data-marker="headline">
+        <g
+          data-marker="headline"
+          {...bind(
+            "headline",
+            `HEADLINE log10 BF ${fmtLog10(headline, 5)} (BF ${bfTimes(headline)}) · ${policy ?? "policy unknown"} · Jeffreys: ${jeffreysReading(headline).label} · ${numerator} : ${denominator}`,
+          )}
+        >
+          <rect x={6} y={yHead - 11} width={W - 8} height={22} className="c-hit" />
           <line x1={px(L.xHeadline)} x2={px(L.xHeadline)} y1={TOP - 4} y2={yHead} className={headlineIllustrative ? "s-illustrative" : "s-published"} strokeWidth={1} />
           <path
             d={`M${px(L.xHeadline)} ${yHead - 8} l8 8 l-8 8 l-8 -8 Z`}

@@ -4,10 +4,11 @@
 // Tier discipline: the beam geometry and the star distances are reproduced_archive (cyan);
 // every EIG bar depends on an illustrative transmitter / detection-probability input and is
 // drawn amber, dashed and hatched. The two never share a panel.
+import { useState, type KeyboardEvent, type PointerEvent } from "react";
 import type { BackgroundAttenuation, EigComparisonRow } from "../../api";
 import { attenuationTerms, beamCurve, beamResponse, beamVerdict, eigBars, fmtBits, fmtFactor } from "../../lib/beam";
-import { linePath, linearScale, px } from "../../lib/svg";
-import { AmberHatch, ChartFigure, useChartId } from "./common";
+import { clamp, linePath, linearScale, px } from "../../lib/svg";
+import { AmberHatch, ChartFigure, svgPoint, useChartId, useReadout } from "./common";
 
 const W = 860;
 const H = 318;
@@ -30,12 +31,37 @@ export function BeamRolloff({ att, rows, nStars }: { att: BackgroundAttenuation;
   const bars = eigBars(rows);
   const barW = B.x1 - B.x0;
   const termY = [A.y1 + 62, A.y1 + 90];
+  const { bind, readout, setActive } = useReadout("Hover the beam curve (or Tab to it and use ← →) for B(θ) at any offset; hover a bar for its exact value.");
+  // Crosshair on panel (a): B(θ) is recomputed from the same formula that draws the curve.
+  const [theta, setTheta] = useState<number | null>(null);
+  const showTheta = (t: number | null) => {
+    setTheta(t);
+    if (t === null) {
+      setActive((a) => (a?.key === "beam-cursor" ? null : a));
+      return;
+    }
+    const b = beamResponse(t, fwhm);
+    setActive({ key: "beam-cursor", text: `θ = ${t.toFixed(2)}′ off-axis · B(θ) = ${b.toFixed(3)} · beam term 1 / B = ${fmtFactor(1 / b)} on EIRP_min (same distance) · GBT FWHM ${fwhm}′` });
+  };
+  const onMove = (e: PointerEvent<SVGRectElement>) => {
+    const p = svgPoint(e);
+    if (p) showTheta(Math.round(clamp(((p.x - A.x0) / (A.x1 - A.x0)) * edge, 0, edge) * 100) / 100);
+  };
+  const onKey = (e: KeyboardEvent<SVGRectElement>) => {
+    const step = e.shiftKey ? 0.5 : 0.1;
+    const cur = theta ?? med;
+    const next = e.key === "ArrowRight" ? cur + step : e.key === "ArrowLeft" ? cur - step : e.key === "Home" ? 0 : e.key === "End" ? edge : null;
+    if (next === null) return;
+    e.preventDefault();
+    showTheta(Math.round(clamp(next, 0, edge) * 100) / 100);
+  };
   return (
     <ChartFigure
       id="V7"
       label={`GBT ${fwhm} arcminute beam roll-off from 0 to ${edge} arcminutes, and realized versus predicted information gain of the background-field null`}
       width={W}
       height={H}
+      readout={readout}
       caption={
         <>
           {beamVerdict(att, rows, nStars)} EIG bars share one linear axis on purpose. They are amber because both modes rest on an illustrative input
@@ -83,13 +109,37 @@ export function BeamRolloff({ att, rows, nStars }: { att: BackgroundAttenuation;
       <text x={px(sx(edge) - 8)} y={px(sy(att.beam_response_at_cone_edge) + 16)} textAnchor="end" className="tx-archive">
         B = {att.beam_response_at_cone_edge} at the cone edge
       </text>
+      {theta !== null ? (
+        <g data-cursor="beam" pointerEvents="none">
+          <line x1={px(sx(theta))} x2={px(sx(theta))} y1={A.y0} y2={A.y1} className="c-cursor" />
+          <circle cx={px(sx(theta))} cy={px(sy(beamResponse(theta, fwhm)))} r={5} className="f-archive" stroke="var(--text)" strokeWidth={1.5} />
+        </g>
+      ) : null}
+      <rect
+        x={A.x0}
+        y={A.y0}
+        width={A.x1 - A.x0}
+        height={A.y1 - A.y0}
+        className={theta !== null ? "c-hit c-hot c-active" : "c-hit c-hot"}
+        tabIndex={0}
+        aria-label={`Beam response B(θ) for a ${fwhm} arcminute FWHM beam: use the left and right arrow keys to move the offset θ`}
+        data-hot="beam-cursor"
+        onPointerMove={onMove}
+        onPointerDown={onMove}
+        // A touch keeps its reading after the finger lifts; a mouse clears it on leaving.
+        onPointerLeave={(e) => e.pointerType !== "touch" && showTheta(null)}
+        onFocus={() => showTheta(theta ?? med)}
+        onBlur={() => showTheta(null)}
+        onKeyDown={onKey}
+      />
 
       {/* Median EIRP_min penalty, split into its two factors (log axis from 1x). */}
       <text x={A.x0} y={termY[0]! - 16} className="c-sans">
         EIRP_min penalty of a median background star vs a median primary (log scale)
       </text>
       {terms.map((t, i) => (
-        <g key={t.key} data-term={t.key}>
+        <g key={t.key} data-term={t.key} {...bind(`term-${t.key}`, `${t.label}: raises a median background star's EIRP_min by ${fmtFactor(t.factor)} over a median on-axis primary`)}>
+          <rect x={6} y={termY[i]! - 4} width={A.x1 + 300} height={22} className="c-hit" />
           <rect x={A.x0} y={termY[i]!} width={px(Math.max(1.5, t.fraction * (A.x1 - A.x0)))} height={14} className="t-archive" />
           <text x={px(A.x0 + Math.max(1.5, t.fraction * (A.x1 - A.x0)) + 6)} y={termY[i]! + 11} className="c-strong">
             {fmtFactor(t.factor)}
@@ -111,7 +161,16 @@ export function BeamRolloff({ att, rows, nStars }: { att: BackgroundAttenuation;
         const y = B.y0 + i * (BAR_H + 10) + (i >= 2 ? 22 : 0);
         const w = Math.max(1.5, bar.fraction * barW);
         return (
-          <g key={`${bar.mode}-${bar.kind}`} data-mode={bar.mode} data-kind={bar.kind}>
+          <g
+            key={`${bar.mode}-${bar.kind}`}
+            data-mode={bar.mode}
+            data-kind={bar.kind}
+            {...bind(
+              `eig-${bar.mode}-${bar.kind}`,
+              `${bar.mode} (${bar.physical ? "physical" : "unphysical"}) · ${bar.kind} EIG = ${fmtBits(bar.bits)} bits · ILLUSTRATIVE inputs, not a verified bound`,
+            )}
+          >
+            <rect x={B.x0 - 130} y={y - 2} width={W - (B.x0 - 130)} height={BAR_H + 4} className="c-hit" />
             {bar.kind === "predicted" ? (
               <text x={B.x0 - 130} y={y - 6} className="c-strong">
                 {bar.mode} · {bar.physical ? "physical" : "unphysical"}

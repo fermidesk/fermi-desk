@@ -13,20 +13,23 @@ import {
 } from "../api";
 import { FlipStrip } from "../components/charts/FlipStrip";
 import { PsfCrossSection } from "../components/charts/PsfCrossSection";
-import { Command, Control, ErrorBox, Hash, HelpPopover, Loading, Panel, SegOptions, TierBadge, useApi } from "../components/ui";
+import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, SegOptions, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
+import { INFRARED_TABS, INFRARED_TABS_HELP, type InfraredTab } from "../lib/disclosure";
 import { FLOOR_VIEW_CONTROL, floorViewCaption, type FloorView } from "../lib/controls";
 import {
   SIGMA_KEYS,
   campaignRows,
   campaignTitle,
+  fmtFalseAlarm,
   fmtFloor,
   fmtInt,
+  fmtInterval,
   fmtRatePct,
   lockedFloor,
   twoEffects,
   unpairedNote,
 } from "../lib/largeN";
-import { bracketPoints, flipPairs, psfSources } from "../lib/psf";
+import { CANDIDATE_D_OFFSET_ARCSEC, bracketPoints, flipPairs, overlapAtCentre, psfSources } from "../lib/psf";
 import { cellColor, fmtNum, fmtPct } from "../lib/format";
 import {
   SCREEN_LABEL,
@@ -78,21 +81,82 @@ const SCEN = {
 
 export function InfraredDrilldown({ seed }: { seed: number }) {
   const { data, error, loading } = useApi(() => get<IrDrill>(`/api/infrared/drilldown?seed=${seed}`), [seed]);
+  const [tab, setTab] = useState<InfraredTab>("psf");
   if (error) return <ErrorBox error={error} />;
   if (loading || !data) return <Loading what={`IR blend-recovery grids (seed ${seed})`} />;
+  const r = data.results;
+  const meas = r.registration_floors.find((f) => f.label === MEASURED) ?? null;
+  const leg = r.registration_floors.find((f) => f.label === LEGACY) ?? null;
+  const campaign = r.large_n_control_campaign;
+  const locked = campaign ? lockedFloor(campaign) : null;
+  const fa3 = locked?.large_n.false_alarm["3"] ?? null;
+  const psf = psfSources(r);
+  const atlas = psf.find((x) => x.key === "atlas");
+  const unwise = psf.find((x) => x.key === "unwise");
   return (
     <div className="view">
       <p className="eyebrow">
         Infrared drill-down · Project Hephaistos · seed <span className="num">{data.rng_seed}</span> · results{" "}
         <Hash sha={data.results_sha256} />
       </p>
-      <CalibrationCard d={data} />
-      <LargeNPanel c={data.results.large_n_control_campaign} />
-      <HeatmapPanel d={data} />
-      <UnwiseComparisonPanel d={data} />
-      <MatchedControlCard d={data} />
-      <AnchorCard d={data} />
-      <FlipPanel d={data} seed={seed} />
+      <div className="metric-strip" aria-label="infrared summary">
+        <Metric
+          data="floor"
+          label="W3 centroid registration floor"
+          value={meas ? `σ_sys = ${meas.sigma_sys_arcsec.toFixed(3)}″` : "—"}
+          takeaway={meas ? `measured on archive controls${leg ? ` · legacy baseline ${leg.sigma_sys_arcsec.toFixed(3)}″` : ""}` : "no measured floor is pinned; only the legacy floor is shown"}
+          extra={meas ? <TierBadge tier={meas.data_tier} /> : null}
+        />
+        <Metric
+          data="large-n"
+          label={
+            <>
+              Large-N 3<span className="nocase">σ</span> centroid false alarms
+            </>
+          }
+          value={fa3 ? fmtFalseAlarm(fa3) : "—"}
+          takeaway={
+            fa3
+              ? `${fmtInterval(fa3.clopper_pearson_95)} 95% CP at the locked floor (never refitted)${typeof fa3.excess_ratio === "number" ? ` · ${fa3.excess_ratio.toFixed(1)}× the nominal ${fmtRatePct(fa3.nominal_false_alarm)}` : ""}`
+              : "no large-N campaign is pinned"
+          }
+          extra={campaign ? <TierBadge tier={campaign.data_tier} /> : null}
+        />
+        <Metric
+          data="psf"
+          label="W3 PSF width (FWHM)"
+          value={atlas && unwise ? `${atlas.fwhmArcsec.toFixed(2)}″ → ${unwise.fwhmArcsec.toFixed(2)}″` : atlas ? `${atlas.fwhmArcsec.toFixed(2)}″` : "—"}
+          takeaway={
+            unwise
+              ? `${atlas ? "smoothed Atlas → unsmoothed unWISE · " : ""}a source ${CANDIDATE_D_OFFSET_ARCSEC.toFixed(0)}″ off-star still puts ${(100 * overlapAtCentre(CANDIDATE_D_OFFSET_ARCSEC, unwise.fwhmArcsec)).toFixed(0)}% of its peak on the star`
+              : "empirical PSF of the pinned W3 cutouts"
+          }
+          extra={unwise?.tier ? <TierBadge tier={unwise.tier} /> : atlas?.tier ? <TierBadge tier={atlas.tier} /> : null}
+        />
+      </div>
+      <SubTabs label="Infrared section" idPrefix="infrared" tabs={INFRARED_TABS} value={tab} onChange={setTab} help={INFRARED_TABS_HELP} />
+      <TabPanel idPrefix="infrared" value={tab}>
+        {tab === "psf" ? (
+          <>
+            <PsfPanel d={data} />
+            <AnchorCard d={data} />
+            <HeatmapPanel d={data} />
+            <FlipPanel d={data} seed={seed} />
+          </>
+        ) : null}
+        {tab === "large_n" ? (
+          <>
+            <LargeNPanel c={campaign} />
+            <CalibrationCard d={data} />
+          </>
+        ) : null}
+        {tab === "gate2" ? (
+          <>
+            <UnwiseComparisonPanel d={data} />
+            <MatchedControlCard d={data} />
+          </>
+        ) : null}
+      </TabPanel>
     </div>
   );
 }
@@ -239,64 +303,20 @@ function LargeNPanel({ c }: { c: LargeNCampaign | null }) {
         ) : null}
         . A negative result for the screen, reported as measured.
       </p>
-      <div className="scroll-x">
-        <table className="tbl tbl-compact ln-table" data-table="large-n">
-          <thead>
-            <tr>
-              <th>registration floor σ_sys</th>
-              <th>sample</th>
-              <th className="r">3σ false alarms</th>
-              <th className="r">4σ</th>
-              <th className="r">5σ</th>
-              <th className="r">Rayleigh KS p</th>
-              <th className="r">largest r / σ</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={`${r.floor}-${r.sample}`} className={`${r.primary ? "ln-primary" : ""} ${r.sample === "gate1_withheld" ? "ln-group" : ""}`} data-floor={r.floor} data-sample={r.sample}>
-                <td className="num">
-                  {r.sample === "gate1_withheld" ? (
-                    <>
-                      <b>{fmtFloor(r.sigmaSysArcsec)}</b> <span className="muted small">{r.floorLabel}</span>
-                    </>
-                  ) : null}
-                </td>
-                <td className="num">{r.sampleLabel}</td>
-                <td className="r num">
-                  {r.levels["3"].text} <span className="ln-ci">{r.levels["3"].interval}</span>
-                </td>
-                <td className="r num" title={`95% CP ${r.levels["4"].interval}`}>
-                  {r.levels["4"].count}
-                </td>
-                <td className="r num" title={`95% CP ${r.levels["5"].interval}`}>
-                  {r.levels["5"].count}
-                </td>
-                <td className="r num">{r.ksP}</td>
-                <td className="r num">{r.maxOffset}</td>
-              </tr>
-            ))}
-            <tr className="ln-group" data-floor="fresh_diagnostic">
-              <td className="num">
-                <b>{fmtFloor(fresh.sigma_sys_arcsec)}</b> <span className="warn small">DIAGNOSTIC — fitted on these same stars, never a threshold</span>
-              </td>
-              <td className="num">Large-N · n = {fmtInt(fresh.n_stars)} · in sample</td>
-              {SIGMA_KEYS.map((k) => (
-                <td key={k} className="r num muted">
-                  {fmtInt(fresh.false_alarm[k].n_flagged)}/{fmtInt(fresh.false_alarm[k].n_stars)}
-                </td>
-              ))}
-              <td className="r num muted">{fresh.ks_rayleigh_p_value === null ? "—" : Number(fresh.ks_rayleigh_p_value.toPrecision(3))}</td>
-              <td className="r num muted">{fresh.max_normalized_offset.toFixed(2)}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p className="muted small">
-        Brackets are exact 95% Clopper–Pearson intervals; hover the 4σ / 5σ counts for theirs. “r / σ” is the centroid offset divided by its total error;
-        a clean sample follows a Rayleigh distribution, whose largest value among {fmtInt(c.n_withheld)} draws has a median of{" "}
-        {locked ? locked.large_n.rayleigh_expected_quantiles.max.toFixed(2) : "—"}.
-      </p>
+      {primary ? (
+        <div className="gaia-stats ln-cards">
+          {SIGMA_KEYS.map((k) => (
+            <div key={k} className={k === "3" ? "stat-card stat-canonical" : "stat-card"} data-stat={`large-n-${k}sigma`}>
+              <p className="eyebrow">
+                {k}
+                <span className="nocase">σ</span> false alarms · locked floor
+              </p>
+              <p className="stat-big num">{primary.levels[k].text}</p>
+              <p className="small muted num">95% CP {primary.levels[k].interval}</p>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {effects ? (
         <>
           <p className="eyebrow">Two separate effects, in plain English</p>
@@ -316,15 +336,84 @@ function LargeNPanel({ c }: { c: LargeNCampaign | null }) {
           </div>
         </>
       ) : null}
-      <p className="small">{unpairedNote(c)}</p>
       <p className="caveat small">{c.tier_note}</p>
-      <p className="small num">
-        <b>Provenance.</b> pinned SHA-256 <Hash sha={c.file_sha256} n={16} /> · code <Hash sha={c.code_git_sha} n={12} /> · rule{" "}
-        <span className="num">{c.rule_version}</span> · locked floor file <Hash sha={c.locked_sigma_sys_sha256} n={12} /> · {fmtInt(c.n_patches)} patches at |b| ≥{" "}
-        {c.min_abs_b_deg.toFixed(2)}° · shares {fmtInt(c.n_shared_with_gate1)} stars with Gate #1 and {fmtInt(c.n_shared_with_unwise)} with the unWISE sample ·
-        archive window {c.query_window_utc[0]?.slice(0, 19)}Z to {c.query_window_utc[1]?.slice(0, 19)}Z
-      </p>
-      <Command text="uv run fermi-desk ir-drilldown --seed 42" />
+      <Disclosure
+        data="large-n-floors"
+        summary={
+          <>
+            Inspect every floor × sample <span className="muted small">· locked, legacy and zero floors on Gate #1 and the large-N sample, plus the in-sample diagnostic</span>
+          </>
+        }
+      >
+        <div className="scroll-x">
+          <table className="tbl tbl-compact ln-table" data-table="large-n">
+            <thead>
+              <tr>
+                <th>registration floor σ_sys</th>
+                <th>sample</th>
+                <th className="r">3σ false alarms</th>
+                <th className="r">4σ</th>
+                <th className="r">5σ</th>
+                <th className="r">Rayleigh KS p</th>
+                <th className="r">largest r / σ</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={`${r.floor}-${r.sample}`} className={`${r.primary ? "ln-primary" : ""} ${r.sample === "gate1_withheld" ? "ln-group" : ""}`} data-floor={r.floor} data-sample={r.sample}>
+                  <td className="num">
+                    {r.sample === "gate1_withheld" ? (
+                      <>
+                        <b>{fmtFloor(r.sigmaSysArcsec)}</b> <span className="muted small">{r.floorLabel}</span>
+                      </>
+                    ) : null}
+                  </td>
+                  <td className="num">{r.sampleLabel}</td>
+                  <td className="r num">
+                    {r.levels["3"].text} <span className="ln-ci">{r.levels["3"].interval}</span>
+                  </td>
+                  <td className="r num" title={`95% CP ${r.levels["4"].interval}`}>
+                    {r.levels["4"].count}
+                  </td>
+                  <td className="r num" title={`95% CP ${r.levels["5"].interval}`}>
+                    {r.levels["5"].count}
+                  </td>
+                  <td className="r num">{r.ksP}</td>
+                  <td className="r num">{r.maxOffset}</td>
+                </tr>
+              ))}
+              <tr className="ln-group" data-floor="fresh_diagnostic">
+                <td className="num">
+                  <b>{fmtFloor(fresh.sigma_sys_arcsec)}</b> <span className="warn small">DIAGNOSTIC — fitted on these same stars, never a threshold</span>
+                </td>
+                <td className="num">Large-N · n = {fmtInt(fresh.n_stars)} · in sample</td>
+                {SIGMA_KEYS.map((k) => (
+                  <td key={k} className="r num muted">
+                    {fmtInt(fresh.false_alarm[k].n_flagged)}/{fmtInt(fresh.false_alarm[k].n_stars)}
+                  </td>
+                ))}
+                <td className="r num muted">{fresh.ks_rayleigh_p_value === null ? "—" : Number(fresh.ks_rayleigh_p_value.toPrecision(3))}</td>
+                <td className="r num muted">{fresh.max_normalized_offset.toFixed(2)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p className="muted small">
+          Brackets are exact 95% Clopper–Pearson intervals; hover the 4σ / 5σ counts for theirs. “r / σ” is the centroid offset divided by its total error;
+          a clean sample follows a Rayleigh distribution, whose largest value among {fmtInt(c.n_withheld)} draws has a median of{" "}
+          {locked ? locked.large_n.rayleigh_expected_quantiles.max.toFixed(2) : "—"}.
+        </p>
+        <p className="small">{unpairedNote(c)}</p>
+      </Disclosure>
+      <Disclosure data="large-n-provenance" summary="Show CLI steps & digests">
+        <p className="small num">
+          <b>Provenance.</b> pinned SHA-256 <Hash sha={c.file_sha256} n={16} /> · code <Hash sha={c.code_git_sha} n={12} /> · rule{" "}
+          <span className="num">{c.rule_version}</span> · locked floor file <Hash sha={c.locked_sigma_sys_sha256} n={12} /> · {fmtInt(c.n_patches)} patches at |b| ≥{" "}
+          {c.min_abs_b_deg.toFixed(2)}° · shares {fmtInt(c.n_shared_with_gate1)} stars with Gate #1 and {fmtInt(c.n_shared_with_unwise)} with the unWISE sample ·
+          archive window {c.query_window_utc[0]?.slice(0, 19)}Z to {c.query_window_utc[1]?.slice(0, 19)}Z
+        </p>
+        <Command text="uv run fermi-desk ir-drilldown --seed 42" />
+      </Disclosure>
       <details>
         <summary>Caveats ({c.caveats.length})</summary>
         <ul className="small">
@@ -518,33 +607,23 @@ function CmpCells({ cell, n, illustrative = false }: { cell: ComparisonCell | nu
 }
 
 /**
- * AllWISE Atlas (Gate #2) vs unsmoothed unWISE W3 (fresh split), with the synthetic grid in
- * its own amber column group. Native HTML / CSS only; every number is read from the payload.
+ * V8a: the measured W3 PSF widths and the 1D cross-section, the physics behind every blend
+ * screen below. Widths are read from the unWISE comparison payload (reproduced_archive).
  */
-function UnwiseComparisonPanel({ d }: { d: IrDrill }) {
+function PsfPanel({ d }: { d: IrDrill }) {
   const g = d.results.unwise_w3_gate;
   if (!g) {
     return (
-      <Panel title="AllWISE Atlas vs. Unsmoothed unWISE W3 Comparison">
-        <p className="muted">No unWISE W3 gate result is pinned in the IR survey.</p>
+      <Panel title="W3 PSF width and cross-section">
+        <p className="muted">No unWISE W3 gate result is pinned in the IR survey, so no measured PSF comparison is available.</p>
       </Panel>
     );
   }
   const c = g.comparison;
-  const p = c.provenance;
   const psf = psfRows(c);
   const widest = Math.max(...psf.map((x) => x.fwhmArcsec));
-  const rows = comparisonRows(c);
-  const level = conformalLevel(g);
-  const statement = likeForLikeStatement(c);
-  const src = c.sources;
   return (
-    <Panel
-      title="AllWISE Atlas vs. Unsmoothed unWISE W3 Comparison"
-      aside={<TierBadge tier={g.data_tier} />}
-      className="panel-archive"
-    >
-      {statement ? <p className="statement">{statement}</p> : null}
+    <Panel title="Why a 1″ galaxy hides inside the W3 PSF" aside={<TierBadge tier={g.data_tier} />} className="panel-archive">
       <p className="eyebrow">Empirical W3 PSF width (FWHM of a Gaussian fit to the stacked calibration stars)</p>
       <table className="tbl tbl-compact cmp-psf">
         <tbody>
@@ -566,6 +645,36 @@ function UnwiseComparisonPanel({ d }: { d: IrDrill }) {
         </tbody>
       </table>
       <PsfCrossSection sources={psfSources(d.results)} blendLimitArcsec={c.max_separation_arcsec} />
+    </Panel>
+  );
+}
+
+/**
+ * AllWISE Atlas (Gate #2) vs unsmoothed unWISE W3 (fresh split), with the synthetic grid in
+ * its own amber column group. Native HTML / CSS only; every number is read from the payload.
+ */
+function UnwiseComparisonPanel({ d }: { d: IrDrill }) {
+  const g = d.results.unwise_w3_gate;
+  if (!g) {
+    return (
+      <Panel title="AllWISE Atlas vs. Unsmoothed unWISE W3 Comparison">
+        <p className="muted">No unWISE W3 gate result is pinned in the IR survey.</p>
+      </Panel>
+    );
+  }
+  const c = g.comparison;
+  const p = c.provenance;
+  const rows = comparisonRows(c);
+  const level = conformalLevel(g);
+  const statement = likeForLikeStatement(c);
+  const src = c.sources;
+  return (
+    <Panel
+      title="AllWISE Atlas vs. Unsmoothed unWISE W3 Comparison"
+      aside={<TierBadge tier={g.data_tier} />}
+      className="panel-archive"
+    >
+      {statement ? <p className="statement">{statement}</p> : null}
       <p className="muted small num">
         Stars: unWISE {src.unwise_w3.n_calibration} calibration / {src.unwise_w3.n_withheld} withheld
         {src.allwise_atlas_gate2
@@ -637,12 +746,14 @@ function UnwiseComparisonPanel({ d }: { d: IrDrill }) {
         calibration stars). <b>Conformal level.</b> {level.text}
         {level.fallback ? ` — v0.2.2-R3 fallback (${fmtPct(level.requested)} requested)` : ` (requested ≤ ${fmtPct(level.requested)})`}.
       </p>
-      <p className="small num">
-        <b>Provenance.</b> code <Hash sha={p.code_git_sha} n={12} /> · pinned SHA-256 <Hash sha={p.file_sha256} n={16} /> ·{" "}
-        {overlapStatement(p)} (<Hash sha={p.disjoint_from_gate1_sha256} />) · {p.n_patches} patches, min |b| {p.min_abs_b_deg.toFixed(2)}°
-        · frozen {p.frozen_at_utc}, {freezeLeadSeconds(p).toFixed(1)} s before the first withheld fetch · rule{" "}
-        <span className="num">{p.rule_version}</span>
-      </p>
+      <Disclosure data="unwise-provenance" summary="Show digests & provenance">
+        <p className="small num">
+          <b>Provenance.</b> code <Hash sha={p.code_git_sha} n={12} /> · pinned SHA-256 <Hash sha={p.file_sha256} n={16} /> ·{" "}
+          {overlapStatement(p)} (<Hash sha={p.disjoint_from_gate1_sha256} />) · {p.n_patches} patches, min |b| {p.min_abs_b_deg.toFixed(2)}°
+          · frozen {p.frozen_at_utc}, {freezeLeadSeconds(p).toFixed(1)} s before the first withheld fetch · rule{" "}
+          <span className="num">{p.rule_version}</span>
+        </p>
+      </Disclosure>
       <details>
         <summary>Caveats ({g.caveats.length})</summary>
         <ul className="small">

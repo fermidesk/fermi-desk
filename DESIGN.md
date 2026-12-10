@@ -21,6 +21,23 @@ Living design contract for `web/` (the Fermi Paradox Empirical Constraint Desk f
 4. **Progressive Disclosure Over Walls of Text:**
    - Keep `Overview` tight as Mission Control.
    - Explain controls *at the point of interaction* rather than forcing users to hunt through a separate glossary page.
+   - The layout rules of the shipped progressive-disclosure pass are in Section 1.1.
+
+### 1.1 Progressive-Disclosure Layout (Shipped — `v0.3.1` pre-launch pass)
+A first-time visitor sees the physical question, the live verdict and the visuals first; every hash, diagnostic table and CLI recipe stays one click away.
+
+- **Slim header:** brand + `ObservatoryGlyph` (`E3`), the live validation pill, the `read-only` pill when the host is read-only, a `Provenance ▾` popover, and the `How to Read This Desk` drawer button. The popover holds the `git`, `catalog`, `WISE σ_sys` and `Gaia DR4` digests, `rng_seed` and the receipt version; it closes on its button, on an outside click and on `Escape` (focus returns to the button). A tree that is not a clean commit is flagged *on the closed button*, never only inside the popover.
+- **Grouped navigation:** three labelled clusters (`Mission Control` · `Analysis & Data` · `Audit & Open Work`) with subtle dividers; it scrolls horizontally on narrow screens.
+- **Overview:** hero thesis and calls to action beside a live Flagship Verdict Spotlight (the reported headline `log10 BF`, its Jeffreys reading, policy pill, tier badge and a compact `V4` gauge); then four telemetry cards, one metric and one takeaway each; the detailed sub-lines fold behind `Inspect substrate & audit details`.
+- **Macro Desk:** primary controls (`geometry`, `radio_mode`, `include_illustrative`) are always visible; secondary controls (`disk_profile`, lookback `T`, `pointing_merge_policy`, Earth conditioning, channels, seed) sit in a collapsed `Advanced & Sensitivity Controls` drawer whose summary shows one pill per active override and an amber pill for any amber caption inside it. The verdict + `V4` and `V5` share a two-column stage from `1200px` (stacked below that, so SVG labels stay legible); the term and hypothesis tables fold below it.
+- **Radio / Infrared:** a three-metric summary strip, then three section tabs (WAI-ARIA tabs, roving tabindex, `←` `→` `Home` `End`). Each tab row is a control under Section 2 (label, `?`, live caption).
+- **Queue / Contributions:** status marks stay up front (lane, `Checked`, witness badge, claim issue); spec digests, typed CLI steps and record digests fold behind `Show CLI steps & digests`. The Queue opens with a summary strip that spotlights Pilot Mission 1 (`$0` offline) and Pilot Mission 3 (Gaia DR4 audit).
+
+Fold rules:
+1. **A fold never hides a problem.** A failure or warning state (counts that do not close, a dirty tree, an unserved seed, an active merge-policy guard) is repeated in the fold's summary or pill.
+2. **Folded content stays in the document** (native `<details>`): it is searchable, keyboard-operable and present in static markup. Only very long tables (the full 692-target table) render on first open.
+3. **Folding changes nothing but visibility.** No fold, tab or popover re-runs the engine, rounds a number or changes a tier colour.
+4. **Motion is opt-out-safe.** Tab and fold transitions and the `V4` / `V5` geometry transitions run only under `prefers-reduced-motion: no-preference`.
 
 ---
 
@@ -31,6 +48,8 @@ Every interactive control added to `Macro Desk`, `Radio`, `Infrared`, `Action Qu
 1. **Plain-English Label:** Avoid raw snake_case enum strings as the sole visible label (keep the exact API/CLI enum visible in subtle monospace beneath or inside the tooltip for reproducibility).
 2. **1-Line Dynamic Caption:** A concise sentence directly under the control group that updates immediately when the active option changes, stating *what physically changes* and *whether it affects the verified headline*.
 3. **Inline `?` Popover:** A compact trigger explaining the physical trade-off, key citation/invariant, and CLI flag equivalent (`--geometry`, `--radio-mode`, `--pointing-merge-policy`, etc.).
+
+Section tabs count as controls and carry all three. A pure disclosure (a `<details>` fold or the `Provenance ▾` popover) changes only visibility, so it needs a plain-English summary instead of a `?`; the content it reveals carries its own explanation and CLI.
 
 ### Global "How to Read This Desk" Reference Drawer (Shipped — `v0.2.3b`)
 A single slide-over drawer accessible from the persistent header covering four recurring concepts in plain English:
@@ -59,6 +78,9 @@ Visualizations replace dense numeric tables with immediate physical intuition us
 | `V10` | Contributions & Provenance | Chronological ledger from `GET /api/board`: board provenance header (`as_of_commit`, `generated_at_utc`, active records, missions closed by the ledger), one card per record with four separate status chips, launch empty state (5-pillar attribution contract + jump to Pilot Mission 1), `503` state naming `fermi-desk queue rebuild`, and the Adversary Hall of Findings | **Shipped (`v0.3.0d`)** | Done |
 | `V11` | Action Queue | Typed job-contract strip on every Tier-1 / Tier-0 job: lane badge, copyable `spec_sha256`, evidence chip, Witnessed Assignment badge (`assignment_sha256` + `drand` round), copyable commands built from typed `cli_steps`, claim-issue link, Pilot Mission 1 `$0 Offline Onboarding` pill + "Contribute with Your Agent" call-out, and `as_of_commit` in the provenance strip | **Shipped (`v0.3.0d`)** | Done |
 | `V12` | Radio Drill-Down / Action Queue / Contributions | Gaia DR4 Astrometric Audit section from `GET /api/radio/gaia-dr4`: outcome-neutral verdict banner (`qualified_null`), dual-mirror parity chip (`aip_gaia_tap` + `esa_gaia_tap`, 0 diffs), five key counts, the legacy-baseline major EIRP shifts table (amber only for the mandatory high-RUWE binary caveat) and a sentinel & catalog diagnostics table; every Gaia id rendered from its string; the same evidence on the completed queue job and as a "completed by a pinned artifact" card beside (never inside) the ledger | **Shipped (`v0.3.0e`)** | Done |
+
+### Interactive Chart Readouts (Shipped — `v0.3.1` pre-launch pass)
+`V4`–`V9` expose exact values on hover *and* keyboard focus (`Tab`): every inspectable mark carries `tabindex="0"`, an `aria-label` with its value, and an invisible hit area so a zero-length bar can still be inspected. A readout line under the figure (`data-readout`, `aria-live="polite"`) shows the active mark. `V7` (beam `B(θ)`) and `V8` (PSF cross-section) add a crosshair steered with `←` `→` (`Shift` for larger steps) that recomputes the value from the same formula that draws the curve. Readout text is built from the same receipt values the SVG draws; existing SVG text and `<title>` elements are kept. A compact `V4` gauge (`data-viz="V4-gauge"`) shows only the reported headline on the Overview, emerald when verified and amber when illustrative channels are included.
 
 ### Contributions & Provenance and the Typed Queue Contract (Shipped — `v0.3.0d`)
 Rules for `web/src/views/ContributionsView.tsx`, `web/src/components/contract.tsx`, and the contract strip in `QueueView.tsx`:
@@ -97,3 +119,5 @@ Every PR touching `web/` must verify:
 - [ ] Every new toggle has a plain-English label, dynamic 1-line caption, and `?` explanation.
 - [ ] All `data_tier` colors match Section 1 and illustrative data never visually merges into verified bounds.
 - [ ] Any Easter egg passes `prefers-reduced-motion`, leaves receipts/numbers untouched, and is dismissible.
+- [ ] Every fold, tab and popover follows the Section 1.1 fold rules: no hidden warning, content kept in the document, visibility only, motion-safe.
+- [ ] Charts with readouts stay keyboard-operable and their readout text matches the drawn values.

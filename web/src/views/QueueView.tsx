@@ -4,7 +4,8 @@ import { evidenceLine, fmtRatio, isGaiaDr4Evidence, parity } from "../lib/gaiaDr
 import { BoedScatter } from "../components/charts/BoedScatter";
 import { ContractStrip, HashCopy, hasTypedSteps } from "../components/contract";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
-import { Command, Control, ErrorBox, Hash, Loading, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
+import { Command, Control, ErrorBox, Hash, Loading, Metric, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
+import { queueTally } from "../lib/disclosure";
 import { AGENT_DOCS, ONBOARDING_MISSION_ID, ONBOARDING_PILL, fmtUtc, hexOrNull } from "../lib/contributions";
 import { QUEUE_TAB_CONTROL, queueTabCaption, type QueueTab } from "../lib/controls";
 import { fmtFalseAlarm, fmtInterval, fmtPValue } from "../lib/largeN";
@@ -52,15 +53,19 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
   const [tab, setTab] = useState<QueueTab>("t1");
   const q = useApi(() => get<Queue>("/api/queue"), []);
   const runs = useApi(() => get<{ runs: RunSummary[]; limit: number }>("/api/runs"), []);
-  const focusTab = q.data ? tabOfJob(q.data, focusJob) : null;
+  // A jump from this view's own spotlight cards (n re-triggers a repeated jump to the same job).
+  const [jump, setJump] = useState<{ id: string; n: number } | null>(null);
+  useEffect(() => setJump(null), [focusJob]);
+  const focus = jump?.id ?? focusJob;
+  const focusTab = q.data ? tabOfJob(q.data, focus) : null;
   useEffect(() => {
     if (focusTab) setTab(focusTab);
-  }, [focusTab, focusJob]);
+  }, [focusTab, focus, jump?.n]);
   useEffect(() => {
-    if (!focusJob || focusTab !== tab) return;
+    if (!focus || focusTab !== tab) return;
     // Instant jump (no smooth scrolling), so it is motion-safe by construction.
-    document.getElementById(`job-${focusJob}`)?.scrollIntoView({ block: "start" });
-  }, [focusJob, focusTab, tab]);
+    document.getElementById(`job-${focus}`)?.scrollIntoView({ block: "start" });
+  }, [focus, focusTab, tab, jump?.n]);
   const listed = q.data ? (tab === "t1" ? q.data.tier1_archival : q.data.tier0_compute) : null;
   const counts = listed
     ? { total: listed.length, completed: listed.filter((j) => j.status === "completed").length, open: listed.filter((j) => j.status === "open").length }
@@ -68,6 +73,7 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
   return (
     <div className="view">
       {q.data ? <QueueProvenance q={q.data} /> : <p className="eyebrow">Split BOED action queue</p>}
+      {q.data ? <QueueSummary q={q.data} onOpen={(id) => setJump((j) => ({ id, n: (j?.n ?? 0) + 1 }))} /> : null}
       <div className="controls controls-grid">
         <Control label={QUEUE_TAB_CONTROL.label} help={QUEUE_TAB_CONTROL.help} caption={queueTabCaption(tab, counts, readOnly)} full>
           <div className="tabs tabs-lg tabs-tall" role="radiogroup" aria-label={QUEUE_TAB_CONTROL.label}>
@@ -86,9 +92,9 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
       {!q.data ? (
         <Loading what="queue" />
       ) : tab === "t1" ? (
-        <Tier1 q={q.data} focusJob={focusJob} />
+        <Tier1 q={q.data} focusJob={focus} />
       ) : (
-        <Tier0 q={q.data} readOnly={readOnly} focusJob={focusJob} onChange={() => (q.reload(), runs.reload())} />
+        <Tier0 q={q.data} readOnly={readOnly} focusJob={focus} onChange={() => (q.reload(), runs.reload())} />
       )}
       <Panel title="Recent receipts" aside={<button className="btn btn-xs" onClick={runs.reload}>refresh</button>}>
         {runs.error ? <ErrorBox error={runs.error} /> : null}
@@ -131,6 +137,78 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
   );
 }
 
+/**
+ * Top summary strip of the queue: completion per tier, and the two pilot missions up front
+ * (Pilot Mission 1, the $0 offline way in; Pilot Mission 3, the Gaia DR4 audit). Every value
+ * is read from GET /api/queue; a card whose job the queue does not hold is not drawn.
+ */
+export function QueueSummary({ q, onOpen }: { q: Queue; onOpen: (jobId: string) => void }) {
+  const tally = queueTally(q);
+  const m1 = q.tier0_compute.find((j) => j.job_id === ONBOARDING_MISSION_ID) ?? null;
+  const m3 = q.tier1_archival.find((j) => isGaiaDr4Evidence(j.linked_evidence)) ?? null;
+  const m3ev = m3 && isGaiaDr4Evidence(m3.linked_evidence) ? m3.linked_evidence : null;
+  const m3parity = m3ev ? parity(m3ev.mirror_verification) : null;
+  return (
+    <div className="metric-strip queue-summary" aria-label="queue summary">
+      {tally ? (
+        <Metric
+          data="tier1"
+          label="Tier-1 archival"
+          value={`${tally.tier1.closed}/${tally.tier1.total}`}
+          takeaway="completed · live-archive jobs run from a terminal, ranked by EIG bits/hr"
+        />
+      ) : null}
+      {tally ? (
+        <Metric
+          data="tier0"
+          label="Tier-0 compute"
+          value={`${tally.tier0.closed}/${tally.tier0.total}`}
+          takeaway="completed · offline, seeded, byte-for-byte replay (0 bits by construction)"
+        />
+      ) : null}
+      {m1 ? (
+        <article className="metric metric-pilot" data-metric="pilot-1">
+          <p className="eyebrow">Pilot Mission 1 · start here</p>
+          <p className="metric-value">
+            <span className="onboard-pill">{ONBOARDING_PILL}</span>
+          </p>
+          <p className="metric-take small">
+            <code>{m1.job_id}</code> <StatusPill status={m1.status} />
+          </p>
+          <p className="metric-extra">
+            <button type="button" className="btn btn-xs" onClick={() => onOpen(m1.job_id)}>
+              Open in Tier-0 compute →
+            </button>
+          </p>
+        </article>
+      ) : null}
+      {m3 && m3ev ? (
+        <article className="metric metric-pilot" data-metric="pilot-3">
+          <p className="eyebrow">Pilot Mission 3 · Gaia DR4 audit</p>
+          <p className="metric-value num">{m3ev.decision.outcome}</p>
+          <p className="metric-take small">
+            <TierBadge tier={m3ev.artifact_data_tier} />{" "}
+            {m3parity ? (
+              <span className={m3parity.ok ? "chip chip-settled" : "chip chip-problem"}>
+                <span className="chip-key">mirrors</span>
+                <span className="chip-val">
+                  {m3parity.ok ? "✓ " : ""}
+                  {m3parity.label}
+                </span>
+              </span>
+            ) : null}
+          </p>
+          <p className="metric-extra">
+            <button type="button" className="btn btn-xs" onClick={() => onOpen(m3.job_id)}>
+              Open in Tier-1 archival →
+            </button>
+          </p>
+        </article>
+      ) : null}
+    </div>
+  );
+}
+
 export function Tier1({ q, focusJob = null }: { q: Queue; focusJob?: string | null }) {
   return (
     <Panel
@@ -146,7 +224,13 @@ export function Tier1({ q, focusJob = null }: { q: Queue; focusJob?: string | nu
               <span className="rank num">#{i + 1}</span> <b>{j.job_id}</b> <StatusPill status={j.status} />
             </header>
             <p>{j.title}</p>
-            <ContractStrip job={j} />
+            <ContractStrip job={j}>
+              {j.commands.report ? <Command text={j.commands.report} /> : null}
+              {/* The typed steps already carry the claim; the raw string is a fallback for a
+                  server that predates them. */}
+              {hasTypedSteps(j) ? null : <Command text={j.commands.claim} />}
+              {j.commands.script ? <Command text={j.commands.script} /> : <p className="muted small">script: {j.archival_script}</p>}
+            </ContractStrip>
             <div className="job-stats num">
               <span>EIG {fmtNum(j.expected_eig_bits, 4)} bits</span>
               <span>utility {fmtNum(j.utility_score, 4)} bits/hr</span>
@@ -186,11 +270,6 @@ export function Tier1({ q, focusJob = null }: { q: Queue; focusJob?: string | nu
                 )}
               </div>
             ) : null}
-            {j.commands.report ? <Command text={j.commands.report} /> : null}
-            {/* The typed steps above already carry the claim; the raw string is a fallback
-                for a server that predates them. */}
-            {hasTypedSteps(j) ? null : <Command text={j.commands.claim} />}
-            {j.commands.script ? <Command text={j.commands.script} /> : <p className="muted small">script: {j.archival_script}</p>}
           </article>
         );
       })}
@@ -322,7 +401,12 @@ function Tier0Row({ j, readOnly, onChange, focused = false }: { j: Tier0Job; rea
       <p>{j.diagnostic_impact}</p>
       <p className="muted small">{j.eig_note}</p>
       {onboarding ? <OnboardingCallout estCpuSeconds={j.est_cpu_seconds} /> : null}
-      <ContractStrip job={j} />
+      <ContractStrip job={j}>
+        {/* The typed steps already carry run and replay; the raw strings are a fallback for
+            a server that predates them. */}
+        {!hasTypedSteps(j) && readOnly === true ? <Command text={j.commands.run} /> : null}
+        {hasTypedSteps(j) ? null : <Command text={j.commands.replay} />}
+      </ContractStrip>
       <div className="job-stats num">
         <span>cpu ≈ {j.est_cpu_seconds.toFixed(0)} s</span>
         <span>
@@ -345,10 +429,6 @@ function Tier0Row({ j, readOnly, onChange, focused = false }: { j: Tier0Job; rea
         </button>
         {gate.notice ? <span className="ro-notice">{gate.notice}</span> : null}
       </div>
-      {/* The typed steps above already carry run and replay; the raw strings are a
-          fallback for a server that predates them. */}
-      {!hasTypedSteps(j) && readOnly === true ? <Command text={j.commands.run} /> : null}
-      {hasTypedSteps(j) ? null : <Command text={j.commands.replay} />}
       {err ? <ErrorBox error={err instanceof ApiError ? err : err} /> : null}
       {rep ? (
         <p className={rep.match ? "ok" : "bad"}>

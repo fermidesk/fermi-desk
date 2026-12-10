@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { ApiError } from "../api";
 import { shortSha, tierClass, worstTier, type TierClass } from "../lib/format";
 
@@ -228,6 +228,129 @@ export function SegOptions<T extends string>({
         </button>
       ))}
     </div>
+  );
+}
+
+/**
+ * Section tabs of a dense drill-down (DESIGN.md Sec. 1 law 4 and Sec. 2). A legible control
+ * like any other: plain-English label, `?` popover, and a one-line caption that follows the
+ * active tab. WAI-ARIA tab pattern with a roving tabindex: Left / Right / Home / End move
+ * between tabs. Switching a tab only changes what is shown, never a number.
+ */
+export function SubTabs<T extends string>({
+  label,
+  idPrefix,
+  tabs,
+  value,
+  onChange,
+  help,
+}: {
+  label: string;
+  /** Prefix of the tab / panel ids (one per view). */
+  idPrefix: string;
+  tabs: readonly { id: T; label: string; sub: string; caption: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  help: HelpProps;
+}) {
+  const active = tabs.find((t) => t.id === value) ?? tabs[0];
+  const move = (e: ReactKeyboardEvent<HTMLButtonElement>, i: number) => {
+    const n = tabs.length;
+    const to = e.key === "ArrowRight" ? (i + 1) % n : e.key === "ArrowLeft" ? (i - 1 + n) % n : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : null;
+    if (to === null) return;
+    e.preventDefault();
+    const next = tabs[to]!;
+    onChange(next.id);
+    document.getElementById(`${idPrefix}-tab-${next.id}`)?.focus();
+  };
+  return (
+    <div className="subtabs ctl-anchor" data-subtabs={idPrefix}>
+      <span className="ctl-label">
+        {label} <HelpPopover label={label} {...help} />
+      </span>
+      <div className="subtab-row" role="tablist" aria-label={label}>
+        {tabs.map((t, i) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            id={`${idPrefix}-tab-${t.id}`}
+            aria-selected={t.id === value}
+            aria-controls={`${idPrefix}-panel`}
+            tabIndex={t.id === value ? 0 : -1}
+            className={t.id === value ? "subtab on" : "subtab"}
+            data-tab={t.id}
+            onClick={() => onChange(t.id)}
+            onKeyDown={(e) => move(e, i)}
+          >
+            <span className="seg-plain">{t.label}</span>
+            <span className="seg-enum">{t.sub}</span>
+          </button>
+        ))}
+      </div>
+      <span className="ctl-caption" aria-live="polite">
+        {active?.caption}
+      </span>
+    </div>
+  );
+}
+
+/** The panel a `SubTabs` row controls (keyed by the active tab so it re-enters on switch). */
+export function TabPanel({ idPrefix, value, children }: { idPrefix: string; value: string; children: ReactNode }) {
+  return (
+    <div key={value} role="tabpanel" id={`${idPrefix}-panel`} aria-labelledby={`${idPrefix}-tab-${value}`} className="tabpanel" data-panel={value}>
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Progressive disclosure: a native <details>. Its content stays in the document (searchable
+ * with Ctrl+F, present in static markup), it is keyboard-operable by default, and it changes
+ * only what is shown. `lazy` defers rendering of heavy content until first opened.
+ */
+export function Disclosure({
+  summary,
+  children,
+  className = "",
+  defaultOpen = false,
+  lazy = false,
+  data,
+}: {
+  summary: ReactNode;
+  children: ReactNode;
+  className?: string;
+  defaultOpen?: boolean;
+  /** Render children only once the panel has been opened (for very long tables). */
+  lazy?: boolean;
+  /** Value of the data-disclosure attribute (a stable hook for audits and tests). */
+  data?: string;
+}) {
+  const [opened, setOpened] = useState(defaultOpen);
+  return (
+    <details
+      className={`disclose ${className}`}
+      open={defaultOpen || undefined}
+      data-disclosure={data}
+      onToggle={(e) => {
+        if ((e.currentTarget as HTMLDetailsElement).open) setOpened(true);
+      }}
+    >
+      <summary>{summary}</summary>
+      <div className="disclose-body">{!lazy || opened ? children : null}</div>
+    </details>
+  );
+}
+
+/** One compact metric of a summary strip: eyebrow, primary value, one-line takeaway. */
+export function Metric({ label, value, takeaway, extra, data, className = "" }: { label: ReactNode; value: ReactNode; takeaway: ReactNode; extra?: ReactNode; data?: string; className?: string }) {
+  return (
+    <article className={`metric ${className}`} data-metric={data}>
+      <p className="eyebrow">{label}</p>
+      <p className="metric-value num">{value}</p>
+      <p className="metric-take small">{takeaway}</p>
+      {extra ? <p className="metric-extra">{extra}</p> : null}
+    </article>
   );
 }
 

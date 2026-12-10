@@ -2,7 +2,8 @@ import { useMemo, useState } from "react";
 import { get, type BackgroundFieldBlock, type BeamPair, type GaiaDr4Block, type GaiaDr4Summary, type PointingCentreAudit, type RadioDrill, type Target } from "../api";
 import { BeamRolloff } from "../components/charts/BeamRolloff";
 import { HipWink } from "../components/eggs";
-import { Command, Control, ErrorBox, Hash, HelpPopover, Loading, Panel, TierBadge, useApi } from "../components/ui";
+import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
+import { RADIO_TABS, RADIO_TABS_HELP, type RadioTab } from "../lib/disclosure";
 import { PAIR_FILTER_CONTROL, pairFilterCaption } from "../lib/controls";
 import {
   attenuationHeadline,
@@ -36,30 +37,129 @@ const LABELS: Record<string, string> = {
 
 export function RadioDrilldown() {
   const { data, error, loading } = useApi(() => get<RadioDrill>("/api/radio/drilldown"), []);
+  // The Gaia DR4 audit is its own request (the drill-down never waits for it), fetched once
+  // here so the summary strip can show its verdict and the tab does not refetch on switch.
+  const gaia = useApi(() => get<GaiaDr4Block>("/api/radio/gaia-dr4"), []);
+  const [tab, setTab] = useState<RadioTab>("survey");
   if (error) return <ErrorBox error={error} />;
   if (loading || !data) return <Loading what="radio drill-down" />;
+  const a = data.hip1692_audit;
+  const hipFactor = a.distances[a.canonical_label]?.eirp_factor_vs_legacy ?? null;
+  const g = gaia.data;
+  const gaiaOutcome = g ? (g.promoted ? verdict(g).outcome : "not promoted") : gaia.error ? "unavailable" : "…";
+  const gaiaParity = g?.promoted ? parity(g.mirror_verification) : null;
   return (
     <div className="view">
       <p className="eyebrow">
         Radio drill-down · {data.survey_id} · <TierBadge tier={data.data_tier} /> · catalog <Hash sha={data.catalog_sha256} />
       </p>
-      <HipCard d={data} />
-      <Panel
-        title={`${data.n_targets} targets: distance vs minimum detectable EIRP (log-log)`}
-        aside={
-          <span className="legend">
-            <i className="dot dot-archive" /> gaia_dr3_parallax <TierBadge tier="reproduced_archive" />
-            <i className="dot dot-published" /> isaacson_2017_vizier <TierBadge tier="published_catalog" />
-            <i className="dot dot-hip" /> HIP 1692
-          </span>
-        }
-      >
-        <Scatter targets={data.targets} fmin={data.f_min_w_m2} />
-      </Panel>
-      <GaiaDr4Audit />
-      <Pairs pairs={data.beam_sharing_pairs} fwhm={data.beam_fwhm_arcmin} note={data.beam_sharing_interpretation} />
-      <BackgroundField block={data.background_field} />
+      <div className="metric-strip" aria-label="radio summary">
+        <Metric
+          data="targets"
+          label="Targets surveyed"
+          value={fmtCount(data.n_targets)}
+          takeaway={`Breakthrough Listen primaries, zero detections · F_min = ${data.f_min_w_m2.toExponential(2)} W m⁻²`}
+          extra={<TierBadge tier={data.data_tier} />}
+        />
+        <Metric
+          data="hip1692"
+          label={`${a.target_name} distance revision`}
+          value={fmtMultiplier(hipFactor)}
+          takeaway="EIRP_min floor vs the legacy catalog distance (adversary finding)"
+          extra={<span className={`pill pill-${a.status}`}>{a.status}</span>}
+        />
+        <Metric
+          data="gaia-dr4"
+          label="Gaia DR4 astrometric audit"
+          value={gaiaOutcome}
+          takeaway={g?.promoted ? `${g.counts.n_distinct_targets} primaries · non-destructive overlay, headline unchanged` : "Pilot Mission 3 overlay"}
+          extra={
+            gaiaParity ? (
+              <span className={gaiaParity.ok ? "chip chip-settled" : "chip chip-problem"}>
+                <span className="chip-key">mirrors</span>
+                <span className="chip-val">
+                  {gaiaParity.ok ? "✓ " : ""}
+                  {gaiaParity.label}
+                </span>
+              </span>
+            ) : null
+          }
+        />
+      </div>
+      <SubTabs label="Radio section" idPrefix="radio" tabs={RADIO_TABS} value={tab} onChange={setTab} help={RADIO_TABS_HELP} />
+      <TabPanel idPrefix="radio" value={tab}>
+        {tab === "survey" ? (
+          <>
+            <HipCard d={data} />
+            <Panel
+              title={`${data.n_targets} targets: distance vs minimum detectable EIRP (log-log)`}
+              aside={
+                <span className="legend">
+                  <i className="dot dot-archive" /> gaia_dr3_parallax <TierBadge tier="reproduced_archive" />
+                  <i className="dot dot-published" /> isaacson_2017_vizier <TierBadge tier="published_catalog" />
+                  <i className="dot dot-hip" /> HIP 1692
+                </span>
+              }
+            >
+              <Scatter targets={data.targets} fmin={data.f_min_w_m2} />
+            </Panel>
+            <TargetTable targets={data.targets} spot={a.target_name} />
+          </>
+        ) : null}
+        {tab === "gaia" ? <GaiaDr4Audit state={gaia} /> : null}
+        {tab === "beam" ? (
+          <>
+            <BackgroundField block={data.background_field} />
+            <Pairs pairs={data.beam_sharing_pairs} fwhm={data.beam_fwhm_arcmin} note={data.beam_sharing_interpretation} />
+          </>
+        ) : null}
+      </TabPanel>
     </div>
+  );
+}
+
+/** The full 692-target table, rendered only once opened (it is long). */
+function TargetTable({ targets, spot }: { targets: Target[]; spot: string }) {
+  return (
+    <Disclosure
+      lazy
+      className="panel-disclose"
+      data="target-table"
+      summary={
+        <>
+          Show the full {fmtCount(targets.length)}-target table <span className="muted small">· catalog order · distance source and tier per row</span>
+        </>
+      }
+    >
+      <div className="scroll-x table-scroll">
+        <table className="tbl tbl-compact" aria-label="all radio targets">
+          <thead>
+            <tr>
+              <th>target</th>
+              <th className="r">distance [pc]</th>
+              <th>distance source</th>
+              <th className="r">legacy [pc]</th>
+              <th className="r">EIRP_min [W]</th>
+              <th className="r">revision</th>
+            </tr>
+          </thead>
+          <tbody>
+            {targets.map((t) => (
+              <tr key={t.target_name} className={t.target_name === spot ? "row-spot" : ""}>
+                <td>{t.target_name}</td>
+                <td className="r num">{t.dist_pc.toFixed(2)}</td>
+                <td>
+                  {t.dist_source} <TierBadge tier={SOURCE_TIER[t.dist_source] ?? null} />
+                </td>
+                <td className="r num">{t.dist_legacy_pc === null ? "—" : t.dist_legacy_pc.toFixed(2)}</td>
+                <td className="r num">{t.eirp_min_w.toExponential(3)}</td>
+                <td className="r num">{t.eirp_revision_factor ? `×${fmtNum(t.eirp_revision_factor)}` : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Disclosure>
   );
 }
 
@@ -70,8 +170,8 @@ export function RadioDrilldown() {
  * (cyan); the verdict and chips are outcome-neutral; amber marks only a caveat a reader must
  * see (a high-RUWE source without an NSS solution). Gaia ids are rendered as received strings.
  */
-function GaiaDr4Audit() {
-  const { data, error, loading } = useApi(() => get<GaiaDr4Block>("/api/radio/gaia-dr4"), []);
+function GaiaDr4Audit({ state }: { state: { data: GaiaDr4Block | null; error: unknown; loading: boolean } }) {
+  const { data, error, loading } = state;
   const title = "Gaia DR4 Astrometric Audit";
   if (error) {
     return (
@@ -147,19 +247,30 @@ export function GaiaDr4Section({ s }: { s: GaiaDr4Summary }) {
           </div>
         ))}
       </div>
-      <p className="small muted">
-        Overlay <code className="num">{prov.path}</code> · SHA-256 <Hash sha={prov.file_sha256} n={16} /> · content <Hash sha={prov.content_sha256} n={16} /> · built
-        at <Hash sha={prov.code_git_sha} n={12} /> · {prov.n_query_batches} archive batches over {prov.pinned_tables.length} pinned tables ·{" "}
-        <span className="num">{utcWindow(prov.query_window_utc)}</span> · locked catalog <Hash sha={prov.bl_692_csv_sha256} n={12} /> unmodified
-      </p>
-
       <p className="eyebrow">{shiftTitle(s)}</p>
       <GaiaTable rows={shiftRows(s)} label="major EIRP shifts" />
       <p className="small muted">{magnitudeLine(s)}.</p>
+      <p className="caveat small">{s.tier_note}</p>
 
-      <p className="eyebrow">Sentinel &amp; catalog diagnostics</p>
-      <GaiaTable rows={diagnosticRows(s)} label="sentinel and catalog diagnostics" withTags />
-      <p className="small muted">{s.display_flags.note}</p>
+      <Disclosure
+        data="gaia-diagnostics"
+        summary={
+          <>
+            Sentinel &amp; catalog diagnostics <span className="muted small">· {diagnosticRows(s).length} rows</span>
+          </>
+        }
+      >
+        <GaiaTable rows={diagnosticRows(s)} label="sentinel and catalog diagnostics" withTags />
+        <p className="small muted">{s.display_flags.note}</p>
+      </Disclosure>
+      <Disclosure data="gaia-provenance" summary="Overlay provenance, digests & CLI">
+        <p className="small muted">
+          Overlay <code className="num">{prov.path}</code> · SHA-256 <Hash sha={prov.file_sha256} n={16} /> · content <Hash sha={prov.content_sha256} n={16} /> · built
+          at <Hash sha={prov.code_git_sha} n={12} /> · {prov.n_query_batches} archive batches over {prov.pinned_tables.length} pinned tables ·{" "}
+          <span className="num">{utcWindow(prov.query_window_utc)}</span> · locked catalog <Hash sha={prov.bl_692_csv_sha256} n={12} /> unmodified
+        </p>
+        <Command text={s.commands.report} />
+      </Disclosure>
       <details>
         <summary>the overlay's own caveats ({s.caveats.length})</summary>
         <ul className="small">
@@ -168,8 +279,6 @@ export function GaiaDr4Section({ s }: { s: GaiaDr4Summary }) {
           ))}
         </ul>
       </details>
-      <p className="caveat small">{s.tier_note}</p>
-      <Command text={s.commands.report} />
     </Panel>
   );
 }
@@ -390,36 +499,46 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
           </div>
         </div>
 
-        <div className="cards2">
-          <div>
-            <p className="eyebrow">distance cuts (every sighting counted)</p>
-            <table className="tbl tbl-compact">
-              <tbody>
-                {distanceCutRows(p.distance_cuts).map((r) => (
-                  <tr key={r.label} className={kindClass(r.kind)}>
-                    <td className={r.kind === "drop" || r.kind === "keep" ? "indent" : ""}>{r.label}</td>
-                    <td className="r num">{fmtCount(r.value)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <Disclosure
+          data="bg-arithmetic"
+          summary={
+            <>
+              Distance cuts &amp; de-duplication against the 692 primaries{" "}
+              {dedupCloses(mp) ? <span className="ok small">✓ arithmetic closes</span> : <span className="bad small">COUNTS DO NOT CLOSE</span>}
+            </>
+          }
+        >
+          <div className="cards2">
+            <div>
+              <p className="eyebrow">distance cuts (every sighting counted)</p>
+              <table className="tbl tbl-compact">
+                <tbody>
+                  {distanceCutRows(p.distance_cuts).map((r) => (
+                    <tr key={r.label} className={kindClass(r.kind)}>
+                      <td className={r.kind === "drop" || r.kind === "keep" ? "indent" : ""}>{r.label}</td>
+                      <td className="r num">{fmtCount(r.value)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div>
+              <p className="eyebrow">
+                de-duplication against the 692 primaries {dedupCloses(mp) ? <span className="ok">✓ arithmetic closes</span> : <span className="bad">COUNTS DO NOT CLOSE</span>}
+              </p>
+              <table className="tbl tbl-compact">
+                <tbody>
+                  {dedupRows(mp, d).map((r) => (
+                    <tr key={r.label} className={kindClass(r.kind)}>
+                      <td className={r.kind === "drop" || r.kind === "keep" ? "indent" : ""}>{r.label}</td>
+                      <td className="r num">{fmtCount(r.value)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
-          <div>
-            <p className="eyebrow">
-              de-duplication against the 692 primaries {dedupCloses(mp) ? <span className="ok">✓ arithmetic closes</span> : <span className="bad">COUNTS DO NOT CLOSE</span>}
-            </p>
-            <table className="tbl tbl-compact">
-              <tbody>
-                {dedupRows(mp, d).map((r) => (
-                  <tr key={r.label} className={kindClass(r.kind)}>
-                    <td className={r.kind === "drop" || r.kind === "keep" ? "indent" : ""}>{r.label}</td>
-                    <td className="r num">{fmtCount(r.value)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        </Disclosure>
 
         <div className="caveat">
           <b>suspected_unmatched_primary = {d.n_suspected_unmatched_primary}</b> rows ({d.n_suspected_unmatched_primary_stars} distinct stars beside{" "}
@@ -463,37 +582,38 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
           </div>
         ) : null}
 
-        <p className="eyebrow">scope — this is the method of Wlodarczyk-Sroka et al. (2020), not their catalogue</p>
-        <div className="scroll-x">
-          <table className="tbl tbl-compact">
-            <thead>
-              <tr>
-                <th></th>
-                <th>
-                  retrieved here <TierBadge tier={p.scope.retrieved.data_tier} />
-                </th>
-                <th>
-                  Wlodarczyk-Sroka et al. (2020) <TierBadge tier={p.scope.published.data_tier} />
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {scopeRows(p.scope).map((r) => (
-                <tr key={r.field}>
-                  <td className="muted">{r.field}</td>
-                  <td className="num">{r.retrieved}</td>
-                  <td className="num">
-                    {r.published}
-                    {r.caveat ? <span className="warn small"> ({r.caveat})</span> : null}
-                  </td>
+        <Disclosure data="bg-scope" summary="Scope — this is the method of Wlodarczyk-Sroka et al. (2020), not their catalogue">
+          <div className="scroll-x">
+            <table className="tbl tbl-compact">
+              <thead>
+                <tr>
+                  <th></th>
+                  <th>
+                    retrieved here <TierBadge tier={p.scope.retrieved.data_tier} />
+                  </th>
+                  <th>
+                    Wlodarczyk-Sroka et al. (2020) <TierBadge tier={p.scope.published.data_tier} />
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <p className="muted small">
-          {p.scope.statement} {p.scope.published.citation}.
-        </p>
+              </thead>
+              <tbody>
+                {scopeRows(p.scope).map((r) => (
+                  <tr key={r.field}>
+                    <td className="muted">{r.field}</td>
+                    <td className="num">{r.retrieved}</td>
+                    <td className="num">
+                      {r.published}
+                      {r.caveat ? <span className="warn small"> ({r.caveat})</span> : null}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="muted small">
+            {p.scope.statement} {p.scope.published.citation}.
+          </p>
+        </Disclosure>
       </Panel>
 
       <Panel
@@ -594,50 +714,54 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
           {att.validation_sample.beam_response.min.toFixed(3)} (cone edge = {att.beam_response_at_cone_edge}), from the exact validation sample of{" "}
           {fmtCount(att.validation_sample.n_stars)} stars.
         </p>
-        <div className="cards2">
-          <table className="tbl tbl-compact">
-            <thead>
-              <tr>
-                <th>quantile</th>
-                <th className="r">background distance [pc]</th>
-                <th className="r">background EIRP_min</th>
-                <th className="r">primary EIRP_min (on-axis)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(["p05", "p25", "p50", "p75", "p95"] as const).map((q) => (
-                <tr key={q}>
-                  <td className="num">{q}</td>
-                  <td className="r num">{fmtCount(att.background_distance_pc[q])}</td>
-                  <td className="r num">{fmtWatts(att.background_eirp_min_w[q])}</td>
-                  <td className="r num">{fmtWatts(att.primary_eirp_min_w[q])}</td>
+        <Disclosure data="bg-attenuation" summary="Distance and EIRP_min quantiles, and cumulative counts by EIRP_min decade">
+          <div className="cards2">
+            <table className="tbl tbl-compact">
+              <thead>
+                <tr>
+                  <th>quantile</th>
+                  <th className="r">background distance [pc]</th>
+                  <th className="r">background EIRP_min</th>
+                  <th className="r">primary EIRP_min (on-axis)</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          <table className="tbl tbl-compact">
-            <thead>
-              <tr>
-                <th>EIRP_min at or below</th>
-                <th className="r">background stars (cumulative)</th>
-              </tr>
-            </thead>
-            <tbody>
-              {block.shells.eirp_min_cumulative_by_decade.map((s) => (
-                <tr key={s.eirp_min_max_w}>
-                  <td className="num">{s.eirp_min_max_w.toExponential(0)} W</td>
-                  <td className="r num">{fmtCount(s.n_stars)}</td>
+              </thead>
+              <tbody>
+                {(["p05", "p25", "p50", "p75", "p95"] as const).map((q) => (
+                  <tr key={q}>
+                    <td className="num">{q}</td>
+                    <td className="r num">{fmtCount(att.background_distance_pc[q])}</td>
+                    <td className="r num">{fmtWatts(att.background_eirp_min_w[q])}</td>
+                    <td className="r num">{fmtWatts(att.primary_eirp_min_w[q])}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <table className="tbl tbl-compact">
+              <thead>
+                <tr>
+                  <th>EIRP_min at or below</th>
+                  <th className="r">background stars (cumulative)</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <p className="muted small">
-          {att.decomposition_of_the_median_ratio.note}. Shells exclude the 692 primaries (they are de-duplicated before binning), so the lowest-EIRP_min
-          shells are nearly empty: the nearby, sensitive stars are the primaries themselves.
-        </p>
-        <Command text={block.commands.report} />
-        <Command text={block.commands.merged_physical} />
+              </thead>
+              <tbody>
+                {block.shells.eirp_min_cumulative_by_decade.map((s) => (
+                  <tr key={s.eirp_min_max_w}>
+                    <td className="num">{s.eirp_min_max_w.toExponential(0)} W</td>
+                    <td className="r num">{fmtCount(s.n_stars)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="muted small">
+            {att.decomposition_of_the_median_ratio.note}. Shells exclude the 692 primaries (they are de-duplicated before binning), so the lowest-EIRP_min
+            shells are nearly empty: the nearby, sensitive stars are the primaries themselves.
+          </p>
+        </Disclosure>
+        <Disclosure data="bg-cli" summary="Show CLI steps">
+          <Command text={block.commands.report} />
+          <Command text={block.commands.merged_physical} />
+        </Disclosure>
       </Panel>
     </>
   );

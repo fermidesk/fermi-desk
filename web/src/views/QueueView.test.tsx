@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { CliInvocation, GaiaDr4LinkedEvidence, Queue, Tier0Job, Tier1Job } from "../api";
-import { GaiaDr4Evidence, QueueProvenance, Tier0, Tier1, tabOfJob } from "./QueueView";
+import { GaiaDr4Evidence, QueueProvenance, QueueSummary, Tier0, Tier1, tabOfJob } from "./QueueView";
 
 const SPEC_M1 = "cf3766958b4160dd2f69696c860e2980db98c00e6c84a2f0250960edffd625d4";
 const SPEC_M2 = "c3fad9d76514cd9fc36d8ebfd4dd8491771560ff1837c5540e1936832d892abd";
@@ -395,5 +395,25 @@ describe("Gaia DR4 audit linked evidence (completed by the pinned overlay)", () 
     expect(html).toContain("HIP 30756 350.60×");
     expect(html).toContain("HIP 39896 2.29× (high-RUWE binary caveat)");
     expect(html).toContain("Registered prediction 0 bits kept");
+  });
+
+  it("puts Pilot Mission 1 and Pilot Mission 3 up front in the queue summary strip", () => {
+    const m3 = { ...MISSION_2, job_id: "gaia_dr4_bl692_astrometric_audit", status: "completed", linked_evidence: ev } as Tier1Job;
+    const html = renderToStaticMarkup(<QueueSummary q={{ ...QUEUE, tier1_archival: [...QUEUE.tier1_archival, m3] }} onOpen={noop} />);
+    expect(html).toContain('data-metric="tier1"');
+    expect(text(html)).toContain("Tier-1 archival 2/3 completed"); // LEGACY_T1 and the Gaia job are completed
+    expect(html).toContain('data-metric="pilot-1"');
+    expect(text(html)).toContain("$0 Offline Onboarding (~10–15 min)");
+    expect(html).toContain(`<code>${M1}</code>`);
+    expect(html).toContain('data-metric="pilot-3"');
+    expect(html).toContain('<p class="metric-value num">qualified_null</p>');
+    expect(html).toContain("✓ dual-mirror verified");
+    expect(html).toContain('class="tier tier-archive"');
+  });
+
+  it("draws no Pilot Mission 3 card when no job carries the Gaia DR4 evidence", () => {
+    const html = renderToStaticMarkup(<QueueSummary q={QUEUE} onOpen={noop} />);
+    expect(html).not.toContain('data-metric="pilot-3"');
+    expect(html).toContain('data-metric="pilot-1"');
   });
 });
