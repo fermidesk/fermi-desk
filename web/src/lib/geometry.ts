@@ -44,7 +44,7 @@ interface ExpansionLike {
 }
 
 /**
- * Validity badge for one scored hypothesis. The green/cyan "VALID (FINITE GALAXY)" badge
+ * Validity badge for one scored hypothesis. The neutral "VALID (FINITE GALAXY)" badge
  * is shown ONLY when the server's receipt says `local_approx: valid_finite_galaxy`; it is
  * never inferred from the geometry the user selected, so a stale infinite-disk response
  * can never be dressed up as valid. Anything not explicitly valid is treated as violated.

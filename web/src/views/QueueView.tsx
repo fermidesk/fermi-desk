@@ -4,9 +4,9 @@ import { evidenceLine, fmtRatio, isGaiaDr4Evidence, parity } from "../lib/gaiaDr
 import { BoedScatter } from "../components/charts/BoedScatter";
 import { ContractStrip, HashCopy, hasTypedSteps } from "../components/contract";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
-import { Command, Control, ErrorBox, Hash, Loading, Metric, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
+import { Command, Control, ErrorBox, Hash, Loading, Metric, Panel, ScrollTable, StatusPill, TierBadge, useApi } from "../components/ui";
 import { queueTally } from "../lib/disclosure";
-import { AGENT_DOCS, ONBOARDING_MISSION_ID, ONBOARDING_PILL, fmtUtc, hexOrNull } from "../lib/contributions";
+import { AGENT_DOCS, ONBOARDING_MISSION_ID, ONBOARDING_PILL, REBUILD_COMMAND, fmtUtc, hexOrNull } from "../lib/contributions";
 import { QUEUE_TAB_CONTROL, queueTabCaption, type QueueTab } from "../lib/controls";
 import { fmtFalseAlarm, fmtInterval, fmtPValue } from "../lib/largeN";
 import { shortestTValidKyr, sweepSeries, type SweepRow } from "../lib/lookback";
@@ -66,6 +66,21 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
     // Instant jump (no smooth scrolling), so it is motion-safe by construction.
     document.getElementById(`job-${focus}`)?.scrollIntoView({ block: "start" });
   }, [focus, focusTab, tab, jump?.n]);
+  if (q.error) {
+    return (
+      <div className="view" role="alert">
+        <Panel title="Action queue unavailable" className="board-missing">
+          <p>
+            The desk could not load the queue{q.error instanceof ApiError ? ` (HTTP ${q.error.status})` : ""}.
+            Check the server connection. If the queue is missing, rebuild it in a writable checkout before serving it read-only.
+          </p>
+          <Command text={REBUILD_COMMAND} />
+          <p>To initialize a local queue from the registered jobs, run</p>
+          <Command text="uv run fermi-desk queue seed" />
+        </Panel>
+      </div>
+    );
+  }
   const listed = q.data ? (tab === "t1" ? q.data.tier1_archival : q.data.tier0_compute) : null;
   const counts = listed
     ? { total: listed.length, completed: listed.filter((j) => j.status === "completed").length, open: listed.filter((j) => j.status === "open").length }
@@ -86,7 +101,6 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
           </div>
         </Control>
       </div>
-      {q.error ? <ErrorBox error={q.error} /> : null}
       {/* Keep stale data on screen during reloads: unmounting the rows would discard
           the inline run viewer and replay verdict the user just produced. */}
       {!q.data ? (
@@ -97,8 +111,7 @@ export function QueueView({ readOnly, focusJob = null }: { readOnly: boolean | n
         <Tier0 q={q.data} readOnly={readOnly} focusJob={focus} onChange={() => (q.reload(), runs.reload())} />
       )}
       <Panel title="Recent receipts" aside={<button className="btn btn-xs" onClick={runs.reload}>refresh</button>}>
-        {runs.error ? <ErrorBox error={runs.error} /> : null}
-        {runs.data ? (
+        {runs.error ? <ErrorBox error={runs.error} /> : runs.data ? (
           runs.data.runs.length === 0 ? (
             <p className="muted">No receipts in runs/ yet.</p>
           ) : (
@@ -469,7 +482,7 @@ function RunViewer({ r }: { r: RunResult }) {
             tier="archive"
             caption="Each line is one geometry: the verified headline log10 BF recomputed with T fixed at each grid value. Red-ringed points are beyond that hypothesis pair's infinite-disk validity limit."
           />
-          <table className="tbl tbl-compact">
+          <ScrollTable className="tbl tbl-compact">
             <thead>
               <tr>
                 <th>geometry</th>
@@ -494,7 +507,7 @@ function RunViewer({ r }: { r: RunResult }) {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </ScrollTable>
         </>
       ) : (
         <p className="muted small">result keys: {Object.keys(res).join(", ")}</p>

@@ -1,11 +1,11 @@
-import { Suspense, lazy, useState } from "react";
+import { Suspense, lazy, useLayoutEffect, useRef, useState } from "react";
 import { get, type Health } from "./api";
 import { ObservatoryGlyph } from "./components/eggs";
 import { ProvenancePopover } from "./components/ProvenancePopover";
 import { ReferenceDrawer } from "./components/ReferenceDrawer";
 import { Loading, useApi } from "./components/ui";
 import type { View } from "./views/MacroDesk";
-import { Overview } from "./views/Overview";
+import { DEFAULT_COMPARE, Overview } from "./views/Overview";
 
 // Mission Control loads with the page; every other view is its own same-origin chunk, fetched
 // from this server on first visit (no CDN, no outside request), so first paint stays light.
@@ -37,9 +37,14 @@ const NAV_GROUPS: { label: string; items: { id: View; label: string; title?: str
   },
 ];
 
-export function App() {
+/** Navigation and the last applied comparison belong to the desk across view mounts. */
+export function useDesk() {
   const [view, setView] = useState<View>("overview");
-  const [seed, setSeed] = useState(42);
+  const [config, setConfig] = useState(DEFAULT_COMPARE);
+  // Reset before QueueView's job-specific scroll effect runs.
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0);
+  }, [view]);
   // A jump to one job of the Action Queue (e.g. Pilot Mission 1 from the Contributions view).
   const [queueFocus, setQueueFocus] = useState<string | null>(null);
   const go = (v: View) => {
@@ -50,12 +55,28 @@ export function App() {
     setQueueFocus(jobId);
     setView("queue");
   };
+  return { view, go, openJob, queueFocus, config, setConfig };
+}
+
+export function App() {
+  const { view, go, openJob, queueFocus, config, setConfig } = useDesk();
+  const { seed } = config;
+  const header = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const bar = header.current!;
+    // Health, the dirty-tree badge and text zoom can each add a row on mobile.
+    const measure = () => bar.parentElement?.style.setProperty("--header-height", `${bar.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, []);
   const health = useApi(() => get<Health>("/api/health"), []);
   const h = health.data;
   const served = h?.allowed_seeds ?? null;
   return (
     <div className="app">
-      <header className="prov" aria-label="desk status">
+      <header ref={header} className="prov" aria-label="desk status">
         <div className="brand">
           <ObservatoryGlyph /> Fermi Constraint Desk
         </div>
@@ -104,7 +125,7 @@ export function App() {
       <main>
         <Suspense fallback={<Loading what="view" />}>
           {view === "overview" ? <Overview health={h} go={go} /> : null}
-          {view === "macro" ? <MacroDesk seed={seed} setSeed={setSeed} go={go} allowedSeeds={served} /> : null}
+          {view === "macro" ? <MacroDesk config={config} setConfig={setConfig} go={go} allowedSeeds={served} /> : null}
           {view === "radio" ? <RadioDrilldown /> : null}
           {view === "infrared" ? <InfraredDrilldown seed={seed} /> : null}
           {view === "adversary" ? <AdversaryShelf seed={seed} /> : null}

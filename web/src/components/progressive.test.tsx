@@ -7,7 +7,7 @@ import type { Health, JobContract } from "../api";
 import { App } from "../App";
 import { RADIO_TABS, RADIO_TABS_HELP } from "../lib/disclosure";
 import { MacroDesk } from "../views/MacroDesk";
-import { Overview } from "../views/Overview";
+import { DEFAULT_COMPARE, Overview } from "../views/Overview";
 import { BoedScatter } from "./charts/BoedScatter";
 import { JeffreysBar } from "./charts/JeffreysBar";
 import { JeffreysGauge } from "./charts/JeffreysGauge";
@@ -73,7 +73,7 @@ describe("Overview: 5-second mission control", () => {
 });
 
 describe("Macro Desk: two-tier control deck", () => {
-  const html = renderToStaticMarkup(<MacroDesk seed={42} setSeed={noop} go={noop} />);
+  const html = renderToStaticMarkup(<MacroDesk config={DEFAULT_COMPARE} setConfig={noop} go={noop} />);
   const primary = html.slice(html.indexOf('aria-label="primary comparison controls"'), html.indexOf('data-disclosure="advanced-controls"'));
   const advanced = html.slice(html.indexOf('data-disclosure="advanced-controls"'), html.indexOf('data-stage="macro"'));
 

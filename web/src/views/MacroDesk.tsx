@@ -1,18 +1,15 @@
-import { useState } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import {
   post,
   type Channel,
   type CompareRequest,
   type CompareResponse,
-  type DiskProfile,
-  type Geometry,
-  type PointingMergePolicy,
   type RadioMode,
 } from "../api";
 import { GalaxySchematic } from "../components/charts/GalaxySchematic";
 import { JeffreysBar } from "../components/charts/JeffreysBar";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
-import { Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Panel, SegOptions, TierBadge, TierSetBadge, useApi } from "../components/ui";
+import { Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Panel, ScrollTable, SegOptions, TierBadge, TierSetBadge, useApi } from "../components/ui";
 import { advancedOverrides } from "../lib/disclosure";
 import {
   CHANNELS_CONTROL,
@@ -42,7 +39,6 @@ import { fmtTKyr, nodeSeries, shortestTValidKyr, sweepSummary, verifiedTerms } f
 import { fmtCount } from "../lib/background";
 import {
   CORRELATION_CAVEAT,
-  DEFAULT_MERGE_POLICY,
   EARTH_UNREACHED_HELP,
   MERGE_POLICY_CONTROL_LABEL,
   MERGE_POLICY_HELP,
@@ -52,7 +48,6 @@ import {
   flatBackgroundGuardActive,
   isEarthTerm,
   mergePolicyCaption,
-  mergePolicyRequest,
   mergeProvenanceRows,
   noteRulingTag,
 } from "../lib/merge";
@@ -83,51 +78,50 @@ const RADIO_MODES: readonly RadioMode[] = ["flat_probability", "distance_scaled_
 const TABLE_TABS: readonly TableTab[] = ["lr", "raw"];
 
 export function MacroDesk({
-  seed,
-  setSeed,
+  config,
+  setConfig,
   go,
   allowedSeeds = null,
 }: {
-  seed: number;
-  setSeed: (s: number) => void;
+  config: CompareRequest;
+  setConfig: Dispatch<SetStateAction<CompareRequest>>;
   go: (v: View) => void;
   /** Seeds a read-only host answers (/api/health); null on a local read-write server. */
   allowedSeeds?: readonly number[] | null;
 }) {
-  const [geometry, setGeometry] = useState<Geometry>("thin_disk_2d");
-  const [diskProfile, setDiskProfile] = useState<DiskProfile>("uniform");
-  const [marginalize, setMarginalize] = useState(false);
-  const [radioMode, setRadioMode] = useState<RadioMode>("flat_probability");
-  const [mergePolicy, setMergePolicy] = useState<PointingMergePolicy>(DEFAULT_MERGE_POLICY);
-  const [earth, setEarth] = useState(true);
-  const [channels, setChannels] = useState<Channel[]>(["radio", "infrared", "solar_system"]);
-  const [illustrative, setIllustrative] = useState(false);
+  const {
+    geometry_mode: geometry, disk_profile: diskProfile, marginalize_lookback: marginalize,
+    radio_mode: radioMode, pointing_merge_policy: mergePolicy, condition_on_earth_unreached: earth,
+    channels, include_illustrative: illustrative, seed,
+  } = config;
+  const change = <K extends keyof CompareRequest,>(key: K) => (value: CompareRequest[K]) =>
+    setConfig((prev) => prev[key] === value ? prev : { ...prev, [key]: value });
   const [seedText, setSeedText] = useState(String(seed));
   const [tab, setTab] = useState<TableTab>("lr");
 
-  const geo = geometryRequest({ geometry, diskProfile, marginalizeLookback: marginalize });
-  const req: CompareRequest = {
-    ...geo,
-    radio_mode: radioMode,
-    condition_on_earth_unreached: earth,
-    channels,
-    include_illustrative: illustrative,
-    seed,
-    ...mergePolicyRequest(mergePolicy),
-  };
-  const { data, error, loading } = useApi(
-    () => post<CompareResponse>("/api/compare", req),
-    [geometry, geo.disk_profile, marginalize, radioMode, mergePolicy, earth, channels.join(","), illustrative, seed],
-  );
+  const unserved = !!allowedSeeds && !allowedSeeds.includes(seed);
+  // useApi retains the last success during reloads. Match the exact configuration even
+  // on the first render after a change, before its fetch effect has started.
+  const comparison = useApi(async () => {
+    // Avoid a known rejection. If the host refuses an apparently valid seed,
+    // the same failure path still handles the server's HTTP 400.
+    if (unserved) return null;
+    const geo = geometryRequest({ geometry, diskProfile, marginalizeLookback: marginalize });
+    const response = await post<CompareResponse>("/api/compare", { ...config, ...geo });
+    return { config, response };
+  }, [config, unserved]);
+  const { error } = comparison;
+  const data = !unserved && !error && !comparison.loading && comparison.data?.config === config ? comparison.data.response : null;
+  const loading = !unserved && !error && !data;
 
   const toggleChannel = (c: Channel) =>
-    setChannels((cur) =>
-      cur.includes(c) ? (cur.length > 1 ? cur.filter((x) => x !== c) : cur) : [...cur, c].sort(),
+    change("channels")(
+      channels.includes(c) ? (channels.length > 1 ? channels.filter((x) => x !== c) : channels) : [...channels, c].sort(),
     );
   const commitSeed = () => {
     const s = parseSeed(seedText);
     if (s === null) setSeedText(String(seed));
-    else setSeed(s);
+    else change("seed")(s);
   };
 
   const res = data?.receipt.results;
@@ -178,7 +172,7 @@ export function MacroDesk({
     mergeGuardActive: guardActive,
   });
   const termTable = hl ? (
-    <table className="tbl">
+    <ScrollTable className="tbl">
       <thead>
         <tr>
           <th>term</th>
@@ -213,7 +207,7 @@ export function MacroDesk({
           );
         })}
       </tbody>
-    </table>
+    </ScrollTable>
   ) : null;
 
   return (
@@ -238,7 +232,7 @@ export function MacroDesk({
       {/* Primary controls: always visible. */}
       <div className="controls controls-grid controls-primary" role="group" aria-label="primary comparison controls">
         <Control label={GEOMETRY_CONTROL.label} help={GEOMETRY_CONTROL.help} caption={geometryCaption(geometry, tValidKyr)}>
-          <SegOptions label={GEOMETRY_CONTROL.label} value={geometry} options={GEOMETRY_OPTIONS} labels={GEOMETRY_CONTROL.options} onChange={setGeometry} />
+          <SegOptions label={GEOMETRY_CONTROL.label} value={geometry} options={GEOMETRY_OPTIONS} labels={GEOMETRY_CONTROL.options} onChange={change("geometry_mode")} />
         </Control>
         <Control
           label={RADIO_MODE_CONTROL.label}
@@ -246,11 +240,11 @@ export function MacroDesk({
           caption={radioModeCaption(radioMode, radioOn)}
           warn={radioOn && radioMode === "distance_scaled_eirp"}
         >
-          <SegOptions label={RADIO_MODE_CONTROL.label} value={radioMode} options={RADIO_MODES} labels={RADIO_MODE_CONTROL.options} onChange={setRadioMode} />
+          <SegOptions label={RADIO_MODE_CONTROL.label} value={radioMode} options={RADIO_MODES} labels={RADIO_MODE_CONTROL.options} onChange={change("radio_mode")} />
         </Control>
         <Control label={ILLUSTRATIVE_CONTROL.label} help={ILLUSTRATIVE_CONTROL.help} caption={illustrativeCaption(illustrative)} warn={illustrative}>
           <label className={`illus-toggle ${illustrative ? "on" : ""}`}>
-            <input type="checkbox" checked={illustrative} onChange={(e) => setIllustrative(e.target.checked)} />
+            <input type="checkbox" checked={illustrative} onChange={(e) => change("include_illustrative")(e.target.checked)} />
             <span>{ILLUSTRATIVE_CONTROL.optionOn}</span>
             <span className="seg-enum">include_illustrative</span>
           </label>
@@ -282,22 +276,22 @@ export function MacroDesk({
         <div className="controls controls-grid controls-inline" role="group" aria-label="advanced and sensitivity controls">
           {showDiskProfile(geometry) ? (
             <Control label={DISK_PROFILE_CONTROL.label} help={DISK_PROFILE_CONTROL.help} caption={diskProfileCaption(diskProfile)}>
-              <SegOptions label={DISK_PROFILE_CONTROL.label} value={diskProfile} options={DISK_PROFILE_OPTIONS} labels={DISK_PROFILE_CONTROL.options} onChange={setDiskProfile} />
+              <SegOptions label={DISK_PROFILE_CONTROL.label} value={diskProfile} options={DISK_PROFILE_OPTIONS} labels={DISK_PROFILE_CONTROL.options} onChange={change("disk_profile")} />
             </Control>
           ) : null}
           <Control label={LOOKBACK_CONTROL.label} help={LOOKBACK_CONTROL.help} caption={lookbackCaption(marginalize, marg?.quadrature.n_points)}>
             <label className={`marg-toggle ${marginalize ? "on" : ""}`}>
-              <input type="checkbox" checked={marginalize} onChange={(e) => setMarginalize(e.target.checked)} />
+              <input type="checkbox" checked={marginalize} onChange={(e) => change("marginalize_lookback")(e.target.checked)} />
               <span>{MARGINALIZE_LABEL}</span>
               <span className="seg-enum">marginalize_lookback</span>
             </label>
           </Control>
           <Control label={MERGE_POLICY_CONTROL_LABEL} help={MERGE_POLICY_HELP} caption={mergeCaption} warn={guardActive}>
-            <SegOptions label={MERGE_POLICY_CONTROL_LABEL} value={mergePolicy} options={MERGE_POLICY_OPTIONS} labels={MERGE_POLICY_LABELS} onChange={setMergePolicy} />
+            <SegOptions label={MERGE_POLICY_CONTROL_LABEL} value={mergePolicy} options={MERGE_POLICY_OPTIONS} labels={MERGE_POLICY_LABELS} onChange={change("pointing_merge_policy")} />
           </Control>
           <Control label={EARTH_CONTROL.label} help={EARTH_CONTROL.help} caption={earthCaption(earth)}>
             <label className={`marg-toggle ${earth ? "on" : ""}`}>
-              <input type="checkbox" checked={earth} onChange={(e) => setEarth(e.target.checked)} />
+              <input type="checkbox" checked={earth} onChange={(e) => change("condition_on_earth_unreached")(e.target.checked)} />
               <span>{EARTH_CONTROL.optionOn}</span>
               <span className="seg-enum">condition_on_earth_unreached</span>
             </label>
@@ -312,7 +306,7 @@ export function MacroDesk({
               ))}
             </div>
           </Control>
-          <Control label={SEED_CONTROL.label} help={SEED_CONTROL.help} caption={seedCaption(seed, allowedSeeds)} warn={!!allowedSeeds && !allowedSeeds.includes(seed)}>
+          <Control label={SEED_CONTROL.label} help={SEED_CONTROL.help} caption={seedCaption(seed, allowedSeeds)} warn={unserved}>
             <div className="ctl-row">
               <input
                 className="seed-input num"
@@ -329,116 +323,127 @@ export function MacroDesk({
         </div>
       </Disclosure>
 
-      {error ? <ErrorBox error={error} /> : null}
+      {unserved ? (
+        <div className="error-box" role="alert">
+          <strong>No verdict for seed {seed}.</strong> This host serves only {allowedSeeds.join(", ")}.
+          Choose a supported seed or run the comparison locally.
+        </div>
+      ) : error ? (
+        <div role="alert">
+          <strong className="bad">No verdict for seed {seed}. Comparison failed.</strong>
+          <ErrorBox error={error} />
+        </div>
+      ) : null}
 
       {/* Visual stage: verdict + V4 beside V5 on wide screens, stacked below. */}
-      <div className={`stage ${schematic ? "" : "stage-single"} ${loading ? "stale" : ""}`} data-stage="macro">
-        <div className="stage-col">
-          <div className={`verdict ${banner ? "verdict-illustrative" : "verdict-verified"} ${loading ? "stale" : ""}`}>
-            {banner ? <div className="banner-illustrative">{ILLUSTRATIVE_BANNER}</div> : null}
-            <div className="verdict-main">
-              <div>
-                <p className="eyebrow">HEADLINE log10 BF</p>
-                <p className="verdict-number num">{head ? fmtLog10(head.log10_bf, 5) : "…"}</p>
-                <p className="muted">
-                  {hl ? (
-                    <>
-                      <b>{hl.numerator}</b> : <b>{hl.denominator}</b>
-                    </>
-                  ) : null}
-                </p>
-              </div>
-              <div className="verdict-meta">
+      <div className={`stage ${schematic ? "" : "stage-single"}`} data-stage="macro" aria-busy={loading}>
+        {loading ? (
+          <Loading what={`Bayes factors for seed ${seed}${marginalize ? " over the lookback grid (one full run per T node — may take minutes)" : ""}`} />
+        ) : null}
+        {data ? (
+          <div className="stage-col">
+            <div className={`verdict ${banner ? "verdict-illustrative" : "verdict-verified"}`}>
+              {banner ? <div className="banner-illustrative">{ILLUSTRATIVE_BANNER}</div> : null}
+              <div className="verdict-main">
                 <div>
-                  policy{" "}
-                  <span className={`policy ${banner ? "policy-illustrative" : "policy-verified"}`}>
-                    {head?.policy ?? "verified_channels_only"}
-                  </span>
+                  <p className="eyebrow">HEADLINE log10 BF</p>
+                  <p className="verdict-number num">{head ? fmtLog10(head.log10_bf, 5) : "…"}</p>
+                  <p className="muted">
+                    {hl ? (
+                      <>
+                        <b>{hl.numerator}</b> : <b>{hl.denominator}</b>
+                      </>
+                    ) : null}
+                  </p>
                 </div>
-                <div>
-                  terms entered:{" "}
-                  {(head?.terms ?? []).map((t) => (
-                    <span key={t} className="term">
-                      {t} <TierSetBadge tiers={hl?.term_data_tiers[t] ?? []} />
+                <div className="verdict-meta">
+                  <div>
+                    policy{" "}
+                    <span className={`policy ${banner ? "policy-illustrative" : "policy-verified"}`}>
+                      {head?.policy ?? "verified_channels_only"}
                     </span>
-                  ))}
-                </div>
-                <div className="muted small">
-                  cached: {data ? String(data.cached) : "—"} · receipt git <Hash sha={data?.receipt.git_sha} /> ·
-                  seed <span className="num">{data?.receipt.rng_seed ?? seed}</span>
-                </div>
-                <div className="muted small">
-                  {data ? lookbackSummary(marg) : "—"}
-                  {marg ? " · terms are chain-rule conditionals that sum to the joint marginal" : null}
+                  </div>
+                  <div>
+                    terms entered:{" "}
+                    {(head?.terms ?? []).map((t) => (
+                      <span key={t} className="term">
+                        {t} <TierSetBadge tiers={hl?.term_data_tiers[t] ?? []} />
+                      </span>
+                    ))}
+                  </div>
+                  <div className="muted small">
+                    cached: {data ? String(data.cached) : "—"} · receipt git <Hash sha={data?.receipt.git_sha} /> ·
+                    seed <span className="num">{data?.receipt.rng_seed ?? seed}</span>
+                  </div>
+                  <div className="muted small">
+                    {data ? lookbackSummary(marg) : "—"}
+                    {marg ? " · terms are chain-rule conditionals that sum to the joint marginal" : null}
+                  </div>
                 </div>
               </div>
+              {(head?.headline_exclusion_notes ?? []).length > 0 ? (
+                <ul className="notes">
+                  {head!.headline_exclusion_notes.map((n) => (
+                    <li key={n.channel}>
+                      <TierBadge tier="illustrative_calibration" label={n.channel} />{" "}
+                      <b>{n.held_out_of_reported_headline ? "held out of this headline" : "INCLUDED in this headline"}</b>
+                      {" — "}
+                      {n.reasons.join("; ")}
+                      {n.log10_bf_term !== null ? (
+                        <span className="muted num"> (its term: {fmtLog10(n.log10_bf_term)})</span>
+                      ) : null}
+                      {noteRulingTag(n) ? <span className="ruling-tag"> ruling {noteRulingTag(n)}</span> : null}
+                      {n.merged_background ? (
+                        <span className="muted small num">
+                          {" "}
+                          · {fmtCount(n.merged_background.n_primary_targets)} primaries (exact MC){" "}
+                          {fmtLog10(n.merged_background.log10_bf_primary_targets_exact_mc)} +{" "}
+                          {fmtCount(n.merged_background.n_background_stars)} background stars (FKG product){" "}
+                          {fmtLog10(n.merged_background.log10_bf_background_shells_fkg_product)}
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </div>
-            {loading ? (
-              <Loading what={marginalize ? "Bayes factors over the lookback grid (one full run per T node — may take minutes)" : "Bayes factors"} />
-            ) : null}
-            {(head?.headline_exclusion_notes ?? []).length > 0 ? (
-              <ul className="notes">
-                {head!.headline_exclusion_notes.map((n) => (
-                  <li key={n.channel}>
-                    <TierBadge tier="illustrative_calibration" label={n.channel} />{" "}
-                    <b>{n.held_out_of_reported_headline ? "held out of this headline" : "INCLUDED in this headline"}</b>
-                    {" — "}
-                    {n.reasons.join("; ")}
-                    {n.log10_bf_term !== null ? (
-                      <span className="muted num"> (its term: {fmtLog10(n.log10_bf_term)})</span>
-                    ) : null}
-                    {noteRulingTag(n) ? <span className="ruling-tag"> ruling {noteRulingTag(n)}</span> : null}
-                    {n.merged_background ? (
-                      <span className="muted small num">
-                        {" "}
-                        · {fmtCount(n.merged_background.n_primary_targets)} primaries (exact MC){" "}
-                        {fmtLog10(n.merged_background.log10_bf_primary_targets_exact_mc)} +{" "}
-                        {fmtCount(n.merged_background.n_background_stars)} background stars (FKG product){" "}
-                        {fmtLog10(n.merged_background.log10_bf_background_shells_fkg_product)}
-                      </span>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
+
+            {hl ? (
+              <Panel
+                title="Where each term lands on the Jeffreys scale"
+                aside={
+                  <span className="chart-key">
+                    <span>
+                      <i className="key-published" />
+                      published
+                    </span>
+                    <span>
+                      <i className="key-archive" />
+                      archive
+                    </span>
+                    <span>
+                      <i className="key-model" />
+                      model term
+                    </span>
+                    <span>
+                      <i className="key-illustrative" />
+                      illustrative (hatched)
+                    </span>
+                  </span>
+                }
+              >
+                <JeffreysBar
+                  terms={termInputs(hl.log10_bf_by_term, hl.term_data_tiers, head?.terms ?? [], COMPONENT_ORDER)}
+                  headline={head?.log10_bf ?? null}
+                  policy={head?.policy ?? null}
+                  numerator={hl.numerator}
+                  denominator={hl.denominator}
+                  headlineIllustrative={banner}
+                />
+              </Panel>
             ) : null}
           </div>
-
-          {hl ? (
-            <Panel
-              title="Where each term lands on the Jeffreys scale"
-              aside={
-                <span className="chart-key">
-                  <span>
-                    <i className="key-published" />
-                    published
-                  </span>
-                  <span>
-                    <i className="key-archive" />
-                    archive
-                  </span>
-                  <span>
-                    <i className="key-model" />
-                    model term
-                  </span>
-                  <span>
-                    <i className="key-illustrative" />
-                    illustrative (hatched)
-                  </span>
-                </span>
-              }
-            >
-              <JeffreysBar
-                terms={termInputs(hl.log10_bf_by_term, hl.term_data_tiers, head?.terms ?? [], COMPONENT_ORDER)}
-                headline={head?.log10_bf ?? null}
-                policy={head?.policy ?? null}
-                numerator={hl.numerator}
-                denominator={hl.denominator}
-                headlineIllustrative={banner}
-              />
-            </Panel>
-          ) : null}
-        </div>
-
+        ) : null}
         {schematic ? (
           <div className="stage-col">
             <Panel
@@ -500,7 +505,7 @@ export function MacroDesk({
           }
         >
           <div className="cards2">
-            <table className="tbl tbl-compact">
+            <ScrollTable className="tbl tbl-compact">
               <tbody>
                 {mergeProvenanceRows(mergeProv, bgField.dedup_audit.n_suspected_unmatched_primary_stars).map((r) => (
                   <tr key={r.label} className={r.flag ? "row-flag" : ""}>
@@ -509,9 +514,9 @@ export function MacroDesk({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ScrollTable>
             <div>
-              <table className="tbl tbl-compact">
+              <ScrollTable className="tbl tbl-compact">
                 <thead>
                   <tr>
                     <th>background shells · hypothesis</th>
@@ -532,7 +537,7 @@ export function MacroDesk({
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ScrollTable>
               <p className="muted small">{CORRELATION_CAVEAT}</p>
             </div>
           </div>

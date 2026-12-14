@@ -66,6 +66,15 @@ export function Command({ text }: { text: string }) {
   );
 }
 
+/** Keep a wide table's horizontal scrolling local to its panel. */
+export function ScrollTable({ className, children }: { className: string; children: ReactNode }) {
+  return (
+    <div className="scroll-x">
+      <table className={className}>{children}</table>
+    </div>
+  );
+}
+
 export function Panel({
   title,
   aside,
@@ -359,12 +368,14 @@ export function StatusPill({ status }: { status: string }) {
 }
 
 export function ErrorBox({ error }: { error: unknown }) {
-  const msg =
-    error instanceof ApiError
-      ? `HTTP ${error.status}: ${error.message}`
-      : error instanceof Error
-        ? error.message
-        : String(error);
+  let msg = error instanceof Error ? error.message : String(error);
+  if (error instanceof ApiError) {
+    const { detail } = error;
+    if (detail && typeof detail === "object" && "message" in detail && typeof detail.message === "string") {
+      msg = detail.message;
+    }
+    msg = `HTTP ${error.status}: ${msg}`;
+  }
   return <div className="error-box">⚠ {msg}</div>;
 }
 

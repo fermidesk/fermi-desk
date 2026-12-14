@@ -15,6 +15,7 @@ Living design contract for `web/` (the Fermi Paradox Empirical Constraint Desk f
    - `illustrative_calibration` → **Amber**
    - `quarantined` (Tier 3) → **Muted Slate / Violet-Gray** with explicit `ZERO EMPIRICAL SCORE` tag
    - Active warnings (`LOCAL APPROX VIOLATED`, `ILLUSTRATIVE CHANNELS INCLUDED`) → **High-Contrast Red/Amber**
+   - V2 cells use a slate-to-violet lightness scale for probability and positive shifts, with rose for negative shifts. White labels maintain at least 4.5:1 contrast. Source badges identify the tier. The finite-disk validity badge is neutral slate.
 3. **100% Offline & Lightweight Native Visuals:**
    - All charts, schematics, and micro-illustrations use **native SVG/HTML/CSS** (zero external CDN fonts/images, zero heavy charting bundles, zero outbound network requests).
    - Never use `dangerouslySetInnerHTML`.

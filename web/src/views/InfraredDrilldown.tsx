@@ -13,7 +13,7 @@ import {
 } from "../api";
 import { FlipStrip } from "../components/charts/FlipStrip";
 import { PsfCrossSection } from "../components/charts/PsfCrossSection";
-import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, SegOptions, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
+import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, ScrollTable, SegOptions, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
 import { INFRARED_TABS, INFRARED_TABS_HELP, type InfraredTab } from "../lib/disclosure";
 import { FLOOR_VIEW_CONTROL, floorViewCaption, type FloorView } from "../lib/controls";
 import {
@@ -237,7 +237,7 @@ function CalibrationCard({ d }: { d: IrDrill }) {
       </div>
       <details>
         <summary>Patch breakdown ({ce.patches.length} patches)</summary>
-        <table className="tbl tbl-compact">
+        <ScrollTable className="tbl tbl-compact">
           <thead>
             <tr>
               <th>patch</th>
@@ -262,7 +262,7 @@ function CalibrationCard({ d }: { d: IrDrill }) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </ScrollTable>
       </details>
     </Panel>
   );
@@ -625,7 +625,7 @@ function PsfPanel({ d }: { d: IrDrill }) {
   return (
     <Panel title="Why a 1″ galaxy hides inside the W3 PSF" aside={<TierBadge tier={g.data_tier} />} className="panel-archive">
       <p className="eyebrow">Empirical W3 PSF width (FWHM of a Gaussian fit to the stacked calibration stars)</p>
-      <table className="tbl tbl-compact cmp-psf">
+      <ScrollTable className="tbl tbl-compact cmp-psf">
         <tbody>
           {psf.map((x) => (
             <tr key={x.key}>
@@ -643,7 +643,7 @@ function PsfPanel({ d }: { d: IrDrill }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </ScrollTable>
       <PsfCrossSection sources={psfSources(d.results)} blendLimitArcsec={c.max_separation_arcsec} />
     </Panel>
   );
@@ -953,7 +953,7 @@ function MatchedControlCard({ d }: { d: IrDrill }) {
       {side ? (
         <>
           <p className="eyebrow">Blend survival within 3.25″ — real FITS vs synthetic Gaussian</p>
-          <table className="tbl tbl-compact">
+          <ScrollTable className="tbl tbl-compact">
             <thead>
               <tr>
                 <th>screen</th>
@@ -979,7 +979,7 @@ function MatchedControlCard({ d }: { d: IrDrill }) {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </ScrollTable>
           <p className="muted small num">
             PSF FWHM {side.real_fits.psf_fwhm_arcsec.toFixed(2)}″ (empirical Atlas) vs {side.synthetic.psf_fwhm_arcsec.toFixed(2)}″
             (synthetic, SNR {side.synthetic.snr}, σ_sys {side.synthetic.sigma_sys_arcsec.toFixed(3)}″). {side.note}
@@ -1014,7 +1014,7 @@ function AnchorCard({ d }: { d: IrDrill }) {
               {a.predicted_photocentre_shift_arcsec[0].toFixed(2)}–{a.predicted_photocentre_shift_arcsec[1].toFixed(2)}″ (tension{" "}
               {a.shift_tension_sigma.toFixed(2)}σ)
             </p>
-            <table className="tbl tbl-compact">
+            <ScrollTable className="tbl tbl-compact">
               <thead>
                 <tr>
                   <th>floor</th>
@@ -1041,7 +1041,7 @@ function AnchorCard({ d }: { d: IrDrill }) {
                   );
                 })}
               </tbody>
-            </table>
+            </ScrollTable>
             <p className="small">
               {a.candidate === "D"
                 ? `JWST/MIRI resolved a ~1″ background galaxy carrying ≥85% of the mid-IR flux. At WISE resolution (6.5″ FWHM) its photocentre pull is comparable to the measured offset, yet the offset is only ${(a.by_floor[MEASURED] ?? a.by_floor[LEGACY])?.offset_significance_sigma.toFixed(2) ?? "—"}σ against the screen's noise budget (p = ${fmtNum((a.by_floor[MEASURED] ?? a.by_floor[LEGACY])?.centroid_screen_p_value, 3)}), so the catalog centroid screen cannot flag it.`
@@ -1088,7 +1088,7 @@ function FlipPanel({ d, seed }: { d: IrDrill; seed: number }) {
       </p>
       <FlipStrip pairs={flipPairs(f.rows, MEASURED)} bracket={bracketPoints(sweep?.per_calibration)} numerator={lr.numerator} denominator={lr.denominator} />
       {cmp.loading ? <p className="muted small">loading the calibration bracket from the comparison receipt…</p> : null}
-      <table className="tbl">
+      <ScrollTable className="tbl">
         <thead>
           <tr>
             <th>floor</th>
@@ -1115,7 +1115,7 @@ function FlipPanel({ d, seed }: { d: IrDrill; seed: number }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </ScrollTable>
     </Panel>
   );
 }

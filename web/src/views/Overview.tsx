@@ -5,15 +5,17 @@ import { realizedEig } from "../lib/boed";
 import { queueTally } from "../lib/disclosure";
 import { bfReading, fmtLog10, fmtMultiplier, fmtNum } from "../lib/format";
 import { healthGaia } from "../lib/gaiaDr4";
+import { localApproxBadge } from "../lib/geometry";
 import { jeffreysReading } from "../lib/jeffreys";
 import { fmtInt, healthLargeN } from "../lib/largeN";
+import { shortestTValidKyr } from "../lib/lookback";
 import { adversaryFacts, archivalSummary } from "../lib/overview";
 import type { View } from "./MacroDesk";
 
 // The Overview's fixed reference run: the Macro Desk defaults at seed 42 (the same request
 // body, so the server's compare cache is shared with the Macro Desk's first render).
 const OVERVIEW_SEED = 42;
-const DEFAULT_COMPARE: CompareRequest = {
+export const DEFAULT_COMPARE: CompareRequest = {
   geometry_mode: "thin_disk_2d",
   radio_mode: "flat_probability",
   condition_on_earth_unreached: true,
@@ -49,6 +51,10 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
   const servedSeeds = health?.allowed_seeds ?? null;
   const hl = cmp.data?.receipt.results.headline;
   const head = hl?.headline;
+  const violations = hl ? [hl.numerator, hl.denominator]
+    .map((id) => localApproxBadge(cmp.data?.receipt.results.hypotheses[id]?.expansion))
+    .filter((badge) => badge?.kind === "violated") : [];
+  const cutoff = shortestTValidKyr(violations.map((badge) => badge?.tValidKyr));
   const reading = bfReading(head?.log10_bf);
   const band = jeffreysReading(head?.log10_bf);
   const verified = head?.policy === "verified_channels_only";
@@ -63,9 +69,8 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
           <p className="eyebrow">Overview · offline instrument · seed {OVERVIEW_SEED}</p>
           <h1>Fermi Paradox Empirical Constraint Desk</h1>
           <p className="hero-mission">
-            This desk turns competing resolutions of the Fermi paradox into executable physical models and tests them against real survey catalogs, with every
-            number tagged by where its data came from. Each verdict is audited adversarially by the desk itself and paired with a queue of the experiments that
-            would shrink our ignorance the most per hour of effort.
+            This desk tests physical explanations of the Fermi paradox against survey catalogs.
+            It audits each verdict and ranks follow-up experiments by how much we could learn per hour.
           </p>
           <div className="hero-actions">
             <button className="btn btn-primary" onClick={() => go("macro")}>
@@ -85,6 +90,10 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
 
         <section className={`spotlight ${verified ? "spotlight-verified" : ""}`} aria-label="flagship verdict" data-card="flagship-verdict">
           <p className="eyebrow">Flagship verdict · live from the local engine</p>
+          <h2>
+            Given that Earth remains unreached, can Breakthrough Listen’s {radioSurvey ? `${radioSurvey.n_targets}-star ` : ""}survey
+            distinguish frequent, slow expanders from rare, fast ones?
+          </h2>
           <div className="spotlight-main">
             <p className="spotlight-number num">{head ? fmtLog10(head.log10_bf, 4) : cmp.loading ? "…" : dash}</p>
             <div className="spotlight-meta">
@@ -96,22 +105,25 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
               ) : null}
             </div>
           </div>
+          {head ? (
+            <p className="spotlight-say">
+              {reading.kind === "null"
+                ? "The survey’s lack of detections is about equally likely under both models."
+                : reading.kind === "unknown" || head.log10_bf === null ? reading.text
+                : `The survey favors ${head.log10_bf > 0 ? "frequent, slow" : "rare, fast"} expanders.`}
+            </p>
+          ) : null}
+          {violations.length > 0 ? (
+            <p className="badge-violated spotlight-warning" role="alert">
+              LOCAL APPROX VIOLATED{cutoff !== null ? ` · ${cutoff.toFixed(1)} kyr cutoff` : ""}
+            </p>
+          ) : null}
           <JeffreysGauge value={head?.log10_bf ?? null} illustrative={!!head && !verified} numerator={hl?.numerator ?? null} denominator={hl?.denominator ?? null} />
           <p className="spotlight-tags">
             {head ? <span className={verified ? "policy policy-verified" : "policy policy-illustrative"}>{head.policy}</span> : null}{" "}
             {head ? <TierSetBadge tiers={head.data_tiers} /> : null}{" "}
             {head ? <span className="small muted">Jeffreys: {band.label}</span> : null}
           </p>
-          {head ? (
-            reading.kind === "null" ? (
-              <p className="small spotlight-say">
-                Verified data alone (<span className="num">{head.terms.join(" + ")}</span>) yield a <b>null separation</b> between frequent/slow and rare/fast
-                expanders. Null results are first-class outputs here, not failures.
-              </p>
-            ) : (
-              <p className="small spotlight-say">Verified headline reading: {reading.text}.</p>
-            )
-          ) : null}
           {nExcluded > 0 ? <p className="small muted">{nExcluded} illustrative channel(s) held out of this headline.</p> : null}
           {cmp.error ? <ErrorBox error={cmp.error} /> : null}
         </section>
@@ -157,7 +169,7 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
               "Tier-1 archival and Tier-0 compute experiments, ranked by information gain."
             )}
           </p>
-          {queue.error ? <ErrorBox error={queue.error} /> : null}
+          {queue.error ? <p className="bad small">Queue unavailable. Open Action Queue for recovery steps.</p> : null}
         </article>
 
         <article className={`tele-card ${health?.validation_passed ? "tele-verified" : ""}`} data-card="validation">

@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { get, type BackgroundFieldBlock, type BeamPair, type GaiaDr4Block, type GaiaDr4Summary, type PointingCentreAudit, type RadioDrill, type Target } from "../api";
 import { BeamRolloff } from "../components/charts/BeamRolloff";
 import { HipWink } from "../components/eggs";
-import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
+import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, ScrollTable, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
 import { RADIO_TABS, RADIO_TABS_HELP, type RadioTab } from "../lib/disclosure";
 import { PAIR_FILTER_CONTROL, pairFilterCaption } from "../lib/controls";
 import {
@@ -511,7 +511,7 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
           <div className="cards2">
             <div>
               <p className="eyebrow">distance cuts (every sighting counted)</p>
-              <table className="tbl tbl-compact">
+              <ScrollTable className="tbl tbl-compact">
                 <tbody>
                   {distanceCutRows(p.distance_cuts).map((r) => (
                     <tr key={r.label} className={kindClass(r.kind)}>
@@ -520,13 +520,13 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ScrollTable>
             </div>
             <div>
               <p className="eyebrow">
                 de-duplication against the 692 primaries {dedupCloses(mp) ? <span className="ok">✓ arithmetic closes</span> : <span className="bad">COUNTS DO NOT CLOSE</span>}
               </p>
-              <table className="tbl tbl-compact">
+              <ScrollTable className="tbl tbl-compact">
                 <tbody>
                   {dedupRows(mp, d).map((r) => (
                     <tr key={r.label} className={kindClass(r.kind)}>
@@ -535,7 +535,7 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </ScrollTable>
             </div>
           </div>
         </Disclosure>
@@ -716,7 +716,7 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
         </p>
         <Disclosure data="bg-attenuation" summary="Distance and EIRP_min quantiles, and cumulative counts by EIRP_min decade">
           <div className="cards2">
-            <table className="tbl tbl-compact">
+            <ScrollTable className="tbl tbl-compact">
               <thead>
                 <tr>
                   <th>quantile</th>
@@ -735,8 +735,8 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
                   </tr>
                 ))}
               </tbody>
-            </table>
-            <table className="tbl tbl-compact">
+            </ScrollTable>
+            <ScrollTable className="tbl tbl-compact">
               <thead>
                 <tr>
                   <th>EIRP_min at or below</th>
@@ -751,7 +751,7 @@ function BackgroundField({ block }: { block: BackgroundFieldBlock }) {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ScrollTable>
           </div>
           <p className="muted small">
             {att.decomposition_of_the_median_ratio.note}. Shells exclude the 692 primaries (they are de-duplicated before binning), so the lowest-EIRP_min
@@ -914,7 +914,7 @@ function Pairs({ pairs, fwhm, note }: { pairs: BeamPair[]; fwhm: number; note: s
           </div>
         </Control>
       </div>
-      <table className="tbl">
+      <ScrollTable className="tbl">
         <thead>
           <tr>
             {th("pair_id", "pair")}
@@ -941,7 +941,7 @@ function Pairs({ pairs, fwhm, note }: { pairs: BeamPair[]; fwhm: number; note: s
             </tr>
           ))}
         </tbody>
-      </table>
+      </ScrollTable>
       <p className="muted small">{note}</p>
     </Panel>
   );

@@ -82,8 +82,21 @@ describe("numeric formatting", () => {
   });
   it("colours and ticks", () => {
     expect(cellColor(Number.NaN, "prob")).toBe("transparent");
-    expect(cellColor(0.1, "delta")).toContain("52, 211, 153");
-    expect(cellColor(-0.1, "delta")).toContain("248, 113, 113");
+    expect(cellColor(0.2, "delta")).toBe(cellColor(1, "prob"));
+    expect(cellColor(-0.2, "delta")).toBe("rgb(171, 62, 101)");
+    expect(cellColor(0, "delta")).toBe(cellColor(0, "prob"));
     expect(decadeTicks(1.3, 800)).toEqual([1, 10, 100, 1000]);
+  });
+  it("keeps white V2 labels legible across both non-tier scales", () => {
+    for (const mode of ["prob", "delta"] as const) {
+      for (let i = -100; i <= 100; i++) {
+        const rgb = cellColor(i / 100, mode).match(/\d+/g)!.map(Number);
+        const luminance = rgb.reduce((sum, channel, j) => {
+          const c = channel / 255;
+          return sum + [0.2126, 0.7152, 0.0722][j]! * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+        }, 0);
+        expect(1.05 / (luminance + 0.05)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 });

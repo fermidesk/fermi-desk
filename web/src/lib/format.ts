@@ -85,15 +85,15 @@ export function parseSeed(text: string): number | null {
   return n <= 4294967295 ? n : null;
 }
 
-/** Heatmap colour: sequential for probabilities, diverging for deltas. */
+/** V2 encodes magnitude by lightness, independently of the source's tier badge.
+ * Opaque slate → violet (rose for negative deltas). Both endpoints keep white
+ * labels above 4.5:1 and each RGB channel increases monotonically from slate. */
 export function cellColor(v: number, mode: "prob" | "delta"): string {
   if (!Number.isFinite(v)) return "transparent";
-  if (mode === "prob") {
-    const t = Math.max(0, Math.min(1, v));
-    return `rgba(34, 211, 238, ${0.06 + 0.84 * t})`;
-  }
-  const t = Math.max(-1, Math.min(1, v / 0.2));
-  return t >= 0 ? `rgba(52, 211, 153, ${0.08 + 0.8 * t})` : `rgba(248, 113, 113, ${0.08 + 0.8 * -t})`;
+  const t = Math.min(1, mode === "delta" ? Math.abs(v) / 0.2 : Math.max(0, v));
+  const end = mode === "delta" && v < 0 ? [171, 62, 101] : [132, 84, 189];
+  const rgb = [29, 30, 46].map((start, i) => Math.round(start + t * (end[i]! - start)));
+  return `rgb(${rgb.join(", ")})`;
 }
 
 /** log10 axis ticks (decades) covering [lo, hi]. */
