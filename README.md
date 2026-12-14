@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.1`).
+An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.2`).
 
 Instead of cataloging verbal hypotheses or static Drake Equation sliders, this repository encodes Galactic-scale Fermi resolutions as parameterized probability models over a shared physical registry, evaluates them against SHA-256-locked astronomical catalogs and archive calibrations, audits catalog and geometric assumptions adversarially, and ranks the highest-leverage next archival queries and diagnostic compute sweeps by **Expected Information Gain (bits per hour)** and **diagnostic priority**.
 
@@ -110,7 +110,7 @@ uv run fermi-desk queue replay lookback_window_t_sweep # Reproduces output_sha25
 ### Interactive Research Desk (FastAPI + React/TypeScript/Vite, 100% Offline)
 
 ```bash
-cd web && npm ci && npm test && npm run build && cd .. # 434 Vitest tests (28 files) + production bundle -> web/dist
+cd web && npm ci && npm test && npm run build && cd .. # 442 Vitest tests (29 files) + production bundle -> web/dist
 uv run fermi-desk serve                                # [http://127.0.0.1:8000](http://127.0.0.1:8000) (UI at /, API at /api/*, docs at /docs)
 # UI hot-reload dev: run `uv run fermi-desk serve` and, in web/, `npm run dev` (proxies /api)
 uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue Run/Replay return 403 (CLI only)
@@ -118,7 +118,7 @@ uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue 
 
 `serve` fails closed (exit code `2`) on any non-loopback `--host` unless `--read-only` is passed, preventing unauthenticated synchronous compute jobs from being exposed over the network.
 
-### Production Read-Only Serving (Docker, `v0.3.1`)
+### Production Read-Only Serving (Docker, `v0.3.2`)
 
 ```bash
 # The image runs `fermi-desk validate` and `fermi-desk queue rebuild` at build time, then serves as a non-root user
@@ -126,8 +126,8 @@ docker compose build --build-arg GIT_SHA="$(git rev-parse HEAD)" && docker compo
 curl -s http://127.0.0.1:8000/api/health
 
 # Or build and run the image directly (as in the Dockerfile header)
-docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.1 .
-docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.1
+docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.2 .
+docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.2
 
 # The container's command; the same line works without Docker after `fermi-desk queue rebuild` and a web build
 uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --allowed-seeds 42 --static-dir web/dist
