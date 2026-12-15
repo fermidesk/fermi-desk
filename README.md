@@ -1,6 +1,10 @@
 # Fermi Paradox Empirical Constraint Desk
 
+[![Live Desk](https://img.shields.io/badge/Live%20Desk-fermidesk.org-0ea5e9.svg)](https://fermidesk.org)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25074921.svg)](https://doi.org/10.5281/zenodo.25074921)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**Live Observatory:** [fermidesk.org](https://fermidesk.org) · **Permanent Archive:** [doi:10.5281/zenodo.25074921](https://doi.org/10.5281/zenodo.25074921)
 
 An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.2`).
 
