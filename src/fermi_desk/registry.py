@@ -3093,11 +3093,19 @@ def _check_lookback_prior(reg: ParameterRegistry) -> str:
     )
 
 
-def run_validation(root: Path | None = None) -> list[CheckResult]:
-    """Run every schema / unit / checksum check, collecting failures instead of stopping."""
+def run_validation(root: Path | None = None, only: set[str] | None = None) -> list[CheckResult]:
+    """Run every schema / unit / checksum check, collecting failures instead of stopping.
+
+    ``only`` (default ``None``: every check) names the rows to run. A row not named is
+    neither executed nor returned, so a caller that needs one row does not pay for the
+    artifact re-verifications behind the others. The factor graph is always loaded, and a
+    load failure is always reported.
+    """
     results: list[CheckResult] = []
 
     def record(name: str, fn: Callable[[], str]) -> None:
+        if only is not None and name not in only:
+            return
         try:
             results.append(CheckResult(name, True, fn()))
         except (FermiDeskError, FileNotFoundError, KeyError, ValueError) as exc:
@@ -3109,28 +3117,19 @@ def run_validation(root: Path | None = None) -> list[CheckResult]:
         return [CheckResult("load_factor_graph", False, f"{type(exc).__name__}: {exc}")]
 
     reg = graph.registry
-    results.append(
-        CheckResult("parameters.yaml", True, f"{len(reg.parameters)} parameters, all units parsed")
-    )
+    record("parameters.yaml", lambda: f"{len(reg.parameters)} parameters, all units parsed")
     for p in reg.parameters:
-        results.append(
-            CheckResult(
-                f"unit:{p.id}",
-                True,
-                f"{p.unit!r} -> {p.astropy_unit.to_string() or 'dimensionless_unscaled'}",
-            )
+        record(
+            f"unit:{p.id}",
+            lambda p=p: f"{p.unit!r} -> {p.astropy_unit.to_string() or 'dimensionless_unscaled'}",
         )
     record("finite_disk_geometry", lambda: _check_finite_disk_geometry(reg))
     record("lookback_marginalization_prior", lambda: _check_lookback_prior(reg))
     for h in graph.hypotheses.values():
         label = "QUARANTINED (monoculture_audit present)" if h.is_quarantined else "scorable"
-        results.append(CheckResult(f"hypothesis:{h.id}", True, f"tier {h.tier}, {label}"))
+        record(f"hypothesis:{h.id}", lambda h=h, label=label: f"tier {h.tier}, {label}")
     for s in graph.surveys.values():
-        results.append(
-            CheckResult(
-                f"survey:{s.id}", True, f"{s.channel}, {s.pointing_group_id}, {s.data_tier}"
-            )
-        )
+        record(f"survey:{s.id}", lambda s=s: f"{s.channel}, {s.pointing_group_id}, {s.data_tier}")
     record(
         "pointing_group_ids unique",
         lambda: (
@@ -3219,15 +3218,18 @@ ZENODO_FILE = ".zenodo.json"
 CITATION_CFF_VERSION = "1.2.0"
 CITATION_REPOSITORY = "https://github.com/fermidesk/fermi-desk"
 CITATION_REQUIRED = ("cff-version", "message", "title", "authors", "version", "license")
+# v0.3.3: the Zenodo Concept DOI minted for the archived releases. It resolves to the
+# latest archived version and is the same for every release, so it is pinned here.
+CITATION_CONCEPT_DOI = "10.5281/zenodo.25074921"
 
 
 def _check_citation(root: Path) -> str:
     """Root ``CITATION.cff``: the one citation source (docs/V0_3_SPEC.md Section 8).
 
     CFF 1.2.0 with the required keys, the package's own version, the canonical repository
-    URL, and no DOI: a DOI is added only after Zenodo has minted one for a published
-    release. A root ``.zenodo.json`` is refused, because Zenodo would then ignore the CFF
-    metadata entirely.
+    URL, and exactly the minted Zenodo Concept DOI (``CITATION_CONCEPT_DOI``) as ``doi``: a
+    missing DOI, any other DOI, or a further DOI under ``identifiers`` is refused. A root
+    ``.zenodo.json`` is refused, because Zenodo would then ignore the CFF metadata entirely.
     """
     from fermi_desk import __version__
 
@@ -3257,14 +3259,19 @@ def _check_citation(root: Path) -> str:
         isinstance(a, dict) and (a.get("name") or a.get("family-names")) for a in authors
     ):
         raise SchemaValidationError(f"{CITATION_FILE}: authors must be a list of named entries")
-    identifiers = doc.get("identifiers") or []
-    if "doi" in doc or any(isinstance(i, dict) and i.get("type") == "doi" for i in identifiers):
+    if doc.get("doi") != CITATION_CONCEPT_DOI:
         raise ProvenanceError(
-            f"{CITATION_FILE}: carries a DOI, but no release has been archived yet: a DOI is "
-            "recorded only after Zenodo mints it"
+            f"{CITATION_FILE}: doi is {doc.get('doi')!r}, not the minted Zenodo Concept DOI "
+            f"{CITATION_CONCEPT_DOI}"
+        )
+    identifiers = doc.get("identifiers") or []
+    if any(isinstance(i, dict) and i.get("type") == "doi" for i in identifiers):
+        raise ProvenanceError(
+            f"{CITATION_FILE}: carries a further DOI under identifiers; the Concept DOI "
+            f"{CITATION_CONCEPT_DOI} is the only DOI this file records"
         )
     return (
         f"CFF {doc['cff-version']}, version {doc['version']}, license {doc['license']}, "
-        f"{len(authors)} author entr{'y' if len(authors) == 1 else 'ies'}, no DOI, "
-        f"no {ZENODO_FILE}"
+        f"{len(authors)} author entr{'y' if len(authors) == 1 else 'ies'}, Zenodo Concept DOI "
+        f"{CITATION_CONCEPT_DOI}, no {ZENODO_FILE}"
     )

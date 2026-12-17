@@ -118,7 +118,9 @@ def _require_clean_sha(value: object, what: str) -> str:
     if type(value) is not str or _GIT_SHA_RE.fullmatch(value) is None:
         raise SubmissionError(
             f"{what} is {value!r}, not a commit id: a submission records the exact code that "
-            "produced it. Commit or stash local changes and re-run from a clean checkout"
+            "produced it. Commit or stash local changes, reset the local job with "
+            "`uv run fermi-desk queue rebuild` (it becomes `open` again), then claim, run and "
+            "replay it from the clean checkout"
         )
     return value
 

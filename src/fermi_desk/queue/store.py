@@ -357,6 +357,35 @@ def compute_job_diagnostic(graph: FactorGraph, job: JobDefinition) -> tuple[str 
     )
 
 
+REBUILD_HINT = (
+    "`uv run fermi-desk queue rebuild` resets the local queue (a `completed` or `claimed` "
+    "job becomes `open` again; receipts under runs/queue/ are kept), after which you can "
+    "claim and run the job again"
+)
+MISSION_JOB_IDS: frozenset[str] = frozenset(j.job_id for j in JOB_DEFINITIONS if j.mission)
+
+
+def require_clean_tree_for_mission(root: Path, job_id: str) -> None:
+    """Refuse to start a mission run from a modified working tree (v0.3.3 preflight).
+
+    A Data-Lane submission records the exact commit that produced it, so `fermi-desk
+    submit` refuses a run whose ``code_git_sha`` is ``dirty``. Checking before the run
+    saves the minutes the run would take. Only registered mission jobs are checked, and
+    only a tree git reports as modified: the built-in diagnostic jobs, and a directory
+    without git, run as before.
+    """
+    if job_id not in MISSION_JOB_IDS:
+        return
+    git_sha, _ = git_state(root)
+    if git_sha == "dirty":
+        raise QueueStateError(
+            f"{job_id} is a mission job and the working tree has uncommitted changes "
+            "(`git status --short` lists them). A run from a modified tree records "
+            "code_git_sha `dirty` and cannot be submitted. Commit or stash the changes, "
+            f"then run again. If an earlier run left the job `completed`, {REBUILD_HINT}."
+        )
+
+
 def execute_job(graph: FactorGraph, job_id: str, parameters: Mapping, seed: int) -> dict:
     """Run a Tier-0 job and return its deterministic output payload (with sha256)."""
     if job_id not in runners.TIER0_RUNNERS:
@@ -628,6 +657,7 @@ class JobStore:
             )
         if row["status"] != "claimed":
             raise QueueStateError(f"{job_id} is {row['status']}; claim it before running")
+        require_clean_tree_for_mission(graph.root, job_id)
         out = execute_job(graph, job_id, json.loads(row["parameters_json"]), seed)
         git_sha, git_head = git_state(graph.root)
         path = self._write(out, out_dir, git_sha, git_head, "run")

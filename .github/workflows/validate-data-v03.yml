@@ -33,8 +33,10 @@ on:
 
 permissions: {}
 
+# One group per dispatched pull request: runs for different pull requests neither queue
+# behind nor replace each other, and a repeat dispatch for one pull request waits its turn.
 concurrency:
-  group: validate-data-v03
+  group: validate-data-v03-${{ github.event.client_payload.pr_number }}
   cancel-in-progress: false
 
 jobs:

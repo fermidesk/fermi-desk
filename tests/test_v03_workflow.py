@@ -145,7 +145,8 @@ def test_no_workflow_expression_appears_inside_any_run_script(steps):
 def test_event_data_reaches_scripts_only_through_env(steps, workflow, text):
     event_expressions = [e for e in EXPRESSION.findall(_code(text)) if "github.event" in e]
     assert sorted(event_expressions) == [
-        "${{ github.event.client_payload.pr_number }}",
+        "${{ github.event.client_payload.pr_number }}",  # the first step's env entry
+        "${{ github.event.client_payload.pr_number }}",  # v0.3.3: the concurrency group
         "${{ github.event.sender.id }}",
         "${{ github.event.sender.login }}",
     ]
@@ -163,7 +164,13 @@ def test_event_data_reaches_scripts_only_through_env(steps, workflow, text):
         assert not any("github.event" in value for value in _strings(step))
     job = workflow["jobs"]["validate"]
     assert "env" not in job and "env" not in workflow
-    assert "github.event" not in str(workflow["concurrency"])
+    # v0.3.3: the concurrency group is scoped by the dispatched pull request number, so
+    # dispatches for different pull requests do not wait on each other. It is a group
+    # name evaluated by Actions, never a script, and it is the one use outside `env:`.
+    assert workflow["concurrency"] == {
+        "group": "validate-data-v03-${{ github.event.client_payload.pr_number }}",
+        "cancel-in-progress": False,
+    }
     # Nothing from a pull request (title, body, branch, head) is referenced at all.
     for name in (
         "pull_request.",

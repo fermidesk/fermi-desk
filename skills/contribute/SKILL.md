@@ -40,7 +40,7 @@ uv run fermi-desk queue show <job_id>
 No account, API key or network is needed. The mission runs 10 frozen cells of the finite-Galaxy engine and asks whether any structural prior moves the verified headline past `|log10 BF| = 0.5`.
 
 ```bash
-JOB=finite_disk_prior_sensitivity_grid
+JOB=finite_disk_prior_sensitivity_grid          # PowerShell: $JOB = "finite_disk_prior_sensitivity_grid"
 uv run fermi-desk queue claim $JOB --by <your-github-login>
 uv run fermi-desk queue run $JOB --seed 42      # about 6 minutes; the seed is frozen at 42
 uv run fermi-desk queue replay $JOB             # about 6 minutes; must print MATCH=True
@@ -57,6 +57,8 @@ What each step is for:
    - `envelope/ledger/<record_id>.json` — your record;
    - `PR_HANDOFF.md` — the pull-request body.
    It then runs `fermi-desk validate --artifact-only` over the envelope and exits non-zero if any stage fails.
+
+`queue run` checks the tree first: on a mission job it stops at once, before any cell runs, if `git status --short` is not empty. To run a job again after it is `completed` (for example after a run from a dirty tree, or after pulling `main`), commit or stash your changes and reset the local queue with `uv run fermi-desk queue rebuild`. The job is `open` again, earlier receipts under `runs/queue/` are kept, and you repeat claim → run → replay → submit.
 
 If `submit` reports a failure, read the stage and code it prints and fix the cause (usually a dirty tree, a missing replay, or a run made before pulling `main`). Never edit a file in the envelope by hand: every file is bound by SHA-256, and an edited value fails `grid_*`, `sha256_mismatch` or `outcome_decision_mismatch`.
 

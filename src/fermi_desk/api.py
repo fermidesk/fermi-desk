@@ -37,8 +37,11 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -103,9 +106,55 @@ READ_ONLY_DETAIL = "Server is running in read-only mode; run or replay jobs loca
 # seeded request stays inside the pre-warmable caches.
 READ_ONLY_DEFAULT_SEEDS: tuple[int, ...] = (42,)
 PREWARM_SEED = 42
+# v0.3.3 public-host compare guard. At most this many uncached /api/compare computations
+# run at once (create_app(compare_cold_limit=...) or $FERMI_DESK_COMPARE_COLD_LIMIT); a
+# further cold key is refused with HTTP 503 and Retry-After instead of queueing a thread.
+COMPARE_COLD_LIMIT_ENV = "FERMI_DESK_COMPARE_COLD_LIMIT"
+COMPARE_COLD_LIMIT_DEFAULT = 2
+COMPARE_RETRY_AFTER_S = 30
+COMPARE_CACHE_SIZE = 128
+# v0.3.3 response headers. The Content-Security-Policy is report-only: it describes the
+# built Vite bundle (same-origin scripts, inline styles and SVG, data: icons) and cannot
+# break a page if that description is wrong.
+CSP_REPORT_ONLY = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+SECURITY_HEADERS: dict[str, str] = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy-Report-Only": CSP_REPORT_ONLY,
+}
 
 Seed = Annotated[StrictInt, Field(ge=0, le=MAX_SEED)]
 ChannelName = Literal["radio", "infrared", "solar_system"]
+
+
+def resolve_compare_cold_limit(limit: int | None) -> int:
+    """Concurrent cold /api/compare computations allowed: argument, then env, then 2."""
+    if limit is None:
+        raw = os.environ.get(COMPARE_COLD_LIMIT_ENV, "").strip()
+        if not raw:
+            return COMPARE_COLD_LIMIT_DEFAULT
+        try:
+            limit = int(raw)
+        except ValueError:
+            raise ValueError(f"${COMPARE_COLD_LIMIT_ENV} must be an integer >= 1") from None
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("compare_cold_limit must be an integer >= 1")
+    return limit
+
+
+class _CompareFlight:
+    """One in-progress cold compare computation, shared by every request for its key."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict | None = None
+        self.error: BaseException | None = None
 
 
 def is_loopback_host(host: str) -> bool:
@@ -417,6 +466,7 @@ def create_app(
     seed_jobs: Sequence[JobDefinition] | None = None,
     read_only: bool = False,
     allowed_seeds: Sequence[int] | None = None,
+    compare_cold_limit: int | None = None,
 ) -> FastAPI:
     """Build the desk app. Every path defaults inside the project root.
 
@@ -428,8 +478,15 @@ def create_app(
     uncached) with HTTP 400; (c) opens the queue database read-only and never creates,
     migrates or seeds it (HTTP 503 when it was not pre-seeded). With ``read_only=False``
     every valid seed is answered unless ``allowed_seeds`` restricts them.
+
+    v0.3.3: /api/compare looks its cache up under a normalised key, computes one uncached
+    key once however many requests ask for it, and runs at most ``compare_cold_limit``
+    uncached computations at a time (default ``$FERMI_DESK_COMPARE_COLD_LIMIT`` or 2; a
+    further cold key is HTTP 503 with ``Retry-After``). Every response carries
+    ``SECURITY_HEADERS``, and a read-only server serves no /docs, /redoc or /openapi.json.
     """
     allowed = resolve_allowed_seeds(allowed_seeds, read_only)
+    cold_limit = resolve_compare_cold_limit(compare_cold_limit)
     graph: FactorGraph = load_factor_graph(root)
     root = graph.root
     queue_path = queue_path or root / "runs" / "queue.sqlite"
@@ -446,7 +503,19 @@ def create_app(
         title="Fermi Paradox Constraint Desk",
         version=__version__,
         description="Offline read / replay API over the verified fermi-desk engine.",
+        # A public host serves no interactive docs: their pages load scripts from a CDN.
+        docs_url=None if read_only else "/docs",
+        redoc_url=None if read_only else "/redoc",
+        openapi_url=None if read_only else "/openapi.json",
     )
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(DEV_ORIGINS),
@@ -618,8 +687,19 @@ def create_app(
             )
         return out
 
-    @lru_cache(maxsize=128)
-    def compare_cached(sha: str, key: str) -> dict:
+    def compare_key(req: CompareRequest) -> str:
+        """Canonical cache key: requests that run the same computation share one entry.
+
+        ``disk_profile`` is applied to ``finite_disk_3d`` only, so it is reset for every
+        other geometry; ``channels`` are already in canonical order (request validator).
+        Every other option changes the computation or the receipt and stays in the key.
+        """
+        doc = req.model_dump()
+        if req.geometry_mode != FINITE_DISK:
+            doc["disk_profile"] = "uniform"
+        return json.dumps(doc, sort_keys=True, separators=(",", ":"))
+
+    def compare_compute(key: str) -> dict:
         req = CompareRequest.model_validate_json(key)
         cfg = RunConfig(
             geometry=req.geometry_mode,
@@ -657,6 +737,67 @@ def create_app(
                     f"v_exp * T <= {LOCAL_VALIDITY_KPC:g} kpc (infinite-disk approximation)"
                 )
         return json_safe(served(rec))
+
+    compare_lock = threading.Lock()
+    compare_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+    compare_flights: dict[tuple[str, str], _CompareFlight] = {}
+    compare_slots = threading.BoundedSemaphore(cold_limit)
+
+    def compare_cached(sha: str, key: str) -> tuple[dict, bool]:
+        """``(receipt, cache_hit)`` for one normalised key.
+
+        A cache hit returns at once and never touches the cold-compute semaphore. An
+        uncached key is computed by the first request that asks for it (single flight);
+        requests for the same key that arrive meanwhile wait for that one result. A new
+        cold key that finds every slot taken is refused with HTTP 503 and ``Retry-After``.
+        """
+        k = (sha, key)
+        with compare_lock:
+            if k in compare_cache:
+                compare_cache.move_to_end(k)
+                return compare_cache[k], True
+            flight = compare_flights.get(k)
+            leader = flight is None
+            if leader:
+                if not compare_slots.acquire(blocking=False):
+                    raise HTTPException(
+                        status_code=503,
+                        detail={
+                            "error": "compare_busy",
+                            "message": (
+                                f"This host is already running {cold_limit} uncached "
+                                "comparison(s), its limit. Retry in about "
+                                f"{COMPARE_RETRY_AFTER_S} seconds, or run the comparison "
+                                "locally with `uv run fermi-desk compare`."
+                            ),
+                            "cold_compute_limit": cold_limit,
+                            "retry_after_s": COMPARE_RETRY_AFTER_S,
+                        },
+                        headers={"Retry-After": str(COMPARE_RETRY_AFTER_S)},
+                    )
+                flight = compare_flights[k] = _CompareFlight()
+        if not leader:
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            assert flight.result is not None
+            return flight.result, False
+        try:
+            rec = compare_compute(key)
+            with compare_lock:
+                compare_cache[k] = rec
+                while len(compare_cache) > COMPARE_CACHE_SIZE:
+                    compare_cache.popitem(last=False)
+            flight.result = rec
+            return rec, False
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with compare_lock:
+                compare_flights.pop(k, None)
+            compare_slots.release()
+            flight.done.set()
 
     @lru_cache(maxsize=8)
     def ir_cached(sha: str, seed: int) -> dict:
@@ -965,12 +1106,10 @@ def create_app(
                     "local_cli": local,
                 },
             )
-        key = req.model_dump_json()
-        before = compare_cached.cache_info().hits
-        rec = compare_cached(sha(), key)
+        rec, cached = compare_cached(sha(), compare_key(req))
         return {
             "request": req.model_dump(),
-            "cached": compare_cached.cache_info().hits > before,
+            "cached": cached,
             "headline_policy": rec["headline_policy"],
             "headline_log10_bf": rec["headline_log10_bf"],
             "headline_exclusion_notes": rec["headline_exclusion_notes"],
@@ -1283,6 +1422,7 @@ def create_app(
     app.state.prewarm_seconds = {}
     app.state.prewarm_unavailable = {}
     app.state.allowed_seeds = allowed
+    app.state.compare_cold_limit = cold_limit
 
     # ------------------------------------------------------------ static bundle
     if static_dir is not None and (static_dir / "index.html").is_file():

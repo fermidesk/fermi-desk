@@ -60,6 +60,7 @@ from fermi_desk.queue.store import (
     job_parameters,
 )
 from fermi_desk.registry import (
+    CITATION_CONCEPT_DOI,
     gate1_prior_patches,
     large_n_prior_patches,
     load_factor_graph,
@@ -124,7 +125,7 @@ def test_gate2_artifact_keeps_its_pinned_digest_prefix():
     assert _file_sha("data/calibrations/wise_fits_gate2_withheld.json").startswith("d4818c10")
 
 
-def test_no_zenodo_json_no_claude_md_no_doi_and_one_pinned_trust_root():
+def test_no_zenodo_json_no_claude_md_one_concept_doi_and_one_pinned_trust_root():
     assert not (ROOT / ".zenodo.json").exists()
     assert not (ROOT / "CLAUDE.md").exists()
     # v0.3.0c-witness pinned the maintainer's Ed25519 trust root: one public-key line, and
@@ -136,9 +137,11 @@ def test_no_zenodo_json_no_claude_md_no_doi_and_one_pinned_trust_root():
     assert all(c in b"0123456789abcdef" for c in line[8:-1])
     assert len(read_public_key_file(intake / "trust_root.pub")) == 32
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    assert "doi" not in citation.lower()
-    assert 'version: "0.3.2"' in citation
-    assert 'version = "0.3.2"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    # v0.3.3: the minted Zenodo Concept DOI is pinned, exactly once.
+    assert citation.lower().count("doi") == 1 and f'doi: "{CITATION_CONCEPT_DOI}"' in citation
+    assert CITATION_CONCEPT_DOI == "10.5281/zenodo.25074921"
+    assert 'version: "0.3.3"' in citation
+    assert 'version = "0.3.3"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
 
 # ================================================================== pure arithmetic
@@ -834,7 +837,8 @@ def test_validate_covers_citation_missions_and_ledger():
         "ledger",
     ):
         assert rows[name].ok, rows[name].detail
-    assert "no DOI" in rows["citation:CITATION.cff"].detail
+    assert "Zenodo Concept DOI 10.5281/zenodo.25074921" in rows["citation:CITATION.cff"].detail
+    assert len(rows) == 50  # the full, unfiltered run: every check, each name once
     assert "82-cone canonical pool" in rows[f"mission:{CROWDING_JOB}"].detail
     assert (
         "assignment witnessed (round 34385204, 6 cones re-drawn, sha256 dd24bcef9d537db5...)"
@@ -854,15 +858,53 @@ def test_validate_covers_citation_missions_and_ledger():
         assert rows[name].ok, name
 
 
-def test_validate_fails_on_a_missing_citation_a_doi_or_a_zenodo_json(data_copy):
+def test_run_validation_only_filter_runs_exactly_the_named_rows(monkeypatch):
+    """v0.3.3: ``only`` selects rows by name; an unnamed row is neither run nor returned."""
+    import fermi_desk.registry as registry_module
+
+    names = {"citation:CITATION.cff", "parameters.yaml", "ledger"}
+    full = {r.name: r for r in run_validation(ROOT, only=None)}
+
+    def never(*args, **kwargs):
+        raise AssertionError("an unselected check was executed")
+
+    # The expensive artifact re-verifications are not selected, so they must not run.
+    for fn in ("load_background_summary", "_check_gaia_dr4_overlay_promotion", "load_fits_gate2"):
+        monkeypatch.setattr(registry_module, fn, never)
+    some = run_validation(ROOT, only=names)
+    assert {r.name for r in some} == names and len(some) == 3
+    assert all((r.ok, r.detail) == (full[r.name].ok, full[r.name].detail) for r in some)
+    # Order is the full run's order; an unknown name selects nothing and is not an error.
+    order = [name for name in full if name in names]
+    assert [r.name for r in some] == order
+    assert run_validation(ROOT, only={"no_such_check"}) == []
+    assert run_validation(ROOT, only=set()) == []
+
+
+def test_validate_fails_on_a_missing_citation_a_wrong_doi_or_a_zenodo_json(data_copy):
     def citation(root):
-        return {r.name: r for r in run_validation(root)}["citation:CITATION.cff"]
+        (row,) = run_validation(root, only={"citation:CITATION.cff"})
+        return row
 
     assert citation(data_copy).ok
+    assert "Zenodo Concept DOI 10.5281/zenodo.25074921" in citation(data_copy).detail
     text = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    (data_copy / "CITATION.cff").write_text(text + 'doi: "10.5281/zenodo.0000000"\n', "utf-8")
-    assert not citation(data_copy).ok and "DOI" in citation(data_copy).detail
-    (data_copy / "CITATION.cff").write_text(text.replace('"0.3.2"', '"0.3.3"'), "utf-8")
+    pinned = 'doi: "10.5281/zenodo.25074921"\n'
+    assert text.count(pinned) == 1
+    # v0.3.3: the pinned Concept DOI is required. Removing it, changing one digit, or
+    # adding a second DOI under `identifiers` is refused.
+    for tampered in (
+        text.replace(pinned, ""),
+        text.replace(pinned, 'doi: "10.5281/zenodo.25074922"\n'),
+        text.replace(pinned, 'doi: "10.5281/zenodo.0000000"\n'),
+    ):
+        (data_copy / "CITATION.cff").write_text(tampered, "utf-8")
+        bad = citation(data_copy)
+        assert not bad.ok and "not the minted Zenodo Concept DOI" in bad.detail, bad.detail
+    extra = text + 'identifiers:\n  - type: doi\n    value: "10.5281/zenodo.0000000"\n'
+    (data_copy / "CITATION.cff").write_text(extra, "utf-8")
+    assert not citation(data_copy).ok and "further DOI" in citation(data_copy).detail
+    (data_copy / "CITATION.cff").write_text(text.replace('"0.3.3"', '"0.3.4"'), "utf-8")
     assert not citation(data_copy).ok and "package version" in citation(data_copy).detail
     (data_copy / "CITATION.cff").write_text(text.replace("fermidesk/fermi-desk", "x/y"), "utf-8")
     assert not citation(data_copy).ok
@@ -875,8 +917,9 @@ def test_validate_fails_on_a_missing_citation_a_doi_or_a_zenodo_json(data_copy):
 
 
 def test_validate_fails_when_a_mission_spec_is_edited(data_copy):
-    def rows(root):
-        return {r.name: r for r in run_validation(root)}
+    def rows(root):  # v0.3.3: only the two rows this test reads are run
+        only = {f"mission:{CROWDING_JOB}", "mission_registry"}
+        return {r.name: r for r in run_validation(root, only=only)}
 
     assert rows(data_copy)[f"mission:{CROWDING_JOB}"].ok
     path = data_copy / "data" / "missions" / CROWDING_JOB / "spec.json"
@@ -917,6 +960,48 @@ def test_validate_fails_when_a_mission_spec_is_edited(data_copy):
 
 
 # ============================================================================ queue
+def test_queue_run_refuses_a_mission_job_from_a_dirty_tree_before_executing(
+    graph, tmp_path, monkeypatch
+):
+    """v0.3.3 preflight: a mission run from a modified tree stops before any cell runs."""
+    import fermi_desk.queue.store as store_module
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "--quiet", ".")
+    commit_files(repo, {"tracked.txt": b"clean\n"}, "clean tree")
+    store_module.require_clean_tree_for_mission(repo, PRIOR_GRID_JOB)  # clean: no error
+    (repo / "tracked.txt").write_bytes(b"edited\n")
+    with pytest.raises(QueueStateError) as refused:
+        store_module.require_clean_tree_for_mission(repo, PRIOR_GRID_JOB)
+    message = str(refused.value)
+    assert "uncommitted changes" in message and "git status --short" in message
+    assert "uv run fermi-desk queue rebuild" in message and "Commit or stash" in message
+    # Only mission jobs are checked; the built-in diagnostic jobs run from any tree, and a
+    # directory without git is not "dirty".
+    assert PRIOR_GRID_JOB in store_module.MISSION_JOB_IDS
+    assert "lookback_window_t_sweep" not in store_module.MISSION_JOB_IDS
+    store_module.require_clean_tree_for_mission(repo, "lookback_window_t_sweep")
+    store_module.require_clean_tree_for_mission(tmp_path, PRIOR_GRID_JOB)
+
+    # Through the real store: the job stays `claimed` and nothing is executed.
+    def never(*args, **kwargs):
+        raise AssertionError("the job was executed from a dirty tree")
+
+    monkeypatch.setattr(store_module, "execute_job", never)
+    store = JobStore(tmp_path / "queue.sqlite")
+    store.seed(graph)
+    store.claim(PRIOR_GRID_JOB, "tester")
+    with pytest.raises(QueueStateError, match="queue rebuild"):
+        store.run(replace(graph, root=repo), PRIOR_GRID_JOB, 42, tmp_path / "out")
+    assert store.require(PRIOR_GRID_JOB)["status"] == "claimed"
+    assert not (tmp_path / "out").exists()
+    store.close()
+    # `submit` names the same reset when a run recorded a dirty tree anyway.
+    with pytest.raises(SubmissionError, match="queue rebuild"):
+        assembly._require_clean_sha("dirty", "the run's code_git_sha")
+
+
 def _job(job_id: str):
     return next(j for j in JOB_DEFINITIONS if j.job_id == job_id)
 

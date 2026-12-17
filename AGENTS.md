@@ -112,6 +112,7 @@ In either lane, never:
 ## 7. `fermi-desk` CLI Verbs
 
 ```bash
+uv run fermi-desk queue seed                          # create / refresh the local queue (keeps existing runs)
 uv run fermi-desk queue list                          # Tier-1 archival and Tier-0 compute queues
 uv run fermi-desk queue show <job_id>                 # spec digest, lane, tier, assignment, criteria, typed steps
 uv run fermi-desk queue claim <job_id> --by <login>   # Tier-0: local claim. Tier-1: prints a non-exclusive claim request

@@ -50,7 +50,7 @@ Every milestone and pull request must preserve six non-negotiable invariants:
 ├── pyproject.toml                  # Managed via uv; pinned scientific stack
 ├── Dockerfile, compose.yaml        # Read-only public-host image: validate + queue rebuild at build (v0.2.3; rebuild since v0.3.0c)
 ├── docker/intake-validator.Dockerfile  # Stage-6 no-egress Data-Lane validator image (v0.3.0c)
-├── CITATION.cff                    # Citation metadata (CFF 1.2.0; no DOI before a release is archived)
+├── CITATION.cff                    # Citation metadata (CFF 1.2.0; Zenodo Concept DOI 10.5281/zenodo.25074921, pinned in v0.3.3)
 ├── skills/contribute/SKILL.md      # Agent Skill: the Data-Lane contribution procedure (v0.3.0c)
 ├── ledger/                         # Append-only ledger: one immutable <record_id>.json per attempt (v0.3.0c)
 ├── docs/
@@ -1067,8 +1067,8 @@ guard and the strict `Phase0MissionSpec` / `WitnessedAssignment` models; a commi
 assignment is re-verified end to end (round, BLS signature, seed, draw).
 `fermi-desk validate` checks every mission (`mission_registry`, `mission:<job_id>`), every
 artifact a spec pins by SHA-256, the ledger (`ledger`) and `CITATION.cff`
-(`citation:CITATION.cff`: CFF 1.2.0, the package version, the canonical repository URL, no
-DOI, and no root `.zenodo.json`).
+(`citation:CITATION.cff`: CFF 1.2.0, the package version, the canonical repository URL, exactly
+the Zenodo Concept DOI `10.5281/zenodo.25074921` since `v0.3.3`, and no root `.zenodo.json`).
 
 `Phase0MissionSpec` gained optional blocks, absent from a spec that does not use them:
 `title`, `question`; `compute_grid` (Tier-0: engine, cells, decision rule, recorded fields);

@@ -6,7 +6,7 @@
 
 **Live Observatory:** [fermidesk.org](https://fermidesk.org) · **Permanent Archive:** [doi:10.5281/zenodo.25074921](https://doi.org/10.5281/zenodo.25074921)
 
-An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.2`).
+An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.3.3`).
 
 Instead of cataloging verbal hypotheses or static Drake Equation sliders, this repository encodes Galactic-scale Fermi resolutions as parameterized probability models over a shared physical registry, evaluates them against SHA-256-locked astronomical catalogs and archive calibrations, audits catalog and geometric assumptions adversarially, and ranks the highest-leverage next archival queries and diagnostic compute sweeps by **Expected Information Gain (bits per hour)** and **diagnostic priority**.
 
@@ -71,7 +71,7 @@ Every model, survey, and pull request is governed by six CI-enforced invariants 
 
 ## Quickstart (100% Offline Out of the Box)
 
-Requires Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and Node.js 20+ (only if building the web UI). All verified catalogs and calibration artifacts are already committed and SHA-256 locked under `data/`—no network access is needed to validate, test, or run the desk.
+Requires Python 3.11–3.13 (<3.14), [`uv`](https://docs.astral.sh/uv/), and Node.js 20+ (only if building the web UI). All verified catalogs and calibration artifacts are already committed and SHA-256 locked under `data/`—no network access is needed to validate, test, or run the desk.
 
 ```bash
 # 1. Install Python dependencies
@@ -80,7 +80,10 @@ uv sync
 # 2. Validate all YAML schemas, Astropy units, locked SHA-256 hashes, offline recomputations, mission registry and ledger (50/50)
 uv run fermi-desk validate
 
-# 3. Run the offline Scientific CI test suite (2,152 tests; non-loopback sockets hard-blocked)
+# 3. Run the offline Scientific CI test suite (non-loopback sockets hard-blocked).
+#    The full suite takes about 25 minutes. Data-Lane contributors do not need it: step 2
+#    (`fermi-desk validate`) plus the 10-15 minute Pilot Mission 1 path under "Contributing"
+#    below is the whole onboarding.
 uv run pytest -v
 
 # 4. Run flagship macro comparisons (2D baseline, 3D EIRP, and v0.2.0 finite disk + T marginalization)
@@ -122,7 +125,7 @@ uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue 
 
 `serve` fails closed (exit code `2`) on any non-loopback `--host` unless `--read-only` is passed, preventing unauthenticated synchronous compute jobs from being exposed over the network.
 
-### Production Read-Only Serving (Docker, `v0.3.2`)
+### Production Read-Only Serving (Docker, `v0.3.3`)
 
 ```bash
 # The image runs `fermi-desk validate` and `fermi-desk queue rebuild` at build time, then serves as a non-root user
@@ -130,8 +133,8 @@ docker compose build --build-arg GIT_SHA="$(git rev-parse HEAD)" && docker compo
 curl -s http://127.0.0.1:8000/api/health
 
 # Or build and run the image directly (as in the Dockerfile header)
-docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.2 .
-docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.2
+docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.3.3 .
+docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.3.3
 
 # The container's command; the same line works without Docker after `fermi-desk queue rebuild` and a web build
 uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --allowed-seeds 42 --static-dir web/dist
@@ -154,7 +157,7 @@ uv run python scripts/run_wise_fits_gate2.py --seed 42 # Gate #2: IRSA W3 Atlas 
 ```text
 ├── SPEC.md                       # Master architecture, data contracts, and core invariants
 ├── AGENTS.md                     # Universal scientific & engineering laws, two-lane boundary, CLI verbs + §5 handoff protocol
-├── CITATION.cff                  # Citation metadata (CFF 1.2.0; no DOI until a release is archived)
+├── CITATION.cff                  # Citation metadata (CFF 1.2.0; Zenodo Concept DOI 10.5281/zenodo.25074921)
 ├── DESIGN.md                     # UI legibility, data-tier colors, and offline visualization rules for web/
 ├── skills/contribute/SKILL.md    # Agent Skill: the claim → run → validate → replay → submit procedure (v0.3)
 ├── docs/

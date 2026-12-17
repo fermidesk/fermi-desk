@@ -87,7 +87,7 @@ def test_health_reports_provenance(client):
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
     assert h["receipt_schema_version"] == 5 and h["git_sha"]
-    assert h["version"] == "0.3.2"  # v0.2.0-R6: one version string everywhere
+    assert h["version"] == "0.3.3"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
     # v0.2.3a: the promoted large-N campaign at the frozen Gate #1 floor, read from the file.
@@ -846,7 +846,7 @@ def test_version_is_synchronised_across_pyproject_package_and_api(client, env):
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     declared = pyproject["project"]["version"]
-    assert declared == "0.3.2"
+    assert declared == "0.3.3"
     assert fermi_desk.__version__ == declared
     assert installed_version("fermi-desk") == declared, "stale install: run `uv sync`"
     assert client.app.version == declared
@@ -1659,3 +1659,215 @@ def test_container_packaging_runs_the_read_only_prewarmed_server():
     ignored = (ROOT / ".dockerignore").read_text("utf-8").split()
     for entry in (".git", "runs", "data/cache", "web/node_modules", "web/dist", ".venv"):
         assert entry in ignored, entry
+
+
+# ------------------------------------------ v0.3.3 public-host compare guard & headers
+def _fake_receipt(tag: str = "fake") -> dict:
+    return {
+        "git_sha": tag,
+        "git_head": tag,
+        "headline_policy": "verified_channels_only",
+        "headline_log10_bf": 0.0,
+        "headline_exclusion_notes": [],
+        "results": {"hypotheses": {}},
+    }
+
+
+def _guard_app(tmp_path, **kwargs):
+    return create_app(
+        ROOT, queue_path=tmp_path / "queue.sqlite", runs_dir=tmp_path / "runs", **kwargs
+    )
+
+
+def test_compare_cache_key_is_normalised_over_inert_options(tmp_path, monkeypatch):
+    """An option that cannot change the computation must not cost a second Monte Carlo."""
+    import fermi_desk.api as api_mod
+
+    calls = []
+
+    def counting(graph, cfg):
+        calls.append(cfg)
+        return _fake_receipt()
+
+    monkeypatch.setattr(api_mod, "run_comparison", counting)
+    client = TestClient(_guard_app(tmp_path))
+    base = {"channels": ["radio", "solar_system"]}
+    first = _post(client, base)
+    assert first["cached"] is False and len(calls) == 1
+    # disk_profile is applied to finite_disk_3d only: under thin_disk_2d it is inert.
+    inert = _post(client, {**base, "disk_profile": "exponential"})
+    assert inert["cached"] is True and len(calls) == 1
+    assert inert["request"]["disk_profile"] == "exponential"  # the echo is the request
+    assert inert["receipt"] == first["receipt"]
+    # Channel order is inert too.
+    assert _post(client, {"channels": ["solar_system", "radio"]})["cached"] is True
+    assert (
+        _post(client, {**base, "geometry_mode": "thick_disk_3d", "disk_profile": "exponential"})[
+            "cached"
+        ]
+        is False
+    )
+    assert _post(client, {**base, "geometry_mode": "thick_disk_3d"})["cached"] is True
+    assert len(calls) == 2
+    # Under finite_disk_3d the profile is a real input: each value is its own entry.
+    assert _post(client, {**FINITE, "disk_profile": "uniform"})["cached"] is False
+    assert _post(client, {**FINITE, "disk_profile": "exponential"})["cached"] is False
+    assert [c.disk_profile for c in calls[2:]] == ["uniform", "exponential"]
+    # Every option that changes the computation still has its own entry.
+    for extra in (
+        {"marginalize_lookback": True},
+        {"include_illustrative": True},
+        {"condition_on_earth_unreached": False},
+        {"radio_mode": "distance_scaled_eirp"},
+        {"seed": 7},
+    ):
+        assert _post(client, {**base, **extra})["cached"] is False, extra
+    assert len(calls) == 9
+
+
+def test_compare_single_flight_and_cold_compute_limit_return_503(tmp_path, monkeypatch):
+    """One computation per uncached key; a cold key beyond the limit is refused at once."""
+    import threading
+
+    import fermi_desk.api as api_mod
+
+    started, release = threading.Event(), threading.Event()
+    calls, lock = [], threading.Lock()
+
+    def gated(graph, cfg):
+        with lock:
+            calls.append(cfg.seed)
+        if cfg.seed != 1:  # seed 1 is the pre-cached key and never blocks
+            started.set()
+            assert release.wait(timeout=60)
+        return _fake_receipt(f"seed{cfg.seed}")
+
+    monkeypatch.setattr(api_mod, "run_comparison", gated)
+    app = _guard_app(tmp_path, compare_cold_limit=1)
+    assert app.state.compare_cold_limit == 1
+    main = TestClient(app)
+    warm = {"channels": ["radio"], "seed": 1}
+    assert _post(main, warm)["cached"] is False
+
+    results: list = []
+
+    def ask() -> None:
+        r = TestClient(app).post("/api/compare", json={"channels": ["radio"], "seed": 2})
+        results.append((r.status_code, r.json()))
+
+    threads = [threading.Thread(target=ask) for _ in range(4)]
+    for t in threads:
+        t.start()
+    assert started.wait(timeout=60)
+    try:
+        # The one slot is taken. A cache hit bypasses the semaphore and answers at once...
+        assert _post(main, warm)["cached"] is True
+        # ...while a new cold key fails fast with 503 and Retry-After, without waiting.
+        busy = main.post("/api/compare", json={"channels": ["radio"], "seed": 3})
+        assert busy.status_code == 503 and busy.headers["Retry-After"] == "30"
+        detail = busy.json()["detail"]
+        assert detail["error"] == "compare_busy" and detail["cold_compute_limit"] == 1
+        assert detail["retry_after_s"] == 30 and "Retry in about 30 seconds" in detail["message"]
+        assert busy.headers["X-Content-Type-Options"] == "nosniff"
+    finally:
+        release.set()
+    for t in threads:
+        t.join(timeout=60)
+        assert not t.is_alive()
+    # Four concurrent requests for one cold key: one computation, one shared result.
+    assert sorted(calls) == [1, 2]
+    assert [code for code, _ in results] == [200] * 4
+    assert all(body["receipt"]["git_sha"] == "seed2" for _, body in results)
+    # The slot was released: the key refused a moment ago is now computed, then cached.
+    assert _post(main, {"channels": ["radio"], "seed": 3})["cached"] is False
+    assert _post(main, {"channels": ["radio"], "seed": 3})["cached"] is True
+    assert _post(main, {"channels": ["radio"], "seed": 2})["cached"] is True
+
+
+def test_compare_guard_releases_its_slot_when_a_computation_fails(tmp_path, monkeypatch):
+    import fermi_desk.api as api_mod
+    from fermi_desk.errors import SchemaValidationError
+
+    outcomes = iter([SchemaValidationError("boom"), _fake_receipt()])
+
+    def flaky(graph, cfg):
+        out = next(outcomes)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(api_mod, "run_comparison", flaky)
+    client = TestClient(_guard_app(tmp_path, compare_cold_limit=1))
+    failed = client.post("/api/compare", json={"channels": ["radio"]})
+    assert failed.status_code == 422 and failed.json()["error"] == "SchemaValidationError"
+    # A failure is not cached and does not leak the only slot.
+    assert _post(client, {"channels": ["radio"]})["cached"] is False
+
+
+def test_compare_cold_limit_comes_from_the_argument_then_the_environment(monkeypatch):
+    from fermi_desk.api import COMPARE_COLD_LIMIT_ENV, resolve_compare_cold_limit
+
+    monkeypatch.delenv(COMPARE_COLD_LIMIT_ENV, raising=False)
+    assert resolve_compare_cold_limit(None) == 2
+    monkeypatch.setenv(COMPARE_COLD_LIMIT_ENV, "5")
+    assert resolve_compare_cold_limit(None) == 5 and resolve_compare_cold_limit(3) == 3
+    for bad in ("0", "-1", "two"):
+        monkeypatch.setenv(COMPARE_COLD_LIMIT_ENV, bad)
+        with pytest.raises(ValueError):
+            resolve_compare_cold_limit(None)
+    for bad in (0, -2, True, 1.5):
+        with pytest.raises(ValueError):
+            resolve_compare_cold_limit(bad)
+
+
+def test_marginalize_lookback_stays_usable_under_the_compare_guard(ro_env):
+    """The live UI toggle: served by a read-only host under the default limit of 2."""
+    client, _ = ro_env
+    assert client.app.state.compare_cold_limit == 2
+    r = client.post("/api/compare", json={"channels": ["radio"], "marginalize_lookback": True})
+    assert r.status_code == 200 and r.json()["request"]["marginalize_lookback"] is True
+
+
+def test_security_headers_are_set_on_every_response(client, ro_env):
+    from fermi_desk.api import SECURITY_HEADERS
+
+    assert SECURITY_HEADERS["X-Content-Type-Options"] == "nosniff"
+    assert SECURITY_HEADERS["X-Frame-Options"] == "DENY"
+    assert SECURITY_HEADERS["Referrer-Policy"] == "no-referrer"
+    assert SECURITY_HEADERS["Permissions-Policy"] == "camera=(), microphone=(), geolocation=()"
+    csp = SECURITY_HEADERS["Content-Security-Policy-Report-Only"]
+    # Self-origin scripts; inline styles and data: images for the SVG-only bundle.
+    for directive in (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+    ):
+        assert directive in csp, directive
+    assert "http:" not in csp and "https:" not in csp and "*" not in csp
+    # Report-only: the enforcing header is never sent, so the policy cannot break a page.
+    responses = [
+        client.get("/api/registry"),  # JSON
+        client.get("/"),  # the static bundle
+        client.get("/api/no_such_route"),  # 404
+        client.post("/api/compare", json={"seed": "42"}),  # 422
+        ro_env[0].post("/api/queue/lookback_window_t_sweep/run", json={"seed": 42}),  # 403
+    ]
+    assert [r.status_code for r in responses] == [200, 200, 404, 422, 403]
+    for r in responses:
+        for name, value in SECURITY_HEADERS.items():
+            assert r.headers[name] == value, (r.url, name)
+        assert "Content-Security-Policy" not in r.headers
+
+
+def test_read_only_server_serves_no_interactive_api_docs(client, ro_env):
+    ro, _ = ro_env
+    for path in ("/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"):
+        assert ro.get(path).status_code == 404, path
+    assert ro.app.docs_url is None and ro.app.redoc_url is None and ro.app.openapi_url is None
+    # A local read-write desk keeps them.
+    assert client.get("/openapi.json").status_code == 200
+    assert client.get("/docs").status_code == 200 and client.get("/redoc").status_code == 200

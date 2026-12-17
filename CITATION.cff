@@ -13,8 +13,9 @@ abstract: >-
 type: software
 authors:
   - name: "fermi-desk Maintainers"
-version: "0.3.2"
-date-released: "2026-12-14"
+version: "0.3.3"
+doi: "10.5281/zenodo.25074921"
+date-released: "2026-12-17"
 license: MIT
 repository-code: "https://github.com/fermidesk/fermi-desk"
 url: "https://fermidesk.org"
