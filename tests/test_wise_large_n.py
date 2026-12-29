@@ -621,7 +621,21 @@ def test_schema_refuses_a_refitted_floor_and_broken_provenance(doc):
     bad(lambda d: d["evaluation"]["floors"].pop("zero_floor"), SchemaValidationError)
     bad(lambda d: d["evaluation"].update(n_withheld=7), SchemaValidationError)
     # A reproduced_archive file needs a clean commit, its receipt and >= 1000 controls.
-    bad(lambda d: d.update(data_tier="reproduced_archive"), ProvenanceError, "clean")
+    bad(
+        lambda d: d.update(data_tier="reproduced_archive", code_git_sha="dirty"),
+        ProvenanceError,
+        "clean",
+    )
+
+    def clean_no_receipt(d):
+        sha = "a" * 40
+        d.update(data_tier="reproduced_archive", code_git_sha=sha)
+        for c in d["sample"]["controls"]:
+            c["cutout_code_git_sha"] = sha
+        for p in d["sample"]["patches"]:
+            p["catalog_code_git_sha"] = sha
+
+    bad(clean_no_receipt, ProvenanceError, "source_receipt")
 
 
 def test_offline_recompute_catches_resealed_tampering(doc, locked):
