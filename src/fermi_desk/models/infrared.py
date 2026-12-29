@@ -12,12 +12,15 @@ against a silent sky (q = 0) is therefore exactly 1.0 whenever q = 0.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.special import logsumexp
 from scipy.stats import binom
+
+from fermi_desk.errors import ModelLikelihoodError
 
 
 @dataclass(frozen=True)
@@ -50,12 +53,30 @@ def log_marginal_likelihood(
     return float(logsumexp(log_likelihood(k, n, grid, cal)) - np.log(grid.size))
 
 
+def _check_log_lr(raw: float, null: float, k: int, n: int) -> float:
+    if not math.isfinite(raw) and not math.isfinite(null) and raw == null:
+        raise ModelLikelihoodError(
+            f"Undefined 0/0 infrared likelihood ratio: observed k={k} of n={n} has zero "
+            "probability under both hypothesis and silent-sky null (false_positive_rate=0, "
+            "signature_fraction=0)"
+        )
+    diff = raw - null
+    if math.isnan(diff):
+        raise ModelLikelihoodError(
+            f"NaN infrared likelihood ratio (raw={raw}, null={null}) for k={k}, n={n}"
+        )
+    return float(diff)
+
+
 def log_lr_vs_silent(k: int, n: int, signature_grid: np.ndarray, cal: IRCalibration) -> float:
     """log [ P(k | hypothesis) / P(k | q = 0) ] for one calibration."""
     if n == 0:
+        if k > 0:
+            raise ModelLikelihoodError(f"Impossible infrared count k={k} with n=0 targets")
         return 0.0
     ref = float(log_likelihood(k, n, np.array([0.0]), cal)[0])
-    return log_marginal_likelihood(k, n, signature_grid, cal) - ref
+    raw = log_marginal_likelihood(k, n, signature_grid, cal)
+    return _check_log_lr(raw, ref, k, n)
 
 
 def log_marginal_likelihood_calibration_mixture(
@@ -63,6 +84,8 @@ def log_marginal_likelihood_calibration_mixture(
 ) -> float:
     """Raw log P(k | H) with calibrations marginalised as an equal-weight mixture."""
     if n == 0:
+        if k > 0:
+            raise ModelLikelihoodError(f"Impossible infrared count k={k} with n=0 targets")
         return 0.0
     vals = [log_marginal_likelihood(k, n, signature_grid, c) for c in cals]
     return float(logsumexp(vals) - np.log(len(vals)))
@@ -74,7 +97,7 @@ def log_lr_vs_silent_calibration_mixture(
     """Likelihood ratio vs. silence with calibrations marginalised as an equal-weight mixture."""
     raw = log_marginal_likelihood_calibration_mixture(k, n, signature_grid, cals)
     null = log_marginal_likelihood_calibration_mixture(k, n, np.array([0.0]), cals)
-    return raw - null
+    return _check_log_lr(raw, null, k, n)
 
 
 @dataclass(frozen=True)

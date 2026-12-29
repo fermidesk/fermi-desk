@@ -140,6 +140,18 @@ parameters:
     bounds: [0.1, 3.0]
     description: "Log10 (dex) width of the log-normal transmitter EIRP luminosity function (illustrative)."
 
+  - id: beacon_eirp_w
+    symbol: "P_beacon"
+    unit: "W"
+    prior_type: log_uniform
+    bounds: [1.0e8, 1.0e20]
+    hypothesis_owned: true
+    description: >-
+      Literal line-integrated isotropic equivalent radiated power (EIRP) of a
+      hypothesis-owned narrowband beacon signal class in radio_mode=fixed_power_eirp
+      (ruling v0.2.3-R7). Carries no registry default and refuses parameter overrides;
+      values live in data/hypotheses/beacon_*.yaml.
+
   - id: ir_covering_fraction
     symbol: "gamma_ir"
     unit: "dimensionless"

@@ -253,8 +253,8 @@ def test_validate_enforces_the_promotion_end_to_end(campaign):
     assert all(r.ok for r in res.values()), [r.name for r in res.values() if not r.ok]
     # 43 through v0.2.3. v0.3.0c: + citation:CITATION.cff, mission_registry, the two
     # pilot missions and ledger. v0.3.0e-prep: + gaia_dr4_overlay_promotion and
-    # mission:gaia_dr4_bl692_astrometric_audit.
-    assert len(res) == 50
+    # mission:gaia_dr4_bl692_astrometric_audit. v0.4.0a: + unit:beacon_eirp_w and 3 radio_mark:* checks.
+    assert len(res) == 54
 
 
 # ------------------------------------------------------------------- tamper rejection

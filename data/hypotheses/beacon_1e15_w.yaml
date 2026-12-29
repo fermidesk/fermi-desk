@@ -1,0 +1,25 @@
+id: beacon_1e15_w
+kind: radio_signal_mark
+name: "Fixed-Power 1e15 W Monochromatic L-Band Beacon"
+summary: >-
+  Hypothesis-owned narrowband beacon mark at 1.0e15 W line-integrated EIRP
+  (687.6 pc ideal horizon on BL-692; ruling v0.2.3-R7). Evaluated strictly side
+  by side with other marks; never averaged into a power prior.
+beacon_eirp_w: 1.0e15
+rest_frequency_mhz: 1420.405752
+frequency_frame: ssb
+intrinsic_drift_hz_s: 0.0
+polarization: unpolarized
+illumination: continuous
+applies_to:
+  - frequent_slow_expanders
+  - rare_fast_expanders
+  - hard_steps_rare_intelligence
+  - quiet_expanders
+null_interval_bounds:
+  method: frechet_union
+  lower_formula: "max(0, 1 - sum_j u_j)"
+  upper_formula: "1 - max_j l_j"
+  distribution_free: true
+citations:
+  - "Enriquez et al. 2017, ApJ 849, 104 (arXiv:1709.03491)"

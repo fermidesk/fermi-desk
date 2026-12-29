@@ -242,7 +242,8 @@ def test_validate_reverifies_the_promotion_end_to_end():
     # v0.2.3: 43 with large_n_wise_promotion. v0.3.0c: + citation:CITATION.cff,
     # mission_registry, the two pilot missions and ledger. v0.3.0e-prep: +
     # gaia_dr4_overlay_promotion and mission:gaia_dr4_bl692_astrometric_audit.
-    assert len(res) == 50
+    # v0.4.0a: + unit:beacon_eirp_w and 3 radio_mark:* checks.
+    assert len(res) == 54
 
 
 def test_summary_reports_the_promoted_measurement_verbatim(gate, raw):

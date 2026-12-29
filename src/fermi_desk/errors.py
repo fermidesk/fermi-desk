@@ -48,6 +48,10 @@ class ComputationalBudgetError(FermiDeskError):
     """A Monte Carlo request exceeds the configured point budget (would be silently truncated otherwise)."""
 
 
+class ModelLikelihoodError(FermiDeskError):
+    """A likelihood ratio is mathematically undefined (e.g. 0/0 when k > 0 has zero probability under both H and null)."""
+
+
 class QueueStateError(FermiDeskError):
     """An illegal job-queue transition (e.g. running an unclaimed or archival job)."""
 

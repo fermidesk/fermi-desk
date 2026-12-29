@@ -1,0 +1,26 @@
+# Adversarial catalog-integrity fixture (v0.4.0a; docs/PLANNING_LEDGER.md Sec. 6 Priority #4,
+# docs/V0_4_FIXED_POWER_BLUEPRINT.md Sec. 5.3).
+#
+# Records a published negative-distance artifact so catalog ingestion (`load_targets`) and
+# the radio EIRP kernel (`min_detectable_eirp`) are regression-tested to reject non-positive
+# physical distances BEFORE squaring d^2.
+id: mwa_vela_negative_distance
+data_tier: published_catalog
+survey_reference: "Tremblay & Tingay 2024, arXiv:2408.10372, MWA Vela Galaxies Table 1"
+target_name: "WISEA J090611.07-422218.5"
+ra_deg: 136.546125
+dec_deg: -42.371806
+redshift: -0.000464
+printed_distance_pc: -2.076e6
+printed_eirp_w: 1.835e23
+expected_behavior: >-
+  Reject non-positive physical distances (d <= 0 pc, NaN, inf) at both catalog load
+  (`registry.load_targets` -> SchemaValidationError) and EIRP computation
+  (`models.radio.min_detectable_eirp` -> UnitValidationError) before squaring d^2.
+claim: >-
+  A negative spectroscopic redshift (z = -0.000464) converted directly via a linear
+  Hubble law produced a printed distance of -2.076e6 pc that squared silently into a
+  positive EIRP of 1.835e23 W. Physical distances must be validated strictly positive
+  prior to squaring.
+citations:
+  - "Tremblay & Tingay 2024, arXiv:2408.10372 (Table 1)"

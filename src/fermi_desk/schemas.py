@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from datetime import UTC, datetime
@@ -119,6 +121,9 @@ class Parameter(_Frozen):
     # instead of fixed at `default` (lookback-window marginalisation). Subject to the
     # prior-floor rule: the effective lower edge is max(lower, log_floor) and must be > 0.
     marginalization_prior_bounds: tuple[float, float] | None = None
+    # v0.4.0a (ruling v0.2.3-R7): hypothesis-owned parameters (e.g. beacon_eirp_w) have no
+    # registry default and cannot be injected via parameter_overrides.
+    hypothesis_owned: bool = False
 
     @field_validator("unit")
     @classmethod
@@ -136,6 +141,10 @@ class Parameter(_Frozen):
             raise SchemaValidationError(
                 f"{self.id}: log_uniform prior with lower bound {lo} <= 0 requires a "
                 "positive log_floor below the upper bound"
+            )
+        if self.hypothesis_owned and self.default is not None:
+            raise SchemaValidationError(
+                f"{self.id}: hypothesis_owned parameters must not declare a registry default"
             )
         if self.default is not None and not lo <= self.default <= hi:
             raise SchemaValidationError(f"{self.id}: default {self.default} outside {self.bounds}")
@@ -262,6 +271,112 @@ class Hypothesis(_Frozen):
         return self.tier == 3
 
 
+# -------------------------------------------- fixed-power radio signal marks (v0.4.0a)
+class NullIntervalBoundsSpec(_Frozen):
+    """Declared distribution-free null bound contract carried by a ``RadioSignalMark``.
+
+    Under arbitrary dependence between targets with per-target detection probability
+    bounds ``l_j <= d_j <= u_j``:
+        ``max(0, 1 - sum_j u_j) <= P(D_0 | H) <= 1 - max_j l_j``.
+    """
+
+    method: Literal["frechet_union"] = "frechet_union"
+    lower_formula: str = "max(0, 1 - sum_j u_j)"
+    upper_formula: str = "1 - max_j l_j"
+    distribution_free: bool = True
+
+
+class RadioSignalMark(_Frozen):
+    """Hypothesis-owned narrowband beacon signal class (ruling v0.2.3-R7, v0.4.0a).
+
+    Each mark fixes one literal line-integrated EIRP (``beacon_eirp_w``) and its
+    waveform / frequency / drift / polarization / illumination specification inside
+    ``data/hypotheses/``. Marks are compared strictly side by side and are never
+    averaged, summed, or chained into a prior over transmitter powers.
+    """
+
+    id: str = Field(min_length=1)
+    kind: Literal["radio_signal_mark"] = "radio_signal_mark"
+    name: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    beacon_eirp_w: float = Field(gt=0.0)
+    rest_frequency_mhz: float = Field(gt=0.0)
+    frequency_frame: Literal["ssb", "topocentric", "lsr"] = "ssb"
+    intrinsic_drift_hz_s: float = 0.0
+    polarization: Literal["unpolarized", "linear", "circular"] = "unpolarized"
+    illumination: Literal["continuous"] = "continuous"
+    applies_to: list[str] = Field(min_length=1)
+    null_interval_bounds: NullIntervalBoundsSpec = Field(default_factory=NullIntervalBoundsSpec)
+    citations: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_mark(self) -> RadioSignalMark:
+        for name in ("beacon_eirp_w", "rest_frequency_mhz", "intrinsic_drift_hz_s"):
+            val = getattr(self, name)
+            if not math.isfinite(val):
+                raise SchemaValidationError(f"{self.id}: {name} must be finite, got {val!r}")
+        if len(self.applies_to) != len(set(self.applies_to)):
+            raise SchemaValidationError(f"{self.id}: applies_to contains duplicate hypothesis ids")
+        if any(not h.strip() for h in self.applies_to):
+            raise SchemaValidationError(f"{self.id}: applies_to entries must be non-empty")
+        return self
+
+    @property
+    def eirp_w(self) -> float:
+        """Alias for ``beacon_eirp_w`` (watts)."""
+        return self.beacon_eirp_w
+
+    @property
+    def beacon_eirp(self) -> u.Quantity:
+        return self.beacon_eirp_w * u.W
+
+    @property
+    def rest_frequency(self) -> u.Quantity:
+        return self.rest_frequency_mhz * u.MHz
+
+    @property
+    def intrinsic_drift(self) -> u.Quantity:
+        return self.intrinsic_drift_hz_s * (u.Hz / u.s)
+
+    @property
+    def signal_class_payload(self) -> dict[str, object]:
+        """Signal-class fields shared across EIRP marks (excludes beacon_eirp_w & applies_to)."""
+        return {
+            "kind": self.kind,
+            "rest_frequency_mhz": self.rest_frequency_mhz,
+            "frequency_frame": self.frequency_frame,
+            "intrinsic_drift_hz_s": self.intrinsic_drift_hz_s,
+            "polarization": self.polarization,
+            "illumination": self.illumination,
+        }
+
+    @property
+    def signal_class_sha256(self) -> str:
+        raw = json.dumps(self.signal_class_payload, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        return hashlib.sha256(raw).hexdigest()
+
+
+class EvidenceClaim(_Frozen):
+    """Term-level evidence claim for strict non-double-counting (v0.4.0a).
+
+    Any two terms or receipts claiming the same ``(pointing_group_id, channel)``
+    cannot be multiplied or combined — preventing flat vs. fixed-power, two different
+    beacon marks, or separate primary (692 stars) and background (119,947 stars)
+    contributions on one pointing group from being conflated.
+    """
+
+    pointing_group_id: str = Field(min_length=1)
+    channel: Channel
+    radio_mode: str | None = None
+    radio_mark_id: str | None = None
+    catalog_sha256: str | None = None
+    scope: Literal["primary", "background", "merged", "survey"] = "survey"
+    n_primary_targets: int | None = Field(default=None, ge=0)
+    n_background_stars: int | None = Field(default=None, ge=0)
+
+
 # -------------------------------------------------------------------------- surveys
 class RadioSensitivity(_Frozen):
     data_tier: DataTier
@@ -273,7 +388,18 @@ class RadioSensitivity(_Frozen):
     reference_eirp_w: float | None = Field(default=None, gt=0)
     reference_distance_pc: float | None = Field(default=None, gt=0)
     beam_fwhm_arcmin: float | None = Field(default=None, gt=0)
+    drift_rate_range_hz_s: tuple[float, float] | None = None
     citation: str
+
+    @model_validator(mode="after")
+    def _check_drift_range(self) -> RadioSensitivity:
+        if self.drift_rate_range_hz_s is not None:
+            lo, hi = self.drift_rate_range_hz_s
+            if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+                raise SchemaValidationError(
+                    f"drift_rate_range_hz_s must be finite and ordered, got {self.drift_rate_range_hz_s}"
+                )
+        return self
 
     @property
     def sefd(self) -> u.Quantity:

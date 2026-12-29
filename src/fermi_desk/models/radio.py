@@ -26,6 +26,7 @@ the shells use the independent product of marginal conditional-reach probabiliti
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -35,8 +36,9 @@ from scipy.special import ndtr
 
 from fermi_desk.errors import UnitValidationError
 
-RadioMode = Literal["flat_probability", "distance_scaled_eirp"]
-RADIO_MODES: tuple[str, ...] = ("flat_probability", "distance_scaled_eirp")
+RadioMode = Literal["flat_probability", "distance_scaled_eirp", "fixed_power_eirp"]
+RADIO_MODES: tuple[str, ...] = ("flat_probability", "distance_scaled_eirp", "fixed_power_eirp")
+RecoveryKind = Literal["ideal_radiometer", "stratified_injection_recovery"]
 # GBT L-band primary-beam FWHM (Wlodarczyk-Sroka, Garrett & Siemion 2020, Sec. 2).
 GBT_LBAND_BEAM_FWHM = 8.4 * u.arcmin
 SHELL_CORRELATION_ASSUMPTION = (
@@ -74,9 +76,24 @@ def min_detectable_flux(rad: Radiometer) -> u.Quantity:
 
 
 def min_detectable_eirp(distance: u.Quantity, f_min: u.Quantity) -> u.Quantity:
-    """EIRP_min = 4 pi d^2 F_min, in watts."""
+    """EIRP_min = 4 pi d^2 F_min, in watts.
+
+    Physical distances MUST be finite and strictly positive before squaring: a
+    negative distance (such as a negative-redshift Hubble-law artifact) would
+    otherwise square silently to a positive EIRP.
+    """
     if not isinstance(distance, u.Quantity) or not distance.unit.is_equivalent(u.pc):
         raise UnitValidationError("distance must be a length Quantity")
+    if not isinstance(f_min, u.Quantity) or not f_min.unit.is_equivalent(u.W / u.m**2):
+        raise UnitValidationError("f_min must be a flux Quantity (convertible to W / m^2)")
+    d_pc = np.asarray(distance.to_value(u.pc), dtype=float)
+    if np.size(d_pc) and not np.all(np.isfinite(d_pc) & (d_pc > 0.0)):
+        raise UnitValidationError(
+            "distance must be finite and strictly positive (> 0 pc) before squaring in EIRP_min"
+        )
+    f_val = np.asarray(f_min.to_value(u.W / u.m**2), dtype=float)
+    if not np.all(np.isfinite(f_val) & (f_val > 0.0)):
+        raise UnitValidationError("f_min must be finite and strictly positive")
     return (4.0 * np.pi * distance**2 * f_min).to(u.W)
 
 
@@ -132,17 +149,178 @@ class LogNormalEIRP:
         return ndtr(-x / self.sigma_dex)
 
 
+# -------------------------------------------- fixed-power EIRP & recovery (v0.4.0a)
+@dataclass(frozen=True)
+class RecoveryEfficiency:
+    """Per-target recovery efficiency interval ``(lo, point, hi)`` in ``[0, 1]``."""
+
+    lo: np.ndarray
+    point: np.ndarray
+    hi: np.ndarray
+
+    def __post_init__(self) -> None:
+        lo = np.asarray(self.lo, dtype=float).reshape(-1)
+        pt = np.asarray(self.point, dtype=float).reshape(-1)
+        hi = np.asarray(self.hi, dtype=float).reshape(-1)
+        if not (lo.size == pt.size == hi.size):
+            raise ValueError("RecoveryEfficiency arrays must have equal length")
+        if lo.size and (
+            not np.all(np.isfinite(lo) & np.isfinite(pt) & np.isfinite(hi))
+            or np.any((lo < 0.0) | (hi > 1.0) | (lo > pt + 1e-15) | (pt > hi + 1e-15))
+        ):
+            raise ValueError("RecoveryEfficiency requires 0 <= lo <= point <= hi <= 1")
+        object.__setattr__(self, "lo", lo)
+        object.__setattr__(self, "point", pt)
+        object.__setattr__(self, "hi", hi)
+
+
+@dataclass(frozen=True)
+class RecoveryModel:
+    """Pure micro-layer recovery interface for ``fixed_power_eirp`` (AGENTS.md law 6).
+
+    ``v0.4.0a`` ships the analytical ``ideal_radiometer`` baseline only: a step function
+    at ``beacon_eirp >= EIRP_min``. It is always tagged ``illustrative_calibration`` and
+    held out of ``verified_channels_only``. ``stratified_injection_recovery`` is reserved
+    for ``v0.4.0b`` (pinned ``data/calibrations/bl692_fixed_power_recovery.json``).
+    """
+
+    kind: RecoveryKind
+    data_tier: str
+    source_sha256: str | None
+    signal_class_sha256: str
+    frozen_before_injections: bool = False
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("ideal_radiometer", "stratified_injection_recovery"):
+            raise ValueError(f"Unsupported recovery model kind: {self.kind!r}")
+        if not self.signal_class_sha256:
+            raise ValueError("RecoveryModel.signal_class_sha256 must be non-empty")
+        if self.kind == "stratified_injection_recovery":
+            raise NotImplementedError(
+                "stratified_injection_recovery is deferred to v0.4.0b "
+                "(data/calibrations/bl692_fixed_power_recovery.json)"
+            )
+
+    @property
+    def is_verified_eligible(self) -> bool:
+        """True iff backed by a blinded ``reproduced_archive`` recovery artifact."""
+        return (
+            self.kind == "stratified_injection_recovery"
+            and self.data_tier == "reproduced_archive"
+            and self.source_sha256 is not None
+            and self.frozen_before_injections
+        )
+
+    def efficiency(
+        self,
+        eirp: u.Quantity,
+        eirp_min: u.Quantity,
+        stratum: np.ndarray | None = None,
+    ) -> RecoveryEfficiency:
+        """Return ``RecoveryEfficiency(lo, point, hi)`` for each target's ``eirp_min``."""
+        if not isinstance(eirp, u.Quantity) or not eirp.unit.is_equivalent(u.W):
+            raise UnitValidationError("eirp must be a power Quantity (convertible to W)")
+        if not isinstance(eirp_min, u.Quantity) or not eirp_min.unit.is_equivalent(u.W):
+            raise UnitValidationError("eirp_min must be a power Quantity (convertible to W)")
+        p_w = float(np.asarray(eirp.to_value(u.W), dtype=float).item())
+        if not math.isfinite(p_w) or p_w <= 0.0:
+            raise UnitValidationError("eirp must be finite and strictly positive")
+        emin_w = np.atleast_1d(np.asarray(eirp_min.to_value(u.W), dtype=float))
+        if emin_w.size and not np.all(np.isfinite(emin_w) & (emin_w > 0.0)):
+            raise UnitValidationError("eirp_min must be finite and strictly positive")
+        if stratum is not None and np.size(stratum) != emin_w.size:
+            raise ValueError("stratum must match length of eirp_min")
+        det = (p_w >= emin_w).astype(float)
+        return RecoveryEfficiency(lo=det, point=det, hi=det)
+
+    def shell_efficiency(
+        self, eirp: u.Quantity, shells: BackgroundShells
+    ) -> tuple[RecoveryEfficiency, int]:
+        """Exact interval recovery efficiency over ``BackgroundShells`` EIRP bins.
+
+        Each shell bin ``k`` covers ``[10^(lo + k*dex), 10^(lo + (k+1)*dex))``.
+        Marks landing on a bin edge (``1e13``, ``1e15``, ``1e17 W`` on the 0.05 dex grid)
+        have zero straddling cells; a mark landing strictly inside a bin produces
+        ``lo = 0, hi = 1`` for that cell so the interval bound remains exact.
+        """
+        if not isinstance(eirp, u.Quantity) or not eirp.unit.is_equivalent(u.W):
+            raise UnitValidationError("eirp must be a power Quantity (convertible to W)")
+        p_w = float(np.asarray(eirp.to_value(u.W), dtype=float).item())
+        if not math.isfinite(p_w) or p_w <= 0.0:
+            raise UnitValidationError("eirp must be finite and strictly positive")
+        if shells.n_cells == 0:
+            empty = np.zeros(0, dtype=float)
+            return RecoveryEfficiency(empty, empty, empty), 0
+        lp = math.log10(p_w)
+        b = shells.binning
+        k = shells.eirp_min_bin.astype(float)
+        log_lo = b.eirp_log10_w_min + k * b.eirp_bin_dex
+        log_hi = b.eirp_log10_w_min + (k + 1.0) * b.eirp_bin_dex
+        log_mid = 0.5 * (log_lo + log_hi)
+        tol = 1e-12
+        fully_below = lp >= log_hi - tol
+        fully_above = lp <= log_lo + tol
+        straddling = ~(fully_below | fully_above)
+        lo = fully_below.astype(float)
+        hi = (~fully_above).astype(float)
+        point = np.where(
+            fully_below, 1.0, np.where(fully_above, 0.0, (lp >= log_mid).astype(float))
+        )
+        return RecoveryEfficiency(lo=lo, point=point, hi=hi), int(np.sum(straddling))
+
+    def as_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "data_tier": self.data_tier,
+            "source_sha256": self.source_sha256,
+            "signal_class_sha256": self.signal_class_sha256,
+            "verified_eligible": self.is_verified_eligible,
+        }
+
+
+def ideal_radiometer_recovery(signal_class_sha256: str) -> RecoveryModel:
+    """Analytical step-function recovery baseline (always ``illustrative_calibration``)."""
+    return RecoveryModel(
+        kind="ideal_radiometer",
+        data_tier="illustrative_calibration",
+        source_sha256=None,
+        signal_class_sha256=signal_class_sha256,
+        frozen_before_injections=False,
+    )
+
+
+def fixed_power_detection_bounds(
+    p_radio: float,
+    distances: u.Quantity,
+    radiometer: Radiometer,
+    beacon_eirp: u.Quantity,
+    recovery: RecoveryModel,
+    stratum: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-target ``(p_lo, p_point, p_hi)`` detection probabilities given reached."""
+    if not 0.0 <= p_radio <= 1.0:
+        raise ValueError("p_radio must be in [0, 1]")
+    eirp_min = min_detectable_eirp(np.atleast_1d(distances), min_detectable_flux(radiometer))
+    eff = recovery.efficiency(beacon_eirp, eirp_min, stratum=stratum)
+    pr = float(p_radio)
+    return pr * eff.lo, pr * eff.point, pr * eff.hi
+
+
 def detection_probabilities(
     mode: str,
     p_radio: float,
     distances: u.Quantity,
     radiometer: Radiometer | None = None,
     luminosity_function: LogNormalEIRP | None = None,
+    *,
+    beacon_eirp: u.Quantity | None = None,
+    recovery: RecoveryModel | None = None,
 ) -> np.ndarray:
     """Per-target probability that a *reached* system is detected.
 
     ``flat_probability``: p_i = p_radio.
     ``distance_scaled_eirp``: p_i = p_radio * P(EIRP >= 4 pi d_i^2 F_min).
+    ``fixed_power_eirp``: p_i = p_radio * eps_i(beacon_eirp, EIRP_min(d_i)).
     """
     if not 0.0 <= p_radio <= 1.0:
         raise ValueError("p_radio must be in [0, 1]")
@@ -156,6 +334,13 @@ def detection_probabilities(
             raise ValueError("distance_scaled_eirp needs a radiometer and luminosity function")
         eirp = min_detectable_eirp(np.atleast_1d(distances), min_detectable_flux(radiometer))
         return float(p_radio) * luminosity_function.survival(eirp)
+    if mode == "fixed_power_eirp":
+        if radiometer is None or beacon_eirp is None or recovery is None:
+            raise ValueError("fixed_power_eirp needs a radiometer, beacon_eirp, and recovery model")
+        _, p_point, _ = fixed_power_detection_bounds(
+            p_radio, distances, radiometer, beacon_eirp, recovery
+        )
+        return p_point
     raise ValueError(f"radio mode must be one of {RADIO_MODES}, got {mode!r}")
 
 
@@ -185,6 +370,72 @@ def zero_detection_bounds(p_detect: np.ndarray, q_reach: np.ndarray) -> Analytic
         markov=float(max(0.0, 1.0 - exp_det)),
         frechet_upper=float(np.min(1.0 - pq)) if pq.size else 1.0,
         expected_detections=exp_det,
+    )
+
+
+@dataclass(frozen=True)
+class NullInterval:
+    """Distribution-free bounds on ``P(D_0 | H)`` under arbitrary target dependence.
+
+    Given per-target detection probability bounds ``l_j <= d_j <= u_j`` (with optional
+    multiplicity ``n_j`` for shell cells):
+
+        union_lower   = max(0, 1 - sum_j n_j * u_j)
+        frechet_upper = 1 - max_j l_j   (evaluated as min_j (1 - l_j), 1.0 if empty)
+
+    When ``l == u == p * q`` with unit counts, ``union_lower`` and ``frechet_upper``
+    reproduce :func:`zero_detection_bounds` ``markov`` and ``frechet_upper`` bit for bit.
+    """
+
+    union_lower: float
+    frechet_upper: float
+    sum_upper: float
+    max_lower: float
+    is_vacuous: bool
+
+
+def null_interval_bounds(
+    lower: np.ndarray,
+    upper: np.ndarray,
+    counts: np.ndarray | None = None,
+) -> NullInterval:
+    """Compute distribution-free bounds ``[max(0, 1 - sum u_j), 1 - max l_j]``."""
+    lo = np.asarray(lower, dtype=float).reshape(-1)
+    hi = np.asarray(upper, dtype=float).reshape(-1)
+    if lo.size != hi.size:
+        raise ValueError("lower and upper must have equal length")
+    if lo.size and (
+        not np.all(np.isfinite(lo) & np.isfinite(hi))
+        or np.any((lo < 0.0) | (hi > 1.0) | (lo > hi + 1e-15))
+    ):
+        raise ValueError("lower and upper must be finite with 0 <= lower <= upper <= 1")
+    if counts is None:
+        w = np.ones(lo.size, dtype=float)
+    else:
+        w = np.asarray(counts, dtype=float).reshape(-1)
+        if w.size != lo.size:
+            raise ValueError("counts must have the same length as lower and upper")
+        if w.size and (not np.all(np.isfinite(w)) or np.any(w < 0.0)):
+            raise ValueError("counts must be finite and non-negative")
+    active = w > 0.0
+    if not np.any(active):
+        return NullInterval(
+            union_lower=1.0,
+            frechet_upper=1.0,
+            sum_upper=0.0,
+            max_lower=0.0,
+            is_vacuous=False,
+        )
+    sum_u = float(np.sum(w[active] * hi[active]))
+    lo_act = lo[active]
+    union_lo = float(max(0.0, 1.0 - sum_u))
+    frechet_hi = float(np.min(1.0 - lo_act))
+    return NullInterval(
+        union_lower=union_lo,
+        frechet_upper=frechet_hi,
+        sum_upper=sum_u,
+        max_lower=float(np.max(lo_act)),
+        is_vacuous=bool(union_lo == 0.0),
     )
 
 
@@ -386,17 +637,35 @@ class BackgroundShells:
         return self.pointing_unit_xyz[p_idx] * dist[:, None] * u.pc, inverse.reshape(-1)
 
 
+def shell_fixed_power_detection_bounds(
+    p_radio: float,
+    shells: BackgroundShells,
+    beacon_eirp: u.Quantity,
+    recovery: RecoveryModel,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Per-cell ``(p_lo, p_point, p_hi, n_straddling_cells)`` for ``fixed_power_eirp``."""
+    if not 0.0 <= p_radio <= 1.0:
+        raise ValueError("p_radio must be in [0, 1]")
+    eff, n_straddling = recovery.shell_efficiency(beacon_eirp, shells)
+    pr = float(p_radio)
+    return pr * eff.lo, pr * eff.point, pr * eff.hi, n_straddling
+
+
 def shell_detection_probabilities(
     mode: str,
     p_radio: float,
     shells: BackgroundShells,
     luminosity_function: LogNormalEIRP | None = None,
+    *,
+    beacon_eirp: u.Quantity | None = None,
+    recovery: RecoveryModel | None = None,
 ) -> np.ndarray:
     """Per-cell probability that a *reached* background star is detected.
 
     ``flat_probability``: p_radio for every cell (sensitivity-blind, as for the primaries).
     ``distance_scaled_eirp``: p_radio * P(EIRP >= EIRP_min(d, theta)) at the cell centre,
     where EIRP_min already contains the off-axis beam attenuation.
+    ``fixed_power_eirp``: p_radio * eps_c(beacon_eirp, cell EIRP_min bin).
     """
     if not 0.0 <= p_radio <= 1.0:
         raise ValueError("p_radio must be in [0, 1]")
@@ -406,6 +675,13 @@ def shell_detection_probabilities(
         if luminosity_function is None:
             raise ValueError("distance_scaled_eirp needs a luminosity function")
         return float(p_radio) * luminosity_function.survival(shells.cell_eirp_min())
+    if mode == "fixed_power_eirp":
+        if beacon_eirp is None or recovery is None:
+            raise ValueError("fixed_power_eirp needs beacon_eirp and recovery model")
+        _, p_point, _, _ = shell_fixed_power_detection_bounds(
+            p_radio, shells, beacon_eirp, recovery
+        )
+        return p_point
     raise ValueError(f"radio mode must be one of {RADIO_MODES}, got {mode!r}")
 
 

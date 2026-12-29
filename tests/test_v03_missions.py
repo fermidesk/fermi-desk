@@ -838,7 +838,7 @@ def test_validate_covers_citation_missions_and_ledger():
     ):
         assert rows[name].ok, rows[name].detail
     assert "Zenodo Concept DOI 10.5281/zenodo.25074921" in rows["citation:CITATION.cff"].detail
-    assert len(rows) == 50  # the full, unfiltered run: every check, each name once
+    assert len(rows) == 54  # v0.4.0a: + unit:beacon_eirp_w and 3 radio_mark:* checks
     assert "82-cone canonical pool" in rows[f"mission:{CROWDING_JOB}"].detail
     assert (
         "assignment witnessed (round 34385204, 6 cones re-drawn, sha256 dd24bcef9d537db5...)"

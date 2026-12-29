@@ -31,7 +31,13 @@ from pathlib import Path
 import astropy.units as u
 import numpy as np
 
-from fermi_desk.errors import GeometryError, SchemaValidationError, Tier3ScoringError
+from fermi_desk.errors import (
+    DoubleCountingError,
+    GeometryError,
+    ModelLikelihoodError,
+    SchemaValidationError,
+    Tier3ScoringError,
+)
 from fermi_desk.models import infrared, radio, solar_system
 from fermi_desk.models.expansion import (
     DISK_PROFILES,
@@ -46,20 +52,27 @@ from fermi_desk.registry import (
     BackgroundField,
     FactorGraph,
     TargetTable,
+    check_mark_survey_eligibility,
     load_background_summary,
+    load_gaia_dr4_distances,
     load_targets,
     resolve_pointing_groups,
 )
 from fermi_desk.schemas import (
     REJECT_DUPLICATE_POINTING_GROUP,
     UNION_TARGETS_BY_POINTING,
+    EvidenceClaim,
     Hypothesis,
     MergeProvenance,
+    ParameterConstraint,
+    RadioSignalMark,
     Survey,
     validate_pointing_merge_policy,
 )
 
 LN10 = math.log(10.0)
+# 95% normal quantile used to turn finite-disk importance-sampling reach SEs into [q_lo, q_hi].
+REACH_CI_Z = 1.959963984540054
 LOOKBACK = "lookback_window_gyr"
 LOOKBACK_MARGINALIZATION = "lookback_marginalization"
 MARGINAL_SPACE = (
@@ -78,21 +91,26 @@ CHANNELS = ("radio", "infrared", "solar_system")
 ILLUSTRATIVE_TIERS = frozenset(
     {"illustrative_calibration", "synthetic_proxy", "synthetic_proxy_692"}
 )
-# v5 (v0.2.1): receipts carry `pointing_merge_policy` and `merge_provenance`, and
-# `config.merge_policies` (per-group dict that admitted keep_first) is replaced by
-# `config.pointing_merge_policy`. `results` - the payload behind `results_sha256` - is
-# unchanged for single-survey runs.
-RECEIPT_SCHEMA_VERSION = 5
+# v6 (v0.4.0a): receipts carry `radio_mark_id` (in `config` and top-level) and
+# `evidence_claims` beside `results`, and fixed-power receipts add `radio.null_interval`
+# and `radio_null_bf_interval`. `results` - the payload behind `results_sha256` - is
+# byte-identical for flat_probability and distance_scaled_eirp runs.
+RECEIPT_SCHEMA_VERSION = 6
 # Reach nodes of the background shells are evaluated in blocks: the finite-disk importance
 # sampler shares its sample budget across one target set, so each block keeps its own.
 BACKGROUND_REACH_CHUNK = 512
 # Ruling v0.2.1-R2: a flat detection probability on merged background stars is illustrative
 # whatever the tier of the star catalogue behind it.
 FLAT_BACKGROUND_INPUT = "flat_probability_on_merged_background_field"
+UNVALIDATED_FIXED_POWER_INPUT = "unvalidated_fixed_power_recovery"
+FIXED_POWER_MERGED_BG_INPUT = "fixed_power_merged_background_unvalidated"
 # Planning rulings behind an illustrative input. A note gains a `rulings` key only when one
 # of its inputs is listed here, so notes of earlier releases keep their exact shape (and
 # every single-survey results_sha256 is unchanged).
-ILLUSTRATIVE_INPUT_RULINGS = {FLAT_BACKGROUND_INPUT: "v0.2.1-R2"}
+ILLUSTRATIVE_INPUT_RULINGS = {
+    FLAT_BACKGROUND_INPUT: "v0.2.1-R2",
+    UNVALIDATED_FIXED_POWER_INPUT: "v0.2.3-R7",
+}
 # Why each illustrative input is illustrative (surfaced as headline_exclusion_notes).
 ILLUSTRATIVE_INPUT_REASONS = {
     "synthetic_background_field": (
@@ -109,6 +127,16 @@ ILLUSTRATIVE_INPUT_REASONS = {
         "headline (ruling v0.2.1-R2). distance_scaled_eirp carries the physical off-axis "
         "sensitivity; the default reject_duplicate_pointing_group policy keeps the verified "
         "692-primary radio term"
+    ),
+    UNVALIDATED_FIXED_POWER_INPUT: (
+        "fixed_power_eirp mode with ideal_radiometer recovery: the step-function radiometer "
+        "baseline is illustrative_calibration until a blinded, stratified reproduced_archive "
+        "injection-recovery artifact lands (v0.4.0b), so the fixed-power radio term is held "
+        "out of the verified headline (ruling v0.2.3-R7)"
+    ),
+    FIXED_POWER_MERGED_BG_INPUT: (
+        "fixed_power_eirp mode with union_targets_by_pointing: merged background shells "
+        "remain illustrative until blinded off-axis recovery is validated in v0.4.0b"
     ),
     "transmitter_eirp_luminosity_function": (
         "distance_scaled_eirp mode: the log-normal transmitter EIRP luminosity function "
@@ -172,6 +200,10 @@ class RunConfig:
     lookback_grid_points: int = 16
     # Samples of the seeded per-target importance sampler (finite_disk_3d only).
     n_importance: int = 16384
+    # v0.4.0a ------------------------------------------------------------------
+    # Hypothesis-owned RadioSignalMark id; required iff radio_mode == "fixed_power_eirp"
+    # and "radio" is in channels. Never combined across marks in one run.
+    radio_mark_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.geometry not in GEOMETRY_MODES:
@@ -190,6 +222,17 @@ class RunConfig:
         if self.n_importance < 16:
             raise ValueError("n_importance must be >= 16")
         validate_pointing_merge_policy(self.pointing_merge_policy)  # MergePolicyError
+        if self.radio_mode == "fixed_power_eirp":
+            if "radio" in self.channels and not self.radio_mark_id:
+                raise SchemaValidationError(
+                    "radio_mode='fixed_power_eirp' requires an explicit radio_mark_id "
+                    "(e.g. 'beacon_1e13_w', 'beacon_1e15_w', or 'beacon_1e17_w')"
+                )
+        elif self.radio_mark_id is not None:
+            raise SchemaValidationError(
+                f"radio_mark_id={self.radio_mark_id!r} is only valid with "
+                "radio_mode='fixed_power_eirp'"
+            )
 
 
 # --------------------------------------------------------- parameter resolution
@@ -221,6 +264,68 @@ class ResolvedParameters:
         return pid in self.fixed or pid in self.ranges
 
 
+def compose_hypothesis_with_mark(hyp: Hypothesis, mark: RadioSignalMark) -> Hypothesis:
+    """Compose a base hypothesis with one ``RadioSignalMark`` by fixing ``beacon_eirp_w``.
+
+    Base hypotheses may not constrain ``beacon_eirp_w`` directly, and marks apply only
+    to their declared ``applies_to`` hypothesis set.
+    """
+    if "beacon_eirp_w" in hyp.parameter_constraints:
+        raise SchemaValidationError(
+            f"{hyp.id}: base hypothesis must not constrain 'beacon_eirp_w' directly"
+        )
+    if hyp.id not in mark.applies_to:
+        raise SchemaValidationError(
+            f"{hyp.id}: radio mark {mark.id!r} applies only to {mark.applies_to}"
+        )
+    merged = {
+        **hyp.parameter_constraints,
+        "beacon_eirp_w": ParameterConstraint(mode="fixed", value=mark.beacon_eirp_w),
+    }
+    return hyp.model_copy(update={"parameter_constraints": merged})
+
+
+def _claim_key(claim: EvidenceClaim | Mapping) -> tuple[str, str]:
+    if isinstance(claim, EvidenceClaim):
+        return (claim.pointing_group_id, claim.channel)
+    return (str(claim["pointing_group_id"]), str(claim["channel"]))
+
+
+def _claim_label(claim: EvidenceClaim | Mapping) -> str:
+    d = claim.model_dump() if isinstance(claim, EvidenceClaim) else dict(claim)
+    return (
+        f"pointing_group_id={d['pointing_group_id']!r}, channel={d['channel']!r}, "
+        f"scope={d.get('scope')!r}, radio_mode={d.get('radio_mode')!r}, "
+        f"radio_mark_id={d.get('radio_mark_id')!r}"
+    )
+
+
+def assert_disjoint_evidence(
+    claims_a: Sequence[EvidenceClaim | Mapping],
+    claims_b: Sequence[EvidenceClaim | Mapping] = (),
+) -> None:
+    """Term-level non-double-counting guard (v0.4.0a).
+
+    Raises ``DoubleCountingError`` if any ``(pointing_group_id, channel)`` is claimed
+    more than once within ``claims_a``, within ``claims_b``, or across both. This
+    forbids combining flat and fixed-power radio terms, combining two beacon marks,
+    or conflating separate primary (692-star) and background (119,947-star) terms
+    that share one pointing group.
+    """
+    seen: dict[tuple[str, str], str] = {}
+    for claim in (*claims_a, *claims_b):
+        key = _claim_key(claim)
+        label = _claim_label(claim)
+        if key in seen:
+            raise DoubleCountingError(
+                f"Duplicate evidence claim on pointing group {key[0]!r} (channel {key[1]!r}): "
+                f"[{seen[key]}] conflicts with [{label}]. Primary targets, background shells, "
+                "flat-mode terms, and distinct fixed-power marks on the same pointings cannot "
+                "be combined into one joint likelihood."
+            )
+        seen[key] = label
+
+
 def resolve_parameters(
     graph: FactorGraph,
     hyp: Hypothesis,
@@ -230,11 +335,17 @@ def resolve_parameters(
     """Fixed constraints, then overrides of registry defaults, then registry defaults."""
     over = dict(overrides)
     for pid, val in over.items():
+        param = graph.registry.get(pid)
+        if param.hypothesis_owned:
+            raise SchemaValidationError(
+                f"{hyp.id}: parameter {pid!r} is hypothesis-owned and cannot be set via "
+                "parameter_overrides"
+            )
         if pid in hyp.parameter_constraints:
             raise SchemaValidationError(
                 f"{hyp.id}: override of {pid} conflicts with the hypothesis's own constraint"
             )
-        lo, hi = graph.registry.get(pid).bounds
+        lo, hi = param.bounds
         if not lo <= val <= hi:
             raise SchemaValidationError(f"override {pid}={val} outside registry bounds")
     fixed: dict[str, float] = {}
@@ -368,6 +479,13 @@ class RunContext:
     background_field: BackgroundField | None = None
     merge_provenance: MergeProvenance | None = None
     held_out_surveys: tuple[dict, ...] = ()
+    # v0.4.0a fixed_power_eirp: active RadioSignalMark, RecoveryModel, optional Gaia DR4
+    # interval distances (Decision 3), and term-level evidence claims.
+    radio_mark: RadioSignalMark | None = None
+    recovery_model: radio.RecoveryModel | None = None
+    dr4_distances_pc: np.ndarray | None = None
+    dr4_overlay_sha256: str | None = None
+    evidence_claims: tuple[EvidenceClaim, ...] = ()
 
 
 def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
@@ -397,6 +515,52 @@ def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
             )
         by_channel[sv.channel] = sv
     targets = load_targets(by_channel["radio"], graph.root) if "radio" in by_channel else None
+    radio_mark: RadioSignalMark | None = None
+    recovery_model: radio.RecoveryModel | None = None
+    dr4_distances_pc: np.ndarray | None = None
+    dr4_overlay_sha256: str | None = None
+    if cfg.radio_mode == "fixed_power_eirp" and "radio" in by_channel:
+        assert cfg.radio_mark_id is not None and targets is not None
+        radio_mark = graph.radio_marks.get(cfg.radio_mark_id)
+        if radio_mark is None:
+            raise SchemaValidationError(
+                f"Unknown radio_mark_id {cfg.radio_mark_id!r}; available: "
+                f"{sorted(graph.radio_marks)}"
+            )
+        check_mark_survey_eligibility(radio_mark, by_channel["radio"])
+        recovery_model = radio.ideal_radiometer_recovery(radio_mark.signal_class_sha256)
+        dr4 = load_gaia_dr4_distances(by_channel["radio"], targets, graph.root)
+        if dr4 is not None:
+            dr4_distances_pc, dr4_overlay_sha256 = dr4
+
+    claims: list[EvidenceClaim] = []
+    for chan in sorted(by_channel):
+        sv = by_channel[chan]
+        if chan == "radio":
+            merged = background_field is not None
+            claims.append(
+                EvidenceClaim(
+                    pointing_group_id=sv.pointing_group_id,
+                    channel="radio",
+                    radio_mode=cfg.radio_mode,
+                    radio_mark_id=cfg.radio_mark_id,
+                    catalog_sha256=sv.catalog_sha256,
+                    scope="merged" if merged else "primary",
+                    n_primary_targets=len(targets) if targets is not None else 0,
+                    n_background_stars=background_field.shells.n_stars if merged else 0,
+                )
+            )
+        else:
+            claims.append(
+                EvidenceClaim(
+                    pointing_group_id=sv.pointing_group_id,
+                    channel=sv.channel,
+                    catalog_sha256=sv.catalog_sha256,
+                    scope="survey",
+                )
+            )
+    assert_disjoint_evidence(claims)
+
     footprint = None
     if "infrared" in by_channel and by_channel["infrared"].infrared is not None:
         footprint = footprint_lattice(
@@ -418,7 +582,27 @@ def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
         background_field=background_field,
         merge_provenance=background_field.merge_provenance if background_field else None,
         held_out_surveys=resolution.held_out,
+        radio_mark=radio_mark,
+        recovery_model=recovery_model,
+        dr4_distances_pc=dr4_distances_pc,
+        dr4_overlay_sha256=dr4_overlay_sha256,
+        evidence_claims=tuple(claims),
     )
+
+
+def _reach_bounds(
+    model: ExpansionModel, xyz: u.Quantity, condition_on_earth_unreached: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(q_lo, q_point, q_hi)`` per-target reach probabilities."""
+    q = model.reach_probabilities(xyz, condition_on_earth_unreached)
+    if not model.is_finite or len(xyz) == 0:
+        return q, q, q
+    fd = model.finite_disk_reach(xyz)
+    lam = fd.lam_conditional if condition_on_earth_unreached else fd.lam_unconditional
+    lam_se = fd.lam_conditional_se if condition_on_earth_unreached else fd.lam_unconditional_se
+    q_lo = -np.expm1(-np.maximum(lam - REACH_CI_Z * lam_se, 0.0))
+    q_hi = -np.expm1(-(lam + REACH_CI_Z * lam_se))
+    return np.minimum(q_lo, q), q, np.maximum(q_hi, q)
 
 
 def background_radio_term(
@@ -428,6 +612,9 @@ def background_radio_term(
     p_radio: float,
     luminosity_function: radio.LogNormalEIRP | None,
     condition_on_earth_unreached: bool,
+    *,
+    beacon_eirp: u.Quantity | None = None,
+    recovery: radio.RecoveryModel | None = None,
 ) -> dict:
     """Zero-detection term of the background-field shells (merged primary + background runs).
 
@@ -444,24 +631,87 @@ def background_radio_term(
     ``ln P0_bg = 0`` exactly, so zero-emission invariance holds for merged runs in every
     geometry and radio mode.
     """
-    xyz, node_of_cell = shells.reach_nodes()
-    q_nodes = (
-        np.concatenate(
-            [
-                model.reach_probabilities(
-                    xyz[i : i + BACKGROUND_REACH_CHUNK], condition_on_earth_unreached
-                )
-                for i in range(0, len(xyz), BACKGROUND_REACH_CHUNK)
-            ]
-        )
-        if len(xyz)
-        else np.zeros(0)
+    bg, _ = _background_radio_term_impl(
+        model,
+        shells,
+        radio_mode,
+        p_radio,
+        luminosity_function,
+        condition_on_earth_unreached,
+        beacon_eirp=beacon_eirp,
+        recovery=recovery,
     )
+    return bg
+
+
+def _background_radio_term_impl(
+    model: ExpansionModel,
+    shells: radio.BackgroundShells,
+    radio_mode: str,
+    p_radio: float,
+    luminosity_function: radio.LogNormalEIRP | None,
+    condition_on_earth_unreached: bool,
+    *,
+    beacon_eirp: u.Quantity | None = None,
+    recovery: radio.RecoveryModel | None = None,
+) -> tuple[dict, dict | None]:
+    xyz, node_of_cell = shells.reach_nodes()
+    if len(xyz):
+        if radio_mode == "fixed_power_eirp" and model.is_finite:
+            lo_parts, pt_parts, hi_parts = [], [], []
+            for i in range(0, len(xyz), BACKGROUND_REACH_CHUNK):
+                ql, qp, qh = _reach_bounds(
+                    model, xyz[i : i + BACKGROUND_REACH_CHUNK], condition_on_earth_unreached
+                )
+                lo_parts.append(ql)
+                pt_parts.append(qp)
+                hi_parts.append(qh)
+            q_lo_nodes = np.concatenate(lo_parts)
+            q_nodes = np.concatenate(pt_parts)
+            q_hi_nodes = np.concatenate(hi_parts)
+        else:
+            q_nodes = np.concatenate(
+                [
+                    model.reach_probabilities(
+                        xyz[i : i + BACKGROUND_REACH_CHUNK], condition_on_earth_unreached
+                    )
+                    for i in range(0, len(xyz), BACKGROUND_REACH_CHUNK)
+                ]
+            )
+            q_lo_nodes = q_hi_nodes = q_nodes
+    else:
+        q_nodes = q_lo_nodes = q_hi_nodes = np.zeros(0)
     q = q_nodes[node_of_cell]
-    p_det = radio.shell_detection_probabilities(radio_mode, p_radio, shells, luminosity_function)
+    fp_aux: dict | None = None
+    if radio_mode == "fixed_power_eirp":
+        assert beacon_eirp is not None and recovery is not None
+        p_lo, p_det, p_hi, n_straddling = radio.shell_fixed_power_detection_bounds(
+            p_radio, shells, beacon_eirp, recovery
+        )
+        q_lo, q_hi = q_lo_nodes[node_of_cell], q_hi_nodes[node_of_cell]
+        l_bg, u_bg = p_lo * q_lo, p_hi * q_hi
+        z_lo = radio.shell_zero_detection(p_hi, q_hi, shells.count)
+        z_hi = radio.shell_zero_detection(p_lo, q_lo, shells.count)
+        bg_interval = radio.null_interval_bounds(l_bg, u_bg, shells.count)
+        eff_point, _ = recovery.shell_efficiency(beacon_eirp, shells)
+        n_detectable_bg = int(np.sum(shells.count[eff_point.point > 0.0]))
+        fp_aux = {
+            "l_bg": l_bg,
+            "u_bg": u_bg,
+            "counts": shells.count.astype(float),
+            "p0_fkg_lo": math.exp(z_lo.log_p_zero_independent),
+            "p0_fkg_hi": math.exp(z_hi.log_p_zero_independent),
+            "n_detectable_stars": n_detectable_bg,
+            "n_straddling_cells": n_straddling,
+            "null_interval": bg_interval,
+        }
+    else:
+        p_det = radio.shell_detection_probabilities(
+            radio_mode, p_radio, shells, luminosity_function
+        )
     z = radio.shell_zero_detection(p_det, q, shells.count)
     n_stars = shells.n_stars
-    return {
+    bg = {
         "survey_id": shells.survey_id,
         "data_tier": shells.data_tier,
         "summary_sha256": shells.source_sha256,
@@ -481,6 +731,18 @@ def background_radio_term(
         "p_zero_markov_lower": z.markov,
         "p_zero_frechet_upper": z.frechet_upper,
     }
+    if fp_aux is not None:
+        bg["n_detectable_stars"] = fp_aux["n_detectable_stars"]
+        bg["n_straddling_cells"] = fp_aux["n_straddling_cells"]
+        bi = fp_aux["null_interval"]
+        bg["null_interval_background_only"] = {
+            "union_lower": bi.union_lower,
+            "frechet_upper": bi.frechet_upper,
+            "sum_upper": bi.sum_upper,
+            "max_lower": bi.max_lower,
+            "is_vacuous": bi.is_vacuous,
+        }
+    return bg, fp_aux
 
 
 def _component(
@@ -490,16 +752,30 @@ def _component(
     channels: list[str],
     tiers,
     illustrative_inputs: Sequence[str] = (),
+    *,
+    evidence_claim: dict | None = None,
 ) -> dict:
-    return {
+    if not math.isfinite(raw_ln) and not math.isfinite(null_ln) and raw_ln == null_ln:
+        raise ModelLikelihoodError(
+            f"{name}: undefined 0/0 likelihood ratio (raw_ln={raw_ln}, null_ln={null_ln})"
+        )
+    diff = raw_ln - null_ln
+    if math.isnan(diff):
+        raise ModelLikelihoodError(
+            f"{name}: NaN likelihood ratio (raw_ln={raw_ln}, null_ln={null_ln})"
+        )
+    comp = {
         "channels": channels,
         "log10_p_data_given_h": raw_ln / LN10,
         "log10_null": null_ln / LN10,
-        "log10_lr_vs_null": (raw_ln - null_ln) / LN10,
+        "log10_lr_vs_null": diff / LN10,
         "null_model": NULL_MODELS[name],
         "data_tiers": sorted(set(tiers)),
         "illustrative_inputs": sorted(set(illustrative_inputs)),
     }
+    if evidence_claim is not None:
+        comp["evidence_claim"] = evidence_claim
+    return comp
 
 
 # ------------------------------------------------------------- per hypothesis
@@ -510,8 +786,14 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
             f"{hyp.id!r} is Tier-3 (quarantined): it cannot receive empirical exclusion scores"
         )
     cfg = ctx.config
-    params = resolve_parameters(ctx.graph, hyp, cfg.range_grid_points, cfg.parameter_overrides)
     active = [c for c in cfg.channels if c in hyp.channels_activated and c in ctx.surveys]
+    effective_hyp = hyp
+    if cfg.radio_mode == "fixed_power_eirp" and "radio" in active:
+        assert ctx.radio_mark is not None
+        effective_hyp = compose_hypothesis_with_mark(hyp, ctx.radio_mark)
+    params = resolve_parameters(
+        ctx.graph, effective_hyp, cfg.range_grid_points, cfg.parameter_overrides
+    )
     has_expansion = all(params.has(p) for p in EXPANSION_PARAMS)
     if ("radio" in active or "solar_system" in active) and not has_expansion:
         raise SchemaValidationError(f"{hyp.id}: radio/solar_system channels need expansion params")
@@ -571,10 +853,27 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
                 params.value("transmitter_eirp_sigma_dex"),
             )
         rad = radiometer(sv)
-        p_det = radio.detection_probabilities(
-            cfg.radio_mode, params.value("radio_detect_prob"), ctx.targets.distance, rad, lf
-        )
-        q = model.reach_probabilities(ctx.targets.xyz, cond)
+        f_min = radio.min_detectable_flux(rad)
+        p_radio = params.value("radio_detect_prob")
+        is_fixed_power = cfg.radio_mode == "fixed_power_eirp"
+        p_lo_eff: np.ndarray | None = None
+        p_hi_eff: np.ndarray | None = None
+        if is_fixed_power:
+            assert ctx.radio_mark is not None and ctx.recovery_model is not None
+            beacon_eirp = params.quantity("beacon_eirp_w")
+            p_lo_eff, p_det, p_hi_eff = radio.fixed_power_detection_bounds(
+                p_radio, ctx.targets.distance, rad, beacon_eirp, ctx.recovery_model
+            )
+        else:
+            beacon_eirp = None
+            p_det = radio.detection_probabilities(
+                cfg.radio_mode, p_radio, ctx.targets.distance, rad, lf
+            )
+        if is_fixed_power:
+            q_lo, q, q_hi = _reach_bounds(model, ctx.targets.xyz, cond)
+        else:
+            q = model.reach_probabilities(ctx.targets.xyz, cond)
+            q_lo = q_hi = q
         q_unc = q if not cond else model.reach_probabilities(ctx.targets.xyz, False)
         joint_ss = ss_active and not cond
         mc = model.zero_detection_probability(
@@ -586,23 +885,26 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
             p_earth=p_ss if joint_ss else 0.0,
         )
         bounds = radio.zero_detection_bounds(p_det, q)
-        eirp_min = radio.min_detectable_eirp(
-            ctx.targets.distance, radio.min_detectable_flux(rad)
-        ).to_value(u.W)
+        eirp_min = radio.min_detectable_eirp(ctx.targets.distance, f_min).to_value(u.W)
         i_max = int(np.argmax(eirp_min))
         radio_tiers = [sv.data_tier, *ctx.catalog_column_tiers]
         if sv.radio_sensitivity:
             radio_tiers.append(sv.radio_sensitivity.data_tier)
-        radio_illustrative = []
+        radio_illustrative: list[str] = []
         if lf is not None:
             radio_tiers.append("illustrative_calibration")  # transmitter luminosity function
             radio_illustrative.append("transmitter_eirp_luminosity_function")
+        if is_fixed_power:
+            assert ctx.recovery_model is not None
+            radio_tiers.append(ctx.recovery_model.data_tier)
+            if not ctx.recovery_model.is_verified_eligible:
+                radio_illustrative.append(UNVALIDATED_FIXED_POWER_INPUT)
         out["radio"] = {
             "survey_id": sv.id,
             "radio_mode": cfg.radio_mode,
             "n_targets": len(ctx.targets),
             "observed_detections": sv.observed_detections,
-            "f_min_w_m2": float(radio.min_detectable_flux(rad).to_value(u.W / u.m**2)),
+            "f_min_w_m2": float(f_min.to_value(u.W / u.m**2)),
             "mean_p_detect_given_reached": float(p_det.mean()) if p_det.size else 0.0,
             "expected_reached_unconditional": float(q_unc.sum()),
             "expected_reached": float(q.sum()),
@@ -654,11 +956,19 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
             }
         ln_radio = math.log(mc.p_zero_targets_only)
         ln_radio_ss = math.log(mc.p_zero) if joint_ss else 0.0
+        fp_bg_aux: dict | None = None
         if ctx.background is not None:
             # union_targets_by_pointing: the shells multiply onto the primaries' exact MC term
             # (keys below exist only in merged runs; single-survey results are unchanged).
-            bg = background_radio_term(
-                model, ctx.background, cfg.radio_mode, params.value("radio_detect_prob"), lf, cond
+            bg, fp_bg_aux = _background_radio_term_impl(
+                model,
+                ctx.background,
+                cfg.radio_mode,
+                p_radio,
+                lf,
+                cond,
+                beacon_eirp=beacon_eirp,
+                recovery=ctx.recovery_model,
             )
             ln_bg = bg["log10_p_zero_independent_fkg_lower"] * LN10
             bg["log10_p_zero_primary_mc"] = ln_radio / LN10
@@ -676,6 +986,130 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
                 # luminosity function above. The term stays in the component tables.
                 radio_tiers.append("illustrative_calibration")
                 radio_illustrative.append(FLAT_BACKGROUND_INPUT)
+            elif is_fixed_power:
+                # Decision 4 (v0.4.0a): merged background under fixed power stays illustrative
+                # until blinded off-axis recovery is validated in v0.4.0b.
+                radio_tiers.append("illustrative_calibration")
+                radio_illustrative.append(FIXED_POWER_MERGED_BG_INPUT)
+
+        radio_claim_dict: dict | None = None
+        if is_fixed_power:
+            assert (
+                ctx.radio_mark is not None
+                and ctx.recovery_model is not None
+                and p_lo_eff is not None
+                and p_hi_eff is not None
+                and beacon_eirp is not None
+            )
+            eff_prim = ctx.recovery_model.efficiency(beacon_eirp, eirp_min * u.W)
+            n_detectable_prim = int(np.sum(eff_prim.point > 0.0))
+            p_lo_mc = p_lo_eff.copy()
+            l_prim = p_lo_eff * q_lo
+            u_prim = p_hi_eff * q_hi
+            n_dr4_widened = 0
+            if ctx.dr4_distances_pc is not None:
+                valid = np.isfinite(ctx.dr4_distances_pc)
+                if np.any(valid):
+                    eirp_dr4 = radio.min_detectable_eirp(ctx.dr4_distances_pc[valid] * u.pc, f_min)
+                    eff_dr4 = ctx.recovery_model.efficiency(beacon_eirp, eirp_dr4)
+                    p_dr4_lo = p_radio * eff_dr4.lo
+                    dr4_l = p_dr4_lo * q_lo[valid]
+                    widened = dr4_l < l_prim[valid]
+                    n_dr4_widened = int(np.sum(widened))
+                    l_prim = l_prim.copy()
+                    l_prim[valid] = np.minimum(l_prim[valid], dr4_l)
+                    p_lo_mc[valid] = np.minimum(p_lo_mc[valid], p_dr4_lo)
+
+            # Layer 2: model-conditional interval [MC(u), MC(l)] using common random numbers.
+            if np.array_equal(p_hi_eff, p_det):
+                mc_lo_prim = mc.p_zero_targets_only
+            else:
+                mc_lo_prim = model.zero_detection_probability(
+                    ctx.targets.xyz,
+                    p_hi_eff,
+                    rng=np.random.default_rng(np.random.SeedSequence(cfg.seed)),
+                    condition_on_earth_unreached=cond,
+                    n_mc=cfg.n_mc,
+                    p_earth=0.0,
+                ).p_zero_targets_only
+            if np.array_equal(p_lo_mc, p_det):
+                mc_hi_prim = mc.p_zero_targets_only
+            else:
+                mc_hi_prim = model.zero_detection_probability(
+                    ctx.targets.xyz,
+                    p_lo_mc,
+                    rng=np.random.default_rng(np.random.SeedSequence(cfg.seed)),
+                    condition_on_earth_unreached=cond,
+                    n_mc=cfg.n_mc,
+                    p_earth=0.0,
+                ).p_zero_targets_only
+
+            prim_interval = radio.null_interval_bounds(l_prim, u_prim)
+            if fp_bg_aux is not None:
+                all_l = np.concatenate([l_prim, fp_bg_aux["l_bg"]])
+                all_u = np.concatenate([u_prim, fp_bg_aux["u_bg"]])
+                all_w = np.concatenate([np.ones(len(l_prim), dtype=float), fp_bg_aux["counts"]])
+                combined_interval = radio.null_interval_bounds(all_l, all_u, all_w)
+                mc_lo_val = mc_lo_prim * fp_bg_aux["p0_fkg_lo"]
+                mc_hi_val = mc_hi_prim * fp_bg_aux["p0_fkg_hi"]
+                point_p0 = math.exp(ln_radio)
+            else:
+                combined_interval = prim_interval
+                mc_lo_val = mc_lo_prim
+                mc_hi_val = mc_hi_prim
+                point_p0 = mc.p_zero_targets_only
+
+            out["radio"]["radio_mark"] = {
+                "id": ctx.radio_mark.id,
+                "beacon_eirp_w": ctx.radio_mark.beacon_eirp_w,
+                "rest_frequency_mhz": ctx.radio_mark.rest_frequency_mhz,
+                "frequency_frame": ctx.radio_mark.frequency_frame,
+                "intrinsic_drift_hz_s": ctx.radio_mark.intrinsic_drift_hz_s,
+                "polarization": ctx.radio_mark.polarization,
+                "illumination": ctx.radio_mark.illumination,
+                "signal_class_sha256": ctx.radio_mark.signal_class_sha256,
+                "null_interval_bounds": ctx.radio_mark.null_interval_bounds.model_dump(),
+            }
+            out["radio"]["recovery_model"] = ctx.recovery_model.as_dict()
+            out["radio"]["n_detectable_primaries"] = n_detectable_prim
+            out["radio"]["null_interval"] = {
+                "scope": "merged" if fp_bg_aux is not None else "primary",
+                "distribution_free": {
+                    "union_lower": combined_interval.union_lower,
+                    "frechet_upper": combined_interval.frechet_upper,
+                    "sum_upper": combined_interval.sum_upper,
+                    "max_lower": combined_interval.max_lower,
+                    "is_vacuous": combined_interval.is_vacuous,
+                },
+                "model_conditional": {
+                    "lower": float(min(mc_lo_val, point_p0)),
+                    "upper": float(max(mc_hi_val, point_p0)),
+                },
+                "point_mc": {
+                    "p_zero": float(point_p0),
+                    "p_zero_primary_se": float(mc.p_zero_se),
+                },
+                "primary_only_distribution_free": {
+                    "union_lower": prim_interval.union_lower,
+                    "frechet_upper": prim_interval.frechet_upper,
+                    "sum_upper": prim_interval.sum_upper,
+                    "max_lower": prim_interval.max_lower,
+                    "is_vacuous": prim_interval.is_vacuous,
+                },
+                "dr4_overlay_sha256": ctx.dr4_overlay_sha256,
+                "n_dr4_interval_widened": n_dr4_widened,
+            }
+            radio_claim_dict = EvidenceClaim(
+                pointing_group_id=sv.pointing_group_id,
+                channel="radio",
+                radio_mode=cfg.radio_mode,
+                radio_mark_id=ctx.radio_mark.id,
+                catalog_sha256=sv.catalog_sha256,
+                scope="merged" if ctx.background is not None else "primary",
+                n_primary_targets=len(ctx.targets),
+                n_background_stars=ctx.background.n_stars if ctx.background is not None else 0,
+            ).model_dump()
+
         comps["radio"] = _component(
             ln_radio,
             0.0,
@@ -683,6 +1117,7 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
             ["radio"],
             radio_tiers,
             radio_illustrative,
+            evidence_claim=radio_claim_dict,
         )
         if joint_ss:
             comps[RADIO_SS] = _component(
@@ -692,6 +1127,7 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
                 ["radio", "solar_system"],
                 radio_tiers + ss_tiers,
                 [*radio_illustrative, "solar_system_null"],
+                evidence_claim=radio_claim_dict,
             )
 
     if ss_active:
@@ -750,6 +1186,17 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
     return out
 
 
+def _term_claims(comps: Mapping, terms: Sequence[str]) -> list[dict]:
+    claims: list[dict] = []
+    for t in terms:
+        comp = comps[t]
+        if comp.get("evidence_claim") is not None:
+            claims.append(comp["evidence_claim"])
+        if comp.get("evidence_claims"):
+            claims.extend(comp["evidence_claims"])
+    return claims
+
+
 def select_terms(comps: dict, channels: set[str], include_earth: bool) -> list[str]:
     """Non-overlapping components covering ``channels`` exactly once each."""
     terms = [EARTH] if include_earth and EARTH in comps else []
@@ -759,10 +1206,12 @@ def select_terms(comps: dict, channels: set[str], include_earth: bool) -> list[s
         terms += [c for c in ("radio", "solar_system") if c in channels and c in comps]
     if "infrared" in channels and "infrared" in comps:
         terms.append("infrared")
+    assert_disjoint_evidence(_term_claims(comps, terms))
     return terms
 
 
 def _joint(comps: dict, terms: list[str], channels: Sequence[str]) -> dict:
+    assert_disjoint_evidence(_term_claims(comps, terms))
     return {
         "channels": sorted(channels),
         "includes_earth_unreached": EARTH in terms,
@@ -1040,6 +1489,44 @@ def _marginalize_nodes(nodes: Sequence[dict], grid: LookbackGrid, reason: str | 
                 "log10_p_zero_independent_fkg_lower": math.log10(p0) if p0 > 0 else -math.inf,
             }
             out["radio"]["n_targets_merged"] = rd[0]["n_targets_merged"]
+        for key in ("radio_mark", "recovery_model", "n_detectable_primaries"):
+            if key in rd[0]:
+                out["radio"][key] = rd[0][key]
+        if "null_interval" in rd[0]:
+            nis = [r["null_interval"] for r in rd]
+            df_lo = _weighted([n["distribution_free"]["union_lower"] for n in nis], post)
+            df_hi = _weighted([n["distribution_free"]["frechet_upper"] for n in nis], post)
+            df_sum = _weighted([n["distribution_free"]["sum_upper"] for n in nis], post)
+            df_max = _weighted([n["distribution_free"]["max_lower"] for n in nis], post)
+            mc_lo = _weighted([n["model_conditional"]["lower"] for n in nis], post)
+            mc_hi = _weighted([n["model_conditional"]["upper"] for n in nis], post)
+            pt_p0 = _weighted([n["point_mc"]["p_zero"] for n in nis], post)
+            pt_se = _weighted([n["point_mc"]["p_zero_primary_se"] for n in nis], post)
+            pr_lo = _weighted(
+                [n["primary_only_distribution_free"]["union_lower"] for n in nis], post
+            )
+            pr_hi = _weighted(
+                [n["primary_only_distribution_free"]["frechet_upper"] for n in nis], post
+            )
+            out["radio"]["null_interval"] = {
+                "scope": nis[0]["scope"],
+                "distribution_free": {
+                    "union_lower": df_lo,
+                    "frechet_upper": df_hi,
+                    "sum_upper": df_sum,
+                    "max_lower": df_max,
+                    "is_vacuous": bool(df_lo == 0.0),
+                },
+                "model_conditional": {"lower": mc_lo, "upper": mc_hi},
+                "point_mc": {"p_zero": pt_p0, "p_zero_primary_se": pt_se},
+                "primary_only_distribution_free": {
+                    "union_lower": pr_lo,
+                    "frechet_upper": pr_hi,
+                    "is_vacuous": bool(pr_lo == 0.0),
+                },
+                "dr4_overlay_sha256": nis[0]["dr4_overlay_sha256"],
+                "n_dr4_interval_widened": nis[0]["n_dr4_interval_widened"],
+            }
     if "solar_system" in first:
         ss = [nd["solar_system"] for nd in nodes]
         out["solar_system"] = {
@@ -1111,6 +1598,43 @@ def _is_illustrative(tiers: Sequence[str]) -> bool:
     return any(t in ILLUSTRATIVE_TIERS for t in tiers)
 
 
+def _log10_bound_ratio(num: float, den: float, *, lower_side: bool) -> float:
+    """Safe log10(num / den) for interval endpoints in [0, 1]."""
+    if num > 0.0 and den > 0.0:
+        return math.log10(num / den)
+    if num == 0.0 and den == 0.0:
+        return -math.inf if lower_side else math.inf
+    if num == 0.0:
+        return -math.inf
+    return math.inf
+
+
+def _radio_null_bf_interval(a: dict, b: dict) -> dict | None:
+    """Pairwise interval on log10 BF_radio when both results carry ``radio.null_interval``."""
+    ni_a = (a.get("radio") or {}).get("null_interval")
+    ni_b = (b.get("radio") or {}).get("null_interval")
+    if ni_a is None or ni_b is None:
+        return None
+    df_a, df_b = ni_a["distribution_free"], ni_b["distribution_free"]
+    df_lo = _log10_bound_ratio(df_a["union_lower"], df_b["frechet_upper"], lower_side=True)
+    df_hi = _log10_bound_ratio(df_a["frechet_upper"], df_b["union_lower"], lower_side=False)
+    mc_a, mc_b = ni_a["model_conditional"], ni_b["model_conditional"]
+    mc_lo = _log10_bound_ratio(mc_a["lower"], mc_b["upper"], lower_side=True)
+    mc_hi = _log10_bound_ratio(mc_a["upper"], mc_b["lower"], lower_side=False)
+    return {
+        "distribution_free": {
+            "log10_bf_lower": df_lo,
+            "log10_bf_upper": df_hi,
+            "sign_determined": bool(df_lo > 0.0 or df_hi < 0.0),
+        },
+        "model_conditional": {
+            "log10_bf_lower": mc_lo,
+            "log10_bf_upper": mc_hi,
+            "sign_determined": bool(mc_lo > 0.0 or mc_hi < 0.0),
+        },
+    }
+
+
 def _merged_background_breakdown(a: dict, b: dict) -> dict | None:
     """Where a merged radio Bayes-factor term comes from: primaries vs background shells.
 
@@ -1160,6 +1684,19 @@ def compare_pair(a: dict, b: dict) -> dict:
     illustrative likelihood ever re-weights the lookback posterior behind it.
     """
     shared = sorted(set(a["channels_evaluated"]) & set(b["channels_evaluated"]))
+    if "radio" in shared:
+        ra, rb = a.get("radio") or {}, b.get("radio") or {}
+        if ra.get("radio_mode") != rb.get("radio_mode"):
+            raise SchemaValidationError(
+                "cannot compare results evaluated under different radio modes: "
+                f"{ra.get('radio_mode')!r} vs {rb.get('radio_mode')!r}"
+            )
+        ma = (ra.get("radio_mark") or {}).get("id")
+        mb = (rb.get("radio_mark") or {}).get("id")
+        if ma != mb:
+            raise SchemaValidationError(
+                f"cannot compare results evaluated under different radio marks: {ma!r} vs {mb!r}"
+            )
     earth = EARTH in a["components"] and EARTH in b["components"]
     ta = _pair_terms(a, b, set(shared), earth)
     marginal = _is_marginalized(a)
@@ -1248,6 +1785,9 @@ def compare_pair(a: dict, b: dict) -> dict:
             "chain_order": list(ta),
             "verified_chain_order": list(tv),
         }
+    bf_interval = _radio_null_bf_interval(a, b) if "radio" in shared else None
+    if bf_interval is not None:
+        extra["radio_null_bf_interval"] = bf_interval
     return {
         **extra,
         "numerator": a["hypothesis_id"],
@@ -1392,10 +1932,16 @@ def _data_tiers(ctx: RunContext) -> list[str]:
             tiers |= {sv.infrared.counts_data_tier, sv.infrared.calibration_data_tier}
     if "radio" in ctx.surveys and ctx.config.radio_mode == "distance_scaled_eirp":
         tiers.add("illustrative_calibration")  # transmitter luminosity function
+    if "radio" in ctx.surveys and ctx.config.radio_mode == "fixed_power_eirp":
+        assert ctx.recovery_model is not None
+        tiers.add(ctx.recovery_model.data_tier)
     if ctx.background is not None:
         tiers.add(ctx.background.data_tier)
-        if "radio" in ctx.surveys and ctx.config.radio_mode == "flat_probability":
-            tiers.add("illustrative_calibration")  # v0.2.1-R2: flat p_radio on background stars
+        if "radio" in ctx.surveys and ctx.config.radio_mode in (
+            "flat_probability",
+            "fixed_power_eirp",
+        ):
+            tiers.add("illustrative_calibration")
     return sorted(tiers)
 
 
@@ -1523,9 +2069,11 @@ def run_comparison(
         "rng_seed": cfg.seed,
         "geometry_mode": cfg.geometry,
         "radio_mode": cfg.radio_mode,
+        "radio_mark_id": cfg.radio_mark_id,
         "condition_on_earth_unreached": cfg.condition_on_earth_unreached,
         "config": cfg_dict,
         "active_surveys": _active_surveys(ctx),
+        "evidence_claims": [c.model_dump() for c in ctx.evidence_claims],
         # Receipt schema v5: the policy is always stated; merge_provenance is None unless
         # union_targets_by_pointing actually merged an extension into its parent.
         "pointing_merge_policy": cfg.pointing_merge_policy,

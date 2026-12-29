@@ -12,7 +12,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -67,6 +67,7 @@ from fermi_desk.schemas import (
     MergeProvenance,
     ParameterRegistry,
     PointingCorrectionsFile,
+    RadioSignalMark,
     SigmaSysCalibrationFile,
     Survey,
     UnwiseGateWithheldFile,
@@ -132,6 +133,7 @@ class FactorGraph:
     registry: ParameterRegistry
     hypotheses: dict[str, Hypothesis]
     surveys: dict[str, Survey]
+    radio_marks: dict[str, RadioSignalMark] = field(default_factory=dict)
 
     def surveys_for_channels(self, channels: Iterable[str]) -> list[Survey]:
         chans = set(channels)
@@ -142,7 +144,13 @@ def _check_constraints(registry: ParameterRegistry, hyp: Hypothesis) -> None:
     for pid, c in hyp.parameter_constraints.items():
         if pid not in registry.ids:
             raise SchemaValidationError(f"{hyp.id}: unknown parameter {pid!r}")
-        lo, hi = registry.get(pid).bounds
+        param = registry.get(pid)
+        if param.hypothesis_owned and pid == "beacon_eirp_w":
+            raise SchemaValidationError(
+                f"{hyp.id}: base hypotheses must not constrain {pid!r} directly; "
+                "compose with a RadioSignalMark in radio_mode=fixed_power_eirp"
+            )
+        lo, hi = param.bounds
         vals = [c.value] if c.mode == "fixed" else [c.min, c.max]
         for v in vals:
             if not lo <= v <= hi:
@@ -151,20 +159,92 @@ def _check_constraints(registry: ParameterRegistry, hyp: Hypothesis) -> None:
                 )
 
 
+def _check_radio_mark(
+    registry: ParameterRegistry,
+    mark: RadioSignalMark,
+    hypotheses: Mapping[str, Hypothesis],
+) -> None:
+    if "beacon_eirp_w" not in registry.ids:
+        raise SchemaValidationError(f"{mark.id}: parameter registry missing 'beacon_eirp_w'")
+    lo, hi = registry.get("beacon_eirp_w").bounds
+    if not lo <= mark.beacon_eirp_w <= hi:
+        raise SchemaValidationError(
+            f"{mark.id}: beacon_eirp_w={mark.beacon_eirp_w} outside registry bounds [{lo}, {hi}]"
+        )
+    for hid in mark.applies_to:
+        if hid not in hypotheses:
+            raise SchemaValidationError(f"{mark.id}: applies_to unknown hypothesis {hid!r}")
+        if hypotheses[hid].is_quarantined:
+            raise SchemaValidationError(
+                f"{mark.id}: applies_to cannot include quarantined Tier-3 hypothesis {hid!r}"
+            )
+
+
+def check_mark_survey_eligibility(mark: RadioSignalMark, survey: Survey) -> None:
+    """Verify a ``RadioSignalMark`` lies inside a radio survey's frequency band and drift range."""
+    if survey.channel != "radio":
+        raise SchemaValidationError(
+            f"{mark.id}: radio signal mark can only be evaluated against a radio survey "
+            f"(got {survey.id!r} on channel {survey.channel!r})"
+        )
+    if survey.frequency_ghz is not None:
+        f_lo_mhz = survey.frequency_ghz[0] * 1000.0
+        f_hi_mhz = survey.frequency_ghz[1] * 1000.0
+        if not (f_lo_mhz <= mark.rest_frequency_mhz <= f_hi_mhz):
+            raise SchemaValidationError(
+                f"{mark.id}: rest_frequency_mhz={mark.rest_frequency_mhz} outside "
+                f"{survey.id} band [{f_lo_mhz}, {f_hi_mhz}] MHz"
+            )
+    if (
+        survey.radio_sensitivity is not None
+        and survey.radio_sensitivity.drift_rate_range_hz_s is not None
+    ):
+        d_lo, d_hi = survey.radio_sensitivity.drift_rate_range_hz_s
+        if not (d_lo <= mark.intrinsic_drift_hz_s <= d_hi):
+            raise SchemaValidationError(
+                f"{mark.id}: intrinsic_drift_hz_s={mark.intrinsic_drift_hz_s} outside "
+                f"{survey.id} searched drift range [{d_lo}, {d_hi}] Hz/s"
+            )
+
+
 def load_factor_graph(root: Path | None = None) -> FactorGraph:
     root = (root or find_project_root()).resolve()
     data = root / "data"
     registry = ParameterRegistry.model_validate(_read_yaml(data / "parameters.yaml"))
 
     hypotheses: dict[str, Hypothesis] = {}
-    for path in sorted((data / "hypotheses").glob("*.yaml")):
-        hyp = Hypothesis.model_validate(_read_yaml(path))
+    radio_marks: dict[str, RadioSignalMark] = {}
+    hyp_dir = data / "hypotheses"
+    for path in sorted(hyp_dir.glob("*.yaml")):
+        doc = _read_yaml(path)
+        if doc.get("kind") == "radio_signal_mark":
+            mark = RadioSignalMark.model_validate(doc)
+            if mark.id != path.stem:
+                raise SchemaValidationError(f"{path}: id {mark.id!r} must match file stem")
+            if mark.id in radio_marks:
+                raise SchemaValidationError(f"Duplicate radio signal mark id {mark.id!r}")
+            radio_marks[mark.id] = mark
+            continue
+        hyp = Hypothesis.model_validate(doc)
         if hyp.id != path.stem:
             raise SchemaValidationError(f"{path}: id {hyp.id!r} must match file stem")
         if hyp.id in hypotheses:
             raise SchemaValidationError(f"Duplicate hypothesis id {hyp.id!r}")
         _check_constraints(registry, hyp)
         hypotheses[hyp.id] = hyp
+
+    marks_subdir = hyp_dir / "radio_marks"
+    if marks_subdir.is_dir():
+        for path in sorted(marks_subdir.glob("*.yaml")):
+            mark = RadioSignalMark.model_validate(_read_yaml(path))
+            if mark.id != path.stem:
+                raise SchemaValidationError(f"{path}: id {mark.id!r} must match file stem")
+            if mark.id in radio_marks:
+                raise SchemaValidationError(f"Duplicate radio signal mark id {mark.id!r}")
+            radio_marks[mark.id] = mark
+
+    for mark in radio_marks.values():
+        _check_radio_mark(registry, mark, hypotheses)
 
     surveys: dict[str, Survey] = {}
     for path in sorted((data / "surveys").glob("*.yaml")):
@@ -174,7 +254,13 @@ def load_factor_graph(root: Path | None = None) -> FactorGraph:
         surveys[sv.id] = sv
     for sv in surveys.values():
         _check_parent_pointing(sv, surveys)
-    return FactorGraph(root=root, registry=registry, hypotheses=hypotheses, surveys=surveys)
+    return FactorGraph(
+        root=root,
+        registry=registry,
+        hypotheses=hypotheses,
+        surveys=surveys,
+        radio_marks=radio_marks,
+    )
 
 
 def _check_parent_pointing(sv: Survey, surveys: Mapping[str, Survey]) -> None:
@@ -2800,6 +2886,45 @@ def load_gaia_dr4_overlay(graph: FactorGraph) -> GaiaDr4OverlayResult | None:
     return GaiaDr4OverlayResult(survey.id, rel, sha, rec, detail, len(raw))
 
 
+def load_gaia_dr4_distances(
+    survey: Survey, targets: TargetTable, root: Path
+) -> tuple[np.ndarray, str] | None:
+    """Checksum-verified Gaia DR4 inverse-parallax distances aligned to ``targets.names``.
+
+    Decision 3 (v0.4.0a): used ONLY as a non-destructive interval input to widen a
+    target's lower bound to ``l_j = 0`` when the DR4 distance pushes it past a mark's
+    horizon. Entries without a DR4 distance are ``np.nan``; locked catalog distances
+    are never modified.
+    """
+    if survey.gaia_dr4_overlay_path is None:
+        return None
+    path = root / survey.gaia_dr4_overlay_path
+    if not path.is_file():
+        raise ProvenanceError(f"Gaia DR4 overlay {survey.gaia_dr4_overlay_path} missing")
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    if sha != survey.gaia_dr4_overlay_sha256:
+        raise ProvenanceError(
+            f"{survey.gaia_dr4_overlay_path}: sha256 {sha} != pinned "
+            f"{survey.gaia_dr4_overlay_sha256}"
+        )
+    doc = json.loads(raw)
+    by_name: dict[str, float | None] = {
+        str(t["target_name"]): t.get("result", {}).get("d_dr4_pc") for t in doc.get("targets", [])
+    }
+    dists = np.full(len(targets), np.nan, dtype=float)
+    for i, name in enumerate(targets.names):
+        val = by_name.get(str(name))
+        if val is not None:
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                raise SchemaValidationError(
+                    f"Gaia DR4 overlay target {name!r} has non-positive distance {val!r}"
+                )
+            dists[i] = fval
+    return dists, sha
+
+
 def _check_gaia_dr4_overlay_promotion(graph: FactorGraph) -> str:
     """The Gaia DR4 overlay must be absent, or pinned and fully re-verified.
 
@@ -3128,6 +3253,21 @@ def run_validation(root: Path | None = None, only: set[str] | None = None) -> li
     for h in graph.hypotheses.values():
         label = "QUARANTINED (monoculture_audit present)" if h.is_quarantined else "scorable"
         record(f"hypothesis:{h.id}", lambda h=h, label=label: f"tier {h.tier}, {label}")
+    primary_radio_surveys = [
+        s for s in graph.surveys.values() if s.channel == "radio" and not s.is_pointing_extension
+    ]
+    for m in graph.radio_marks.values():
+
+        def _check_mark(m: RadioSignalMark = m) -> str:
+            for sv in primary_radio_surveys:
+                check_mark_survey_eligibility(m, sv)
+            return (
+                f"beacon_eirp_w={m.beacon_eirp_w:.3e} W, "
+                f"{m.rest_frequency_mhz} MHz ({m.frequency_frame}), "
+                f"class {m.signal_class_sha256[:12]}..., applies_to={len(m.applies_to)}"
+            )
+
+        record(f"radio_mark:{m.id}", _check_mark)
     for s in graph.surveys.values():
         record(f"survey:{s.id}", lambda s=s: f"{s.channel}, {s.pointing_group_id}, {s.data_tier}")
     record(

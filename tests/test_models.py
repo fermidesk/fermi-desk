@@ -324,8 +324,8 @@ def test_canonical_v01x_baselines_are_byte_identical(graph, geometry):
     )
     rec = run_comparison(graph, cfg)
     assert results_digest(rec) == CANONICAL_SHA256[geometry]
-    # Receipt schema v5: merge fields live beside `results`, never inside it.
-    assert rec["receipt_schema_version"] == 5
+    # Receipt schema v6 (v0.4.0a): new metadata lives beside `results`, never inside it.
+    assert rec["receipt_schema_version"] == 6
     assert rec["pointing_merge_policy"] == "reject_duplicate_pointing_group"
     # The default policy never merges: a declared extension is held out and listed.
     assert rec["merge_provenance"] is None

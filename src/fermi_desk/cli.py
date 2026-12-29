@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from fermi_desk.errors import DoubleCountingError, FermiDeskError
+from fermi_desk.errors import DoubleCountingError, FermiDeskError, SchemaValidationError
 from fermi_desk.inference.engine import (
     CHANNELS,
     HEADLINE_VERIFIED,
@@ -371,38 +371,85 @@ def compare(
             )
         ),
     ] = REJECT_DUPLICATE_POINTING_GROUP,
+    radio_mark: Annotated[
+        str | None,
+        typer.Option(
+            help=(
+                "Hypothesis-owned RadioSignalMark id for radio_mode=fixed_power_eirp "
+                "(e.g. beacon_1e13_w, beacon_1e15_w, beacon_1e17_w, or 'all' for separate "
+                "side-by-side receipts). Never combined across marks."
+            )
+        ),
+    ] = None,
     out_dir: Annotated[Path | None, typer.Option(help="Receipt directory (default runs/).")] = None,
     root: Root = None,
 ) -> None:
     """Headline hypothesis comparison; writes a JSON RunReceipt to runs/."""
     try:
-        cfg = RunConfig(
-            include_illustrative_in_headline=include_illustrative,
+        graph = load_factor_graph(root)
+        if radio_mode == "fixed_power_eirp" and radio_mark == "all":
+            mark_ids: list[str | None] = sorted(graph.radio_marks)
+            if not mark_ids:
+                _fail(SchemaValidationError("No radio_signal_mark files found in data/hypotheses/"))
+        else:
+            mark_ids = [radio_mark]
+        receipts: list[dict] = []
+        for mid in mark_ids:
+            cfg = RunConfig(
+                include_illustrative_in_headline=include_illustrative,
+                geometry=geometry,
+                radio_mode=radio_mode,
+                seed=seed,
+                channels=tuple(c.strip() for c in channels.split(",") if c.strip()),
+                condition_on_earth_unreached=condition_on_earth_unreached,
+                n_mc=n_mc,
+                headline_pair=_pair(pair),
+                ir_pair=_pair(ir_pair),
+                disk_profile=disk_profile,
+                marginalize_lookback=marginalize_lookback,
+                lookback_grid_points=lookback_grid_points,
+                n_importance=n_importance,
+                pointing_merge_policy=pointing_merge_policy,
+                radio_mark_id=mid,
+            )
+            receipts.append(run_comparison(graph, cfg))
+    except (DoubleCountingError, SchemaValidationError) as exc:
+        _fail(exc)
+
+    for receipt in receipts:
+        _render_compare_receipt(
+            receipt,
+            graph=graph,
             geometry=geometry,
             radio_mode=radio_mode,
             seed=seed,
-            channels=tuple(c.strip() for c in channels.split(",") if c.strip()),
             condition_on_earth_unreached=condition_on_earth_unreached,
-            n_mc=n_mc,
-            headline_pair=_pair(pair),
-            ir_pair=_pair(ir_pair),
             disk_profile=disk_profile,
-            marginalize_lookback=marginalize_lookback,
-            lookback_grid_points=lookback_grid_points,
-            n_importance=n_importance,
-            pointing_merge_policy=pointing_merge_policy,
+            out_dir=out_dir,
         )
-        graph = load_factor_graph(root)
-        receipt = run_comparison(graph, cfg)
-    except DoubleCountingError as exc:  # includes MergePolicyError (keep_first)
-        _fail(exc)
+
+
+def _render_compare_receipt(
+    receipt: dict,
+    *,
+    graph,
+    geometry: str,
+    radio_mode: str,
+    seed: int,
+    condition_on_earth_unreached: bool,
+    disk_profile: str,
+    out_dir: Path | None,
+) -> None:
     res = receipt["results"]
     rows = list(res["hypotheses"].items())
     finite = geometry == FINITE_DISK
     marg = res.get(LOOKBACK_MARGINALIZATION)
+    mark_id = receipt.get("radio_mark_id")
 
     console.rule(
-        f"fermi-desk compare | geometry={geometry} radio_mode={radio_mode} seed={seed} "
+        f"fermi-desk compare | geometry={geometry} radio_mode={radio_mode}"
+        + (f" radio_mark={mark_id}" if mark_id else "")
+        + f" seed={seed} "
         f"earth_unreached={'on' if condition_on_earth_unreached else 'off'} | "
         f"headline={receipt['headline_policy']}"
         + (f" | disk_profile={disk_profile}" if finite else "")
@@ -570,6 +617,25 @@ def compare(
                         f"Largest EIRP_min target: {m['target_name']} ({m['dist_pc']:.1f} pc, "
                         f"{m['dist_source']}) EIRP_min={m['eirp_min_w']:.3e} W; "
                         f"p_detect|reached={m['p_detect_given_reached']:.3e} ({hid})"
+                    )
+                )
+                break
+    elif radio_mode == "fixed_power_eirp":
+        for hid, h in rows:
+            rd = h.get("radio")
+            if rd and "null_interval" in rd:
+                mk = rd["radio_mark"]
+                ni = rd["null_interval"]
+                df_b = ni["distribution_free"]
+                mc_b = ni["model_conditional"]
+                console.print(
+                    escape(
+                        f"Fixed-power mark {mk['id']} (beacon_eirp_w={mk['beacon_eirp_w']:.3e} W, "
+                        f"detectable primaries={rd['n_detectable_primaries']}/{rd['n_targets']}, "
+                        f"recovery={rd['recovery_model']['kind']} [{rd['recovery_model']['data_tier']}]): "
+                        f"{hid} P0 distribution-free=[{df_b['union_lower']:.6f}, {df_b['frechet_upper']:.6f}] "
+                        f"(vacuous={df_b['is_vacuous']}), model-conditional=[{mc_b['lower']:.6f}, {mc_b['upper']:.6f}], "
+                        f"DR4 interval widened={ni['n_dr4_interval_widened']}"
                     )
                 )
                 break
