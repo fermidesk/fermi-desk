@@ -26,7 +26,9 @@ the shells use the independent product of marginal conditional-reach probabiliti
 
 from __future__ import annotations
 
+import itertools
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -175,13 +177,61 @@ class RecoveryEfficiency:
 
 
 @dataclass(frozen=True)
+class StratifiedRecoveryBin:
+    """One pure stratified injection-recovery cell ``[lo, point, hi]`` in ``[0, 1]``."""
+
+    stratum_id: str
+    hi_noise_tier: str
+    eirp_ratio_bin_lo: float
+    eirp_ratio_bin_hi: float
+    lo: float
+    point: float
+    hi: float
+    off_axis_theta_arcmin_range: tuple[float, float] | None = None
+
+    def __post_init__(self) -> None:
+        nums = (
+            self.eirp_ratio_bin_lo,
+            self.eirp_ratio_bin_hi,
+            self.lo,
+            self.point,
+            self.hi,
+        )
+        if not all(math.isfinite(x) for x in nums):
+            raise ValueError(f"StratifiedRecoveryBin {self.stratum_id!r} requires finite numbers")
+        if not (0.0 <= self.eirp_ratio_bin_lo < self.eirp_ratio_bin_hi):
+            raise ValueError(
+                f"StratifiedRecoveryBin {self.stratum_id!r} requires 0 <= bin_lo < bin_hi"
+            )
+        if not (
+            0.0 <= self.lo <= self.point + 1e-15
+            and self.point <= self.hi + 1e-15
+            and self.hi <= 1.0
+        ):
+            raise ValueError(
+                f"StratifiedRecoveryBin {self.stratum_id!r} requires 0 <= lo <= point <= hi <= 1"
+            )
+        if self.off_axis_theta_arcmin_range is not None:
+            t_lo, t_hi = self.off_axis_theta_arcmin_range
+            if not (math.isfinite(t_lo) and math.isfinite(t_hi) and 0.0 <= t_lo <= t_hi):
+                raise ValueError(
+                    f"StratifiedRecoveryBin {self.stratum_id!r} invalid off-axis theta range"
+                )
+
+
+@dataclass(frozen=True)
 class RecoveryModel:
     """Pure micro-layer recovery interface for ``fixed_power_eirp`` (AGENTS.md law 6).
 
-    ``v0.4.0a`` ships the analytical ``ideal_radiometer`` baseline only: a step function
-    at ``beacon_eirp >= EIRP_min``. It is always tagged ``illustrative_calibration`` and
-    held out of ``verified_channels_only``. ``stratified_injection_recovery`` is reserved
-    for ``v0.4.0b`` (pinned ``data/calibrations/bl692_fixed_power_recovery.json``).
+    Supports two recovery modes:
+
+    - ``ideal_radiometer``: analytical step function at ``beacon_eirp >= EIRP_min``. Always
+      tagged ``illustrative_calibration`` and held out of ``verified_channels_only``.
+    - ``stratified_injection_recovery``: empirical lookup over ``(eirp / eirp_min, stratum)``
+      cells with exact 95% Clopper-Pearson bounds ``(lo, point, hi)``. Primaries-only runs
+      are verified-eligible iff ``data_tier == 'reproduced_archive'``, ``source_sha256`` is
+      set, ``frozen_before_injections`` is true, and ``signal_class_sha256`` matches the mark;
+      merged background runs additionally require ``off_axis_recovery_verified``.
     """
 
     kind: RecoveryKind
@@ -189,21 +239,54 @@ class RecoveryModel:
     source_sha256: str | None
     signal_class_sha256: str
     frozen_before_injections: bool = False
+    off_axis_recovery_verified: bool = False
+    strata: tuple[StratifiedRecoveryBin, ...] = ()
+    target_stratum: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind not in ("ideal_radiometer", "stratified_injection_recovery"):
             raise ValueError(f"Unsupported recovery model kind: {self.kind!r}")
         if not self.signal_class_sha256:
             raise ValueError("RecoveryModel.signal_class_sha256 must be non-empty")
+        strata = tuple(self.strata)
+        target_stratum = tuple(self.target_stratum)
+        object.__setattr__(self, "strata", strata)
+        object.__setattr__(self, "target_stratum", target_stratum)
         if self.kind == "stratified_injection_recovery":
-            raise NotImplementedError(
-                "stratified_injection_recovery is deferred to v0.4.0b "
-                "(data/calibrations/bl692_fixed_power_recovery.json)"
-            )
+            if not strata:
+                raise ValueError(
+                    "stratified_injection_recovery requires at least one StratifiedRecoveryBin"
+                )
+            ids = [s.stratum_id for s in strata]
+            if len(ids) != len(set(ids)):
+                raise ValueError("StratifiedRecoveryBin stratum_id values must be unique")
+            by_tier: dict[str, list[StratifiedRecoveryBin]] = {}
+            for s in strata:
+                by_tier.setdefault(s.hi_noise_tier, []).append(s)
+            for tier_name, group in by_tier.items():
+                ordered = sorted(group, key=lambda b: (b.eirp_ratio_bin_lo, b.eirp_ratio_bin_hi))
+                for a, b in itertools.pairwise(ordered):
+                    if a.eirp_ratio_bin_hi > b.eirp_ratio_bin_lo + 1e-12:
+                        raise ValueError(
+                            f"Overlapping eirp_ratio bins in hi_noise_tier {tier_name!r}: "
+                            f"{a.stratum_id} and {b.stratum_id}"
+                        )
+            valid_labels = set(by_tier) | set(ids)
+            if target_stratum:
+                unknown = sorted({lbl for lbl in target_stratum if lbl not in valid_labels})
+                if unknown:
+                    raise ValueError(f"target_stratum contains unknown stratum(s): {unknown[:5]}")
+            if self.off_axis_recovery_verified and not any(
+                s.off_axis_theta_arcmin_range is not None and s.off_axis_theta_arcmin_range[1] > 0.0
+                for s in strata
+            ):
+                raise ValueError(
+                    "off_axis_recovery_verified=True requires validated off-axis (theta > 0) strata"
+                )
 
     @property
     def is_verified_eligible(self) -> bool:
-        """True iff backed by a blinded ``reproduced_archive`` recovery artifact."""
+        """True iff backed by a blinded ``reproduced_archive`` recovery artifact (primaries)."""
         return (
             self.kind == "stratified_injection_recovery"
             and self.data_tier == "reproduced_archive"
@@ -211,11 +294,53 @@ class RecoveryModel:
             and self.frozen_before_injections
         )
 
+    @property
+    def is_merged_verified_eligible(self) -> bool:
+        """True iff primaries are verified-eligible AND off-axis recovery is verified."""
+        return self.is_verified_eligible and self.off_axis_recovery_verified
+
+    def matches_signal_class(self, mark_signal_class_sha256: str) -> bool:
+        """True iff this recovery model covers the mark's exact signal class."""
+        return self.signal_class_sha256 == mark_signal_class_sha256
+
+    def _lookup_one(
+        self,
+        ratio: float,
+        label: str,
+        by_tier: dict[str, list[StratifiedRecoveryBin]],
+        by_id: dict[str, StratifiedRecoveryBin],
+    ) -> tuple[float, float, float]:
+        if label in by_tier:
+            bins = by_tier[label]
+            if ratio < bins[0].eirp_ratio_bin_lo:
+                return (0.0, 0.0, 0.0)
+            for idx, b in enumerate(bins):
+                is_last = idx == len(bins) - 1
+                if b.eirp_ratio_bin_lo <= ratio < b.eirp_ratio_bin_hi or (
+                    is_last and ratio == b.eirp_ratio_bin_hi
+                ):
+                    return (b.lo, b.point, b.hi)
+            raise ValueError(
+                f"Missing recovery stratum bin for hi_noise_tier={label!r} at "
+                f"eirp_ratio={ratio:.4g}"
+            )
+        if label in by_id:
+            b = by_id[label]
+            if ratio < b.eirp_ratio_bin_lo:
+                return (0.0, 0.0, 0.0)
+            if b.eirp_ratio_bin_lo <= ratio <= b.eirp_ratio_bin_hi:
+                return (b.lo, b.point, b.hi)
+            raise ValueError(
+                f"eirp_ratio={ratio:.4g} outside stratum {label!r} bin "
+                f"[{b.eirp_ratio_bin_lo:.4g}, {b.eirp_ratio_bin_hi:.4g}]"
+            )
+        raise ValueError(f"Missing recovery stratum {label!r}")
+
     def efficiency(
         self,
         eirp: u.Quantity,
         eirp_min: u.Quantity,
-        stratum: np.ndarray | None = None,
+        stratum: np.ndarray | Sequence[str] | None = None,
     ) -> RecoveryEfficiency:
         """Return ``RecoveryEfficiency(lo, point, hi)`` for each target's ``eirp_min``."""
         if not isinstance(eirp, u.Quantity) or not eirp.unit.is_equivalent(u.W):
@@ -223,15 +348,40 @@ class RecoveryModel:
         if not isinstance(eirp_min, u.Quantity) or not eirp_min.unit.is_equivalent(u.W):
             raise UnitValidationError("eirp_min must be a power Quantity (convertible to W)")
         p_w = float(np.asarray(eirp.to_value(u.W), dtype=float).item())
-        if not math.isfinite(p_w) or p_w <= 0.0:
-            raise UnitValidationError("eirp must be finite and strictly positive")
+        if not math.isfinite(p_w):
+            raise UnitValidationError("eirp must be finite")
         emin_w = np.atleast_1d(np.asarray(eirp_min.to_value(u.W), dtype=float))
         if emin_w.size and not np.all(np.isfinite(emin_w) & (emin_w > 0.0)):
             raise UnitValidationError("eirp_min must be finite and strictly positive")
-        if stratum is not None and np.size(stratum) != emin_w.size:
+        if stratum is not None and len(stratum) != emin_w.size:
             raise ValueError("stratum must match length of eirp_min")
-        det = (p_w >= emin_w).astype(float)
-        return RecoveryEfficiency(lo=det, point=det, hi=det)
+        if p_w <= 0.0:
+            zeros = np.zeros(emin_w.size, dtype=float)
+            return RecoveryEfficiency(lo=zeros, point=zeros, hi=zeros)
+        if self.kind == "ideal_radiometer":
+            det = (p_w >= emin_w).astype(float)
+            return RecoveryEfficiency(lo=det, point=det, hi=det)
+
+        labels = [str(x) for x in stratum] if stratum is not None else list(self.target_stratum)
+        if len(labels) != emin_w.size:
+            raise ValueError(
+                "stratified_injection_recovery requires target_stratum matching eirp_min length "
+                f"(got {len(labels)} labels for {emin_w.size} targets)"
+            )
+        by_tier: dict[str, list[StratifiedRecoveryBin]] = {}
+        for s in self.strata:
+            by_tier.setdefault(s.hi_noise_tier, []).append(s)
+        for group in by_tier.values():
+            group.sort(key=lambda b: (b.eirp_ratio_bin_lo, b.eirp_ratio_bin_hi))
+        by_id = {s.stratum_id: s for s in self.strata}
+        ratios = p_w / emin_w
+        lo = np.empty(emin_w.size, dtype=float)
+        pt = np.empty(emin_w.size, dtype=float)
+        hi = np.empty(emin_w.size, dtype=float)
+        for j in range(emin_w.size):
+            l_j, p_j, h_j = self._lookup_one(float(ratios[j]), labels[j], by_tier, by_id)
+            lo[j], pt[j], hi[j] = l_j, p_j, h_j
+        return RecoveryEfficiency(lo=lo, point=pt, hi=hi)
 
     def shell_efficiency(
         self, eirp: u.Quantity, shells: BackgroundShells
@@ -246,11 +396,14 @@ class RecoveryModel:
         if not isinstance(eirp, u.Quantity) or not eirp.unit.is_equivalent(u.W):
             raise UnitValidationError("eirp must be a power Quantity (convertible to W)")
         p_w = float(np.asarray(eirp.to_value(u.W), dtype=float).item())
-        if not math.isfinite(p_w) or p_w <= 0.0:
-            raise UnitValidationError("eirp must be finite and strictly positive")
+        if not math.isfinite(p_w):
+            raise UnitValidationError("eirp must be finite")
         if shells.n_cells == 0:
             empty = np.zeros(0, dtype=float)
             return RecoveryEfficiency(empty, empty, empty), 0
+        if p_w <= 0.0:
+            zeros = np.zeros(shells.n_cells, dtype=float)
+            return RecoveryEfficiency(zeros, zeros, zeros), 0
         lp = math.log10(p_w)
         b = shells.binning
         k = shells.eirp_min_bin.astype(float)
@@ -261,12 +414,79 @@ class RecoveryModel:
         fully_below = lp >= log_hi - tol
         fully_above = lp <= log_lo + tol
         straddling = ~(fully_below | fully_above)
-        lo = fully_below.astype(float)
-        hi = (~fully_above).astype(float)
-        point = np.where(
-            fully_below, 1.0, np.where(fully_above, 0.0, (lp >= log_mid).astype(float))
+        if self.kind == "ideal_radiometer":
+            lo = fully_below.astype(float)
+            hi = (~fully_above).astype(float)
+            point = np.where(
+                fully_below, 1.0, np.where(fully_above, 0.0, (lp >= log_mid).astype(float))
+            )
+            return RecoveryEfficiency(lo=lo, point=point, hi=hi), int(np.sum(straddling))
+
+        # Stratified shell envelope: evaluate each cell's [ratio_lo, ratio_hi] across the
+        # applicable strata (off-axis strata when off_axis_recovery_verified, else all strata).
+        pool = (
+            [
+                s
+                for s in self.strata
+                if s.off_axis_theta_arcmin_range is not None
+                and s.off_axis_theta_arcmin_range[1] > 0.0
+            ]
+            if self.off_axis_recovery_verified
+            else list(self.strata)
         )
-        return RecoveryEfficiency(lo=lo, point=point, hi=hi), int(np.sum(straddling))
+        if not pool:
+            pool = list(self.strata)
+        by_tier: dict[str, list[StratifiedRecoveryBin]] = {}
+        for s in pool:
+            by_tier.setdefault(s.hi_noise_tier, []).append(s)
+        for group in by_tier.values():
+            group.sort(key=lambda x: (x.eirp_ratio_bin_lo, x.eirp_ratio_bin_hi))
+
+        ratio_lo = p_w / (10.0**log_hi)
+        ratio_hi = p_w / (10.0**log_lo)
+        ratio_mid = p_w / (10.0**log_mid)
+        n = shells.n_cells
+        lo_arr = np.empty(n, dtype=float)
+        pt_arr = np.empty(n, dtype=float)
+        hi_arr = np.empty(n, dtype=float)
+        for c in range(n):
+            r_lo, r_mid, r_hi = float(ratio_lo[c]), float(ratio_mid[c]), float(ratio_hi[c])
+            cell_lo = 1.0
+            cell_hi = 0.0
+            pts: list[float] = []
+            for bins in by_tier.values():
+                min_edge = bins[0].eirp_ratio_bin_lo
+                if r_hi < min_edge:
+                    cell_lo = min(cell_lo, 0.0)
+                    pts.append(0.0)
+                    continue
+                if r_lo < min_edge:
+                    cell_lo = min(cell_lo, 0.0)
+                matched = [
+                    x for x in bins if x.eirp_ratio_bin_hi > r_lo and x.eirp_ratio_bin_lo <= r_hi
+                ]
+                if not matched:
+                    raise ValueError(
+                        f"Missing recovery stratum bin covering shell eirp_ratio "
+                        f"[{r_lo:.4g}, {r_hi:.4g}]"
+                    )
+                cell_lo = min(cell_lo, *(x.lo for x in matched))
+                cell_hi = max(cell_hi, *(x.hi for x in matched))
+                mid_hit = next(
+                    (
+                        x
+                        for idx, x in enumerate(bins)
+                        if x.eirp_ratio_bin_lo <= r_mid < x.eirp_ratio_bin_hi
+                        or (idx == len(bins) - 1 and r_mid == x.eirp_ratio_bin_hi)
+                    ),
+                    None,
+                )
+                pts.append(0.0 if mid_hit is None else mid_hit.point)
+            pt_val = float(np.mean(pts)) if pts else 0.0
+            lo_arr[c] = min(cell_lo, cell_hi)
+            hi_arr[c] = max(cell_lo, cell_hi)
+            pt_arr[c] = float(np.clip(pt_val, lo_arr[c], hi_arr[c]))
+        return RecoveryEfficiency(lo=lo_arr, point=pt_arr, hi=hi_arr), int(np.sum(straddling))
 
     def as_dict(self) -> dict:
         return {
@@ -275,6 +495,8 @@ class RecoveryModel:
             "source_sha256": self.source_sha256,
             "signal_class_sha256": self.signal_class_sha256,
             "verified_eligible": self.is_verified_eligible,
+            "off_axis_recovery_verified": self.off_axis_recovery_verified,
+            "merged_verified_eligible": self.is_merged_verified_eligible,
         }
 
 
@@ -286,6 +508,30 @@ def ideal_radiometer_recovery(signal_class_sha256: str) -> RecoveryModel:
         source_sha256=None,
         signal_class_sha256=signal_class_sha256,
         frozen_before_injections=False,
+        off_axis_recovery_verified=False,
+    )
+
+
+def stratified_injection_recovery(
+    *,
+    data_tier: str,
+    source_sha256: str | None,
+    signal_class_sha256: str,
+    frozen_before_injections: bool,
+    strata: Sequence[StratifiedRecoveryBin],
+    target_stratum: Sequence[str],
+    off_axis_recovery_verified: bool = False,
+) -> RecoveryModel:
+    """Construct a pure stratified injection-recovery model from verified strata."""
+    return RecoveryModel(
+        kind="stratified_injection_recovery",
+        data_tier=data_tier,
+        source_sha256=source_sha256,
+        signal_class_sha256=signal_class_sha256,
+        frozen_before_injections=frozen_before_injections,
+        off_axis_recovery_verified=off_axis_recovery_verified,
+        strata=tuple(strata),
+        target_stratum=tuple(target_stratum),
     )
 
 

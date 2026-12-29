@@ -2708,26 +2708,50 @@ def queue_show(
                 ("drawn cones", ", ".join(mission.assigned_cones)),
             ]
         elif mission.is_fixed_catalog:
-            fixed = spec.fixed_catalog
-            rows += [
-                (
-                    "assignment",
-                    f"not applicable: fixed catalog of {fixed.n_targets} targets "
-                    f"({fixed.catalog_input_id}); no cone is drawn",
-                ),
-                (
-                    "pinned inputs",
-                    "; ".join(f"{i.path} sha256 {i.sha256[:16]}..." for i in fixed.pinned_inputs),
-                ),
-                (
-                    "archive",
-                    f"{len(spec.pinned_tables)} pinned tables, {len(fixed.queries)} frozen ADQL "
-                    f"templates; primary {fixed.primary_service_id}, mirrors "
-                    f"{', '.join(fixed.mirror_service_ids) or 'none'}; reference epoch "
-                    f"{spec.epoch}",
-                ),
-                ("output (once promoted)", f"{fixed.output_path} ({fixed.output_data_tier})"),
-            ]
+            if spec.fixed_catalog is not None:
+                fixed = spec.fixed_catalog
+                rows += [
+                    (
+                        "assignment",
+                        f"not applicable: fixed catalog of {fixed.n_targets} targets "
+                        f"({fixed.catalog_input_id}); no cone is drawn",
+                    ),
+                    (
+                        "pinned inputs",
+                        "; ".join(
+                            f"{i.path} sha256 {i.sha256[:16]}..." for i in fixed.pinned_inputs
+                        ),
+                    ),
+                    (
+                        "archive",
+                        f"{len(spec.pinned_tables)} pinned tables, {len(fixed.queries)} frozen "
+                        f"ADQL templates; primary {fixed.primary_service_id}, mirrors "
+                        f"{', '.join(fixed.mirror_service_ids) or 'none'}; reference epoch "
+                        f"{spec.epoch}",
+                    ),
+                    ("output (once promoted)", f"{fixed.output_path} ({fixed.output_data_tier})"),
+                ]
+            elif spec.cadence_recovery_protocol is not None:
+                cad = spec.cadence_recovery_protocol
+                rows += [
+                    (
+                        "assignment",
+                        f"not applicable: fixed catalog of {cad.n_targets} targets "
+                        f"({cad.survey_id}); post-freeze drand round drives injection manifest",
+                    ),
+                    (
+                        "pinned inputs",
+                        "; ".join(f"{i.path} sha256 {i.sha256[:16]}..." for i in cad.pinned_inputs),
+                    ),
+                    (
+                        "cadence recovery",
+                        f"HI {cad.rest_frequency_mhz} MHz ({cad.frequency_frame}) topocentric "
+                        f"shift, drift {cad.drift_rate_range_hz_s} Hz/s, "
+                        f"{len(cad.hi_noise_tiers)} HI noise tiers x "
+                        f"{len(cad.eirp_ratio_bins)} EIRP-ratio bins, marks {cad.mark_ids}",
+                    ),
+                    ("output (once promoted)", f"{cad.output_path} ({cad.output_data_tier})"),
+                ]
             if row is not None and row["status"] == "completed" and row["output_sha256"]:
                 from fermi_desk.inference.gaia_dr4_summary import REPORT_COMMAND
                 from fermi_desk.queue import runners

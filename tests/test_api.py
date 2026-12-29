@@ -1215,8 +1215,8 @@ def test_read_only_queue_is_served_from_a_0444_database_with_zero_writes(ro_env,
     for _ in range(2):
         q = _ok(client, "/api/queue")
         # v0.3.0c: the six built-in jobs plus the two pilot missions. v0.3.0e-prep: plus
-        # the Tier-1 Methods-Lane Gaia DR4 audit (gaia_dr4_bl692_astrometric_audit).
-        assert len(q["tier1_archival"]) == 4 and len(q["tier0_compute"]) == 5
+        # the Tier-1 Methods-Lane Gaia DR4 audit. v0.4.0b-prep: plus bl692_fixed_power_recovery_audit.
+        assert len(q["tier1_archival"]) == 5 and len(q["tier0_compute"]) == 5
     # Opened through the SQLite URI with mode=ro, and only ever read.
     assert len(opened) == 2
     for database, kwargs in opened:
@@ -1252,7 +1252,7 @@ def test_read_only_job_store_cannot_write(ro_env):
     before = _snapshot(db)
     s = JobStore(db, read_only=True)
     try:
-        assert len(s.list()) == 9 and s.read_only is True  # 9 since v0.3.0e-prep
+        assert len(s.list()) == 10 and s.read_only is True  # 10 since v0.4.0b-prep
         for call in (
             lambda: s.claim("disk_scale_height_sweep", "x"),
             lambda: s.reject("disk_scale_height_sweep", "x"),
@@ -1871,3 +1871,89 @@ def test_read_only_server_serves_no_interactive_api_docs(client, ro_env):
     # A local read-write desk keeps them.
     assert client.get("/openapi.json").status_code == 200
     assert client.get("/docs").status_code == 200 and client.get("/redoc").status_code == 200
+
+
+# ========================================== v0.4.0b-prep fixed_power_eirp API tests
+def test_health_and_registry_expose_fixed_power_marks_and_recovery_tier(client):
+    h = _ok(client, "/api/health")
+    assert h["fixed_power_recovery_tier"] == "illustrative_calibration"
+    assert h["receipt_schema_version"] == 6
+    assert h["version"] == "0.3.3"
+
+    reg = _ok(client, "/api/registry")
+    marks = {m["id"]: m for m in reg["radio_marks"]}
+    assert list(marks) == ["beacon_1e13_w", "beacon_1e15_w", "beacon_1e17_w"]
+    assert marks["beacon_1e13_w"]["beacon_eirp_w"] == 1.0e13
+    assert marks["beacon_1e15_w"]["beacon_eirp_w"] == 1.0e15
+    assert marks["beacon_1e17_w"]["beacon_eirp_w"] == 1.0e17
+    for m in marks.values():
+        assert m["rest_frequency_mhz"] == pytest.approx(1420.405752)
+        assert m["intrinsic_drift_hz_s"] == 0.0
+        assert len(m["signal_class_sha256"]) == 64
+        assert m["drift_rate_range_hz_s"] == [-2.0, 2.0]
+        assert "frequent_slow_expanders" in m["applies_to"]
+
+
+def test_compare_fixed_power_eirp_single_mark_validation_and_cache_isolation(client):
+    # Validation: radio_mark_id required iff radio_mode == "fixed_power_eirp".
+    assert client.post("/api/compare", json={"radio_mode": "fixed_power_eirp"}).status_code == 422
+    assert (
+        client.post(
+            "/api/compare", json={"radio_mode": "fixed_power_eirp", "radio_mark_id": "   "}
+        ).status_code
+        == 422
+    )
+    bad_unknown = client.post(
+        "/api/compare",
+        json={"radio_mode": "fixed_power_eirp", "radio_mark_id": "beacon_9e99_w"},
+    )
+    assert bad_unknown.status_code == 422
+    assert bad_unknown.json()["error"] == "SchemaValidationError"
+    assert (
+        client.post(
+            "/api/compare",
+            json={"radio_mode": "flat_probability", "radio_mark_id": "beacon_1e13_w"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/compare",
+            json={"radio_mode": "distance_scaled_eirp", "radio_mark_id": "beacon_1e13_w"},
+        ).status_code
+        == 422
+    )
+
+    # Independent single-mark runs: separate cache keys, distinct results_sha256, exact counts.
+    expected_det = {"beacon_1e13_w": 691, "beacon_1e15_w": 691, "beacon_1e17_w": 692}
+    seen_shas = set()
+    for mid, want_det in expected_det.items():
+        body = {"radio_mode": "fixed_power_eirp", "radio_mark_id": mid, "channels": ["radio"]}
+        r1 = _post(client, body)
+        assert r1["cached"] is False
+        rec = r1["receipt"]
+        assert rec["radio_mark_id"] == mid
+        assert len(rec["results_sha256"]) == 64
+        seen_shas.add(rec["results_sha256"])
+        fs_radio = rec["results"]["hypotheses"]["frequent_slow_expanders"]["radio"]
+        assert fs_radio["n_detectable_primaries"] == want_det
+        assert fs_radio["recovery_model"]["kind"] == "ideal_radiometer"
+        assert fs_radio["recovery_model"]["data_tier"] == "illustrative_calibration"
+        assert "distribution_free" in fs_radio["null_interval"]
+        assert "radio_null_bf_interval" in rec["results"]["headline"]
+        # Second identical request hits cache without polluting other marks.
+        r2 = _post(client, body)
+        assert r2["cached"] is True
+        assert r2["receipt"]["results_sha256"] == rec["results_sha256"]
+    assert len(seen_shas) == 3
+
+
+def test_queue_exposes_bl692_fixed_power_recovery_audit_with_dry_run_command(client):
+    q = _ok(client, "/api/queue")
+    by_id = {j["job_id"]: j for j in q["tier1_archival"]}
+    assert "bl692_fixed_power_recovery_audit" in by_id
+    job = by_id["bl692_fixed_power_recovery_audit"]
+    assert job["lane"] == "methods"
+    assert (
+        job["commands"]["script"] == "uv run python scripts/run_bl692_recovery_audit.py --dry-run"
+    )

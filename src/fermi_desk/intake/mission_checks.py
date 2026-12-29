@@ -302,10 +302,73 @@ def check_gaia_dr4_audit(graph: FactorGraph, mission: Mission) -> str:
     )
 
 
+def check_fixed_power_recovery_audit(graph: FactorGraph, mission: Mission) -> str:
+    """v0.4.0b-prep mission: BL-692 stratified fixed-power cadence injection-recovery audit."""
+    spec, protocol = mission.spec, mission.spec.cadence_recovery_protocol
+    _require(
+        protocol is not None and spec.tier == "1_archival" and spec.lane == "methods",
+        "the spec is not a Tier-1 Methods-Lane cadence_recovery_protocol mission",
+    )
+    _require(
+        mission.assignment is None and mission.assignment_status == "not_applicable",
+        "a cadence_recovery_protocol mission draws no sky cones and has no witnessed assignment",
+    )
+    sv = graph.surveys.get(protocol.survey_id)
+    _require(
+        sv is not None and sv.channel == "radio", f"unknown radio survey {protocol.survey_id!r}"
+    )
+    assert sv is not None
+    _require(
+        protocol.n_targets == sv.n_targets,
+        f"n_targets {protocol.n_targets} != survey {sv.id} n_targets {sv.n_targets}",
+    )
+    _require(
+        sv.radio_sensitivity is not None and sv.radio_sensitivity.drift_rate_range_hz_s is not None,
+        f"survey {sv.id} must pin radio_sensitivity.drift_rate_range_hz_s",
+    )
+    assert (
+        sv.radio_sensitivity is not None and sv.radio_sensitivity.drift_rate_range_hz_s is not None
+    )
+    _require(
+        list(sv.radio_sensitivity.drift_rate_range_hz_s) == protocol.drift_rate_range_hz_s,
+        "cadence_recovery_protocol.drift_rate_range_hz_s disagrees with survey radio_sensitivity",
+    )
+    for mark_id in protocol.mark_ids:
+        mark = graph.radio_marks.get(mark_id)
+        _require(mark is not None, f"mark {mark_id!r} is not registered in data/hypotheses/")
+        assert mark is not None
+        _require(
+            mark.signal_class_sha256 == protocol.signal_class_sha256,
+            f"mark {mark_id!r} signal_class_sha256 disagrees with mission spec",
+        )
+        _require(
+            mark.rest_frequency_mhz == protocol.rest_frequency_mhz
+            and mark.frequency_frame == protocol.frequency_frame,
+            f"mark {mark_id!r} rest frequency/frame disagrees with mission spec",
+        )
+    job = _job(mission.job_id)
+    _require(job.tier == "1_archival", "the queue job is not Tier-1")
+    _require(
+        job.parameters.get("survey") == protocol.survey_id
+        and job.parameters.get("n_targets") == protocol.n_targets
+        and list(job.parameters.get("marks", ())) == protocol.mark_ids,
+        "the queue job's parameters disagree with cadence_recovery_protocol",
+    )
+    return (
+        f"cadence recovery on {protocol.n_targets} targets ({protocol.survey_id}), "
+        f"{len(protocol.mark_ids)} marks (class {protocol.signal_class_sha256[:12]}...), "
+        f"HI {protocol.rest_frequency_mhz} MHz topocentric shift + "
+        f"{len(protocol.hi_noise_tiers)} HI noise tiers x {len(protocol.eirp_ratio_bins)} "
+        f"EIRP-ratio bins, drift {protocol.drift_rate_range_hz_s} Hz/s, "
+        f"decoy fraction {protocol.zero_injection_decoy_fraction:g}"
+    )
+
+
 MISSION_INVARIANTS: dict[str, Callable[[FactorGraph, Mission], str]] = {
     runners.PRIOR_GRID_JOB_ID: check_prior_grid,
     runners.CROWDING_JOB_ID: check_crowding_boundary,
     runners.GAIA_DR4_AUDIT_JOB_ID: check_gaia_dr4_audit,
+    runners.FIXED_POWER_RECOVERY_JOB_ID: check_fixed_power_recovery_audit,
 }
 
 

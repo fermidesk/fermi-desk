@@ -76,7 +76,9 @@ class Mission:
     @property
     def is_fixed_catalog(self) -> bool:
         """A Tier-1 Methods-Lane audit of a fixed locked catalog (no sky draw)."""
-        return self.spec.fixed_catalog is not None
+        return (
+            self.spec.fixed_catalog is not None or self.spec.cadence_recovery_protocol is not None
+        )
 
     @property
     def assignment_status(self) -> str:
@@ -145,7 +147,7 @@ def parse_mission(job_id: str, spec_bytes: bytes, assignment_bytes: bytes | None
         raise MissionRegistryError(
             f"{where}/{ASSIGNMENT_NAME}: a 0_compute mission has no witnessed assignment"
         )
-    if spec.fixed_catalog is not None:
+    if spec.fixed_catalog is not None or spec.cadence_recovery_protocol is not None:
         raise MissionRegistryError(
             f"{where}/{ASSIGNMENT_NAME}: a fixed-catalog mission draws no cones and has no "
             "witnessed assignment"
@@ -230,8 +232,8 @@ def check_pinned_artifacts(mission: Mission, root: Path) -> int:
 
     Covers the frozen calibration floors, for an image-centroid protocol the locked
     baseline and the artifact that measured the injection control's PSF width, and for a
-    fixed-catalog audit every pinned input. Returns the number of pins verified; raises
-    ``ProvenanceError`` on a missing or drifted artifact.
+    fixed-catalog or cadence-recovery audit every pinned input. Returns the number of pins
+    verified; raises ``ProvenanceError`` on a missing or drifted artifact.
     """
     pins = [
         (f"floor {floor.floor_id}", floor.source_artifact_path, floor.source_artifact_sha256)
@@ -253,6 +255,11 @@ def check_pinned_artifacts(mission: Mission, root: Path) -> int:
     fixed = mission.spec.fixed_catalog
     if fixed is not None:
         pins += [(f"input {item.input_id}", item.path, item.sha256) for item in fixed.pinned_inputs]
+    cadence = mission.spec.cadence_recovery_protocol
+    if cadence is not None:
+        pins += [
+            (f"input {item.input_id}", item.path, item.sha256) for item in cadence.pinned_inputs
+        ]
     for label, rel, want in pins:
         path = Path(root).joinpath(*rel.split("/"))
         if not path.is_file():

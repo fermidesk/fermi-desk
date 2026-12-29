@@ -812,6 +812,81 @@ class FixedCatalogProtocol(_Strict):
         return self
 
 
+class CadenceRecoveryProtocol(_Strict):
+    """Tier-1 Methods-Lane cadence injection-recovery protocol (v0.4.0b-prep).
+
+    Freezes the locked target catalog, pointing overlay, beacon signal class, Galactic HI
+    1420.405752 MHz topocentric shift and per-pointing noise stratification, searched
+    drift-rate range, zero-drift veto check, zero-injection decoy fraction, post-freeze
+    drand injection-manifest rule, off-axis merged-background promotion gate, and the one
+    output artifact it may produce.
+    """
+
+    survey_id: Slug
+    n_targets: int = Field(ge=1, le=100_000)
+    pinned_inputs: list[PinnedInput] = Field(min_length=1, max_length=16)
+    mark_ids: list[Slug] = Field(min_length=1, max_length=16)
+    signal_class_sha256: Sha256Hex
+    rest_frequency_mhz: float = Field(gt=0.0)
+    frequency_frame: Literal["ssb"]
+    topocentric_hi_shift_required: Literal[True]
+    hi_noise_stratification_required: Literal[True]
+    hi_noise_tiers: list[Slug] = Field(min_length=1, max_length=8)
+    eirp_ratio_bins: list[list[float]] = Field(min_length=1, max_length=32)
+    channelization_hz: float = Field(gt=0.0)
+    drift_rate_range_hz_s: list[float] = Field(min_length=2, max_length=2)
+    snr_threshold: float = Field(gt=0.0)
+    rfi_mask_spec: ShortText
+    on_off_veto: ShortText
+    zero_drift_veto_checked: Literal[True]
+    zero_drift_veto_hz_s: float = Field(ge=0.0)
+    zero_injection_decoy_fraction: float = Field(gt=0.0, lt=1.0)
+    post_freeze_drand_manifest_rule: Text
+    off_axis_recovery_verified_required_for_merged: Literal[True]
+    output_path: EnvelopePath
+    output_data_tier: Literal["reproduced_archive"]
+    output_max_bytes: int = Field(ge=1, lt=MAX_FILE_BYTES_EXCLUSIVE)
+
+    @model_validator(mode="after")
+    def _checks(self) -> CadenceRecoveryProtocol:
+        _unique([i.input_id for i in self.pinned_inputs], "cadence_recovery input_id")
+        _unique([i.path for i in self.pinned_inputs], "cadence_recovery input path")
+        _unique(self.mark_ids, "cadence_recovery mark_id")
+        _unique(self.hi_noise_tiers, "cadence_recovery hi_noise_tier")
+        for name in (
+            "rest_frequency_mhz",
+            "channelization_hz",
+            "snr_threshold",
+            "zero_drift_veto_hz_s",
+            "zero_injection_decoy_fraction",
+        ):
+            _finite(getattr(self, name), f"cadence_recovery_protocol.{name}")
+        d_lo, d_hi = self.drift_rate_range_hz_s
+        if not (math.isfinite(d_lo) and math.isfinite(d_hi) and d_lo < d_hi):
+            raise IntakeSchemaError(
+                "cadence_recovery_protocol.drift_rate_range_hz_s must be finite and ordered"
+            )
+        prev_hi = -1.0
+        for edge in self.eirp_ratio_bins:
+            if len(edge) != 2:
+                raise IntakeSchemaError(
+                    "cadence_recovery_protocol.eirp_ratio_bins entries must be [lo, hi] pairs"
+                )
+            lo, hi = edge
+            if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 <= lo < hi):
+                raise IntakeSchemaError(
+                    f"cadence_recovery_protocol.eirp_ratio_bins invalid bin {edge}"
+                )
+            if lo < prev_hi - 1e-12:
+                raise IntakeSchemaError(
+                    "cadence_recovery_protocol.eirp_ratio_bins must be sorted and non-overlapping"
+                )
+            prev_hi = hi
+        if self.output_path in {i.path for i in self.pinned_inputs}:
+            raise IntakeSchemaError("cadence_recovery_protocol.output_path is one of pinned_inputs")
+        return self
+
+
 class Phase0MissionSpec(_Strict):
     """Frozen Phase-0 registration. Its exact bytes are hashed into ``freeze_sha256``.
 
@@ -827,6 +902,9 @@ class Phase0MissionSpec(_Strict):
     locked catalog. Such a spec has no ``sky_mask``, ``max_cones`` 0 and no single
     ``adql_template``; it can never carry a witnessed assignment or a Data-Lane record. A
     Data-Lane spec (``lane == "data"``) is checked exactly as before and may not carry it.
+
+    v0.4.0b-prep adds ``cadence_recovery_protocol`` (Tier-1, Methods Lane only): a blinded,
+    stratified cadence injection-recovery audit of a fixed radio target catalog.
     """
 
     protocol_version: ProtocolVersion
@@ -855,6 +933,7 @@ class Phase0MissionSpec(_Strict):
     auxiliary_queries: list[AuxiliaryQuery] = Field(default_factory=list, max_length=8)
     image_centroid_protocol: ImageCentroidProtocol | None = None
     fixed_catalog: FixedCatalogProtocol | None = None
+    cadence_recovery_protocol: CadenceRecoveryProtocol | None = None
 
     @model_validator(mode="after")
     def _checks(self) -> Phase0MissionSpec:
@@ -868,13 +947,49 @@ class Phase0MissionSpec(_Strict):
         _unique([e.service_id for e in self.service_endpoints], "service endpoint")
         if self.science_columns is not None:
             _unique(self.science_columns, "science column")
-        if self.fixed_catalog is not None:
+        if self.cadence_recovery_protocol is not None:
+            self._check_cadence_recovery()
+        elif self.fixed_catalog is not None:
             self._check_fixed_catalog()
         elif self.tier == "1_archival":
             self._check_archival()
         else:
             self._check_compute()
         return self
+
+    def _check_cadence_recovery(self) -> None:
+        """A cadence injection-recovery audit: Tier-1, Methods Lane, fixed catalog, no cones."""
+        protocol = self.cadence_recovery_protocol
+        assert protocol is not None
+        if self.tier != "1_archival" or self.lane != "methods":
+            raise IntakeSchemaError(
+                "a cadence_recovery_protocol spec is a 1_archival Methods-Lane mission"
+            )
+        if self.sky_mask is not None or self.max_cones != 0 or self.adql_template is not None:
+            raise IntakeSchemaError(
+                "a cadence_recovery_protocol spec draws no sky cones: sky_mask and "
+                "adql_template must be null and max_cones 0"
+            )
+        if (
+            self.compute_grid is not None
+            or self.fixed_catalog is not None
+            or self.adql_service_id is not None
+            or self.science_columns is not None
+            or self.auxiliary_queries
+            or self.image_centroid_protocol is not None
+        ):
+            raise IntakeSchemaError(
+                "a cadence_recovery_protocol spec cannot also carry compute_grid, fixed_catalog, "
+                "adql_service_id, science_columns, auxiliary_queries or image_centroid_protocol"
+            )
+        criteria = self.qualified_null_criteria
+        if (
+            criteria.min_n_unmasked > protocol.n_targets
+            or criteria.min_n_effective > protocol.n_targets
+        ):
+            raise IntakeSchemaError(
+                "a cadence_recovery_protocol spec cannot require more targets than the catalog holds"
+            )
 
     def _check_fixed_catalog(self) -> None:
         """A fixed-catalog audit: Tier-1, Methods Lane, no sky draw, every table pinned."""
@@ -901,10 +1016,11 @@ class Phase0MissionSpec(_Strict):
             or self.science_columns is not None
             or self.auxiliary_queries
             or self.image_centroid_protocol is not None
+            or self.cadence_recovery_protocol is not None
         ):
             raise IntakeSchemaError(
                 "a fixed_catalog spec has no compute_grid, adql_service_id, science_columns, "
-                "auxiliary_queries or image_centroid_protocol"
+                "auxiliary_queries, image_centroid_protocol or cadence_recovery_protocol"
             )
         services = {table.service_id for table in self.pinned_tables}
         if services != {protocol.primary_service_id}:

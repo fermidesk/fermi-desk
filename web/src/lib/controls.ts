@@ -83,25 +83,34 @@ export const RADIO_MODE_CONTROL: ControlCopy<RadioMode> = {
   options: {
     flat_probability: "Same chance for every star",
     distance_scaled_eirp: "Brightness needed grows with distance",
+    fixed_power_eirp: "Fixed-Power EIRP",
   },
   help: {
     title: "What does a null radio result rule out?",
     tradeoff:
       "Same chance for every star: each reached star is detected with one fixed probability, whatever its distance. Nothing illustrative enters, but a star 800 pc away counts as much as one 5 pc away. " +
       "Brightness grows with distance: a transmitter is detected only above that star's own EIRP_min = 4π d² F_min, with transmitter power drawn from an assumed luminosity function. " +
-      "Physically right, but the luminosity function is an assumption.",
+      "Fixed-Power EIRP: tests three explicit narrowband beacon marks (10¹³ W, 10¹⁵ W, 10¹⁷ W) side by side with zero assumed transmitter power prior and zero combined headline.",
     invariant:
-      "F_min is the Enriquez et al. (2017) sensitivity, so EIRP_min is verified per target; the transmitter luminosity function is illustrative_calibration. " +
-      "Under the verified_channels_only policy the radio term is therefore held out of the headline in distance_scaled_eirp mode and reported beside it.",
-    cli: ["--radio-mode flat_probability", "--radio-mode distance_scaled_eirp"],
+      "F_min is the Enriquez et al. (2017) sensitivity, so EIRP_min is verified per target; the transmitter luminosity function and ideal_radiometer step baseline are illustrative_calibration. " +
+      "Under verified_channels_only, fixed_power_eirp primaries promote only once a blinded, signal-class-matched reproduced_archive recovery artifact is pinned (ruling v0.2.3-R7 / v0.4.0b-R2).",
+    cli: [
+      "--radio-mode flat_probability",
+      "--radio-mode distance_scaled_eirp",
+      "--radio-mode fixed_power_eirp --radio-mark beacon_1e13_w",
+    ],
   },
 };
 
 export function radioModeCaption(mode: RadioMode, radioOn: boolean): string {
   if (!radioOn) return "Radio channel is off: this choice changes nothing in the current run.";
-  return mode === "flat_probability"
-    ? "One flat detection probability per reached star, ignoring distance: no illustrative input, so radio stays IN the verified headline."
-    : "Each star needs its own EIRP_min = 4πd²F_min from an illustrative transmitter luminosity function: radio is HELD OUT of the verified headline.";
+  if (mode === "flat_probability") {
+    return "One flat detection probability per reached star, ignoring distance: no illustrative input, so radio stays IN the verified headline.";
+  }
+  if (mode === "fixed_power_eirp") {
+    return "Evaluates three fixed beacon marks (10¹³ W, 10¹⁵ W, 10¹⁷ W) side by side with zero combined headline: HELD OUT as illustrative_calibration under ideal_radiometer until blinded stratified recovery is pinned.";
+  }
+  return "Each star needs its own EIRP_min = 4πd²F_min from an illustrative transmitter luminosity function: radio is HELD OUT of the verified headline.";
 }
 
 // ------------------------------------------------- Earth-unreached conditioning

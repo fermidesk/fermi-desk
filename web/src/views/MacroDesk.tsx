@@ -9,8 +9,16 @@ import {
 import { GalaxySchematic } from "../components/charts/GalaxySchematic";
 import { JeffreysBar } from "../components/charts/JeffreysBar";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
+import { FixedPowerMarksPanel } from "../components/FixedPowerMarksPanel";
 import { Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Panel, ScrollTable, SegOptions, TierBadge, TierSetBadge, useApi } from "../components/ui";
 import { advancedOverrides } from "../lib/disclosure";
+import {
+  FIXED_POWER_MARK_IDS,
+  comparePayloadForMark,
+  comparePayloadStandard,
+  extractMarkCardData,
+  isFixedPowerMode,
+} from "../lib/fixedPower";
 import {
   CHANNELS_CONTROL,
   CHANNEL_LABEL,
@@ -74,7 +82,7 @@ export type View = "overview" | "macro" | "radio" | "infrared" | "adversary" | "
 
 const COMPONENT_ORDER = ["earth_unreached", "radio", "solar_system", "radio+solar_system", "infrared"];
 const CHANNELS: readonly Channel[] = ["radio", "infrared", "solar_system"];
-const RADIO_MODES: readonly RadioMode[] = ["flat_probability", "distance_scaled_eirp"];
+const RADIO_MODES: readonly RadioMode[] = ["flat_probability", "distance_scaled_eirp", "fixed_power_eirp"];
 const TABLE_TABS: readonly TableTab[] = ["lr", "raw"];
 
 export function MacroDesk({
@@ -100,6 +108,7 @@ export function MacroDesk({
   const [tab, setTab] = useState<TableTab>("lr");
 
   const unserved = !!allowedSeeds && !allowedSeeds.includes(seed);
+  const isFixedPower = isFixedPowerMode(radioMode);
   // useApi retains the last success during reloads. Match the exact configuration even
   // on the first render after a change, before its fetch effect has started.
   const comparison = useApi(async () => {
@@ -107,12 +116,25 @@ export function MacroDesk({
     // the same failure path still handles the server's HTTP 400.
     if (unserved) return null;
     const geo = geometryRequest({ geometry, diskProfile, marginalizeLookback: marginalize });
-    const response = await post<CompareResponse>("/api/compare", { ...config, ...geo });
-    return { config, response };
-  }, [config, unserved]);
+    if (isFixedPower) {
+      // Ruling v0.4.0b-R4: issue independent single-mark requests sequentially so the 3-mark
+      // view never exceeds the 2-slot cold-compute budget and never combines marks.
+      const markResponses: { markId: string; response: CompareResponse }[] = [];
+      for (const markId of FIXED_POWER_MARK_IDS) {
+        const resp = await post<CompareResponse>("/api/compare", comparePayloadForMark(config, geo, markId));
+        markResponses.push({ markId, response: resp });
+      }
+      return { config, response: null as CompareResponse | null, markResponses };
+    }
+    const response = await post<CompareResponse>("/api/compare", comparePayloadStandard(config, geo));
+    return { config, response, markResponses: null as { markId: string; response: CompareResponse }[] | null };
+  }, [config, unserved, isFixedPower]);
   const { error } = comparison;
-  const data = !unserved && !error && !comparison.loading && comparison.data?.config === config ? comparison.data.response : null;
-  const loading = !unserved && !error && !data;
+  const matched = !unserved && !error && !comparison.loading && comparison.data?.config === config ? comparison.data : null;
+  const data = matched?.response ?? null;
+  const markResponses = matched?.markResponses ?? null;
+  const markCards = markResponses ? markResponses.map(({ markId, response }) => extractMarkCardData(markId, response)) : null;
+  const loading = !unserved && !error && !data && !markCards;
 
   const toggleChannel = (c: Channel) =>
     change("channels")(
@@ -238,7 +260,7 @@ export function MacroDesk({
           label={RADIO_MODE_CONTROL.label}
           help={RADIO_MODE_CONTROL.help}
           caption={radioModeCaption(radioMode, radioOn)}
-          warn={radioOn && radioMode === "distance_scaled_eirp"}
+          warn={radioOn && (radioMode === "distance_scaled_eirp" || radioMode === "fixed_power_eirp")}
         >
           <SegOptions label={RADIO_MODE_CONTROL.label} value={radioMode} options={RADIO_MODES} labels={RADIO_MODE_CONTROL.options} onChange={change("radio_mode")} />
         </Control>
@@ -338,7 +360,22 @@ export function MacroDesk({
       {/* Visual stage: verdict + V4 beside V5 on wide screens, stacked below. */}
       <div className={`stage ${schematic ? "" : "stage-single"}`} data-stage="macro" aria-busy={loading}>
         {loading ? (
-          <Loading what={`Bayes factors for seed ${seed}${marginalize ? " over the lookback grid (one full run per T node — may take minutes)" : ""}`} />
+          <Loading
+            what={
+              isFixedPower
+                ? `three fixed-power marks (10¹³ W, 10¹⁵ W, 10¹⁷ W) sequentially for seed ${seed}`
+                : `Bayes factors for seed ${seed}${marginalize ? " over the lookback grid (one full run per T node — may take minutes)" : ""}`
+            }
+          />
+        ) : null}
+        {markCards ? (
+          <div className="stage-col">
+            <FixedPowerMarksPanel
+              cards={markCards}
+              geometryLabel={GEOMETRY_CONTROL.options[geometry]}
+              seed={seed}
+            />
+          </div>
         ) : null}
         {data ? (
           <div className="stage-col">
@@ -574,94 +611,96 @@ export function MacroDesk({
         </Disclosure>
       ) : null}
 
-      <Disclosure
-        className="panel-disclose"
-        data="hypothesis-table"
-        summary={
-          <>
-            Inspect full hypothesis likelihood table <span className="muted small">· per-hypothesis log10 P and LR by channel</span>
-          </>
-        }
-      >
-        <div className="controls controls-inline controls-grid">
-          <Control label={TABLE_TAB_CONTROL.label} help={TABLE_TAB_CONTROL.help} caption={tableTabCaption(tab)} full>
-            <div className="tabs tabs-tall" role="radiogroup" aria-label={TABLE_TAB_CONTROL.label}>
-              {TABLE_TABS.map((t) => (
-                <button key={t} type="button" role="radio" aria-checked={tab === t} className={tab === t ? "tab on" : "tab"} onClick={() => setTab(t)}>
-                  <span className="seg-plain">{TABLE_TAB_CONTROL.options[t]}</span>
-                  <span className="seg-enum">{t === "lr" ? "log10_lr_vs_null" : "log10_p_data_given_h"}</span>
-                </button>
-              ))}
-            </div>
-          </Control>
-        </div>
-        <div className="scroll-x">
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>hypothesis</th>
-                <th>tier</th>
-                <th className="r">P(Earth reached)</th>
-                <th className="r">E[N | Earth unreached]</th>
-                <th className="r">P0 (MC ± se)</th>
-                <th>local approx</th>
-                {present.map((c) => (
-                  <th key={c} className="r">
-                    {c}
-                    <br />
-                    <TierSetBadge tiers={colTiers(c)} />
-                  </th>
+      {!isFixedPower ? (
+        <Disclosure
+          className="panel-disclose"
+          data="hypothesis-table"
+          summary={
+            <>
+              Inspect full hypothesis likelihood table <span className="muted small">· per-hypothesis log10 P and LR by channel</span>
+            </>
+          }
+        >
+          <div className="controls controls-inline controls-grid">
+            <Control label={TABLE_TAB_CONTROL.label} help={TABLE_TAB_CONTROL.help} caption={tableTabCaption(tab)} full>
+              <div className="tabs tabs-tall" role="radiogroup" aria-label={TABLE_TAB_CONTROL.label}>
+                {TABLE_TABS.map((t) => (
+                  <button key={t} type="button" role="radio" aria-checked={tab === t} className={tab === t ? "tab on" : "tab"} onClick={() => setTab(t)}>
+                    <span className="seg-plain">{TABLE_TAB_CONTROL.options[t]}</span>
+                    <span className="seg-enum">{t === "lr" ? "log10_lr_vs_null" : "log10_p_data_given_h"}</span>
+                  </button>
                 ))}
-              </tr>
-            </thead>
-            <tbody>
-              {hyps.map((h) => {
-                const badge = localApproxBadge(h.expansion);
-                return (
-                <tr key={h.hypothesis_id}>
-                  <td>{h.hypothesis_id}</td>
-                  <td className="num">{h.tier}</td>
-                  <td className="r num">{fmtNum(h.expansion?.p_earth_reached)}</td>
-                  <td className="r num">{fmtNum(h.radio?.expected_reached)}</td>
-                  <td className="r num">
-                    {h.radio ? `${fmtNum(h.radio.p_zero_exact_mc, 8)} ± ${fmtNum(h.radio.p_zero_exact_mc_se, 2)}` : "—"}
-                  </td>
-                  <td>
-                    {!badge ? (
-                      "—"
-                    ) : (
-                      <span className={badge.className} title={badge.title}>
-                        {badge.label}
-                        {badge.tValidKyr !== null ? (
-                          <span className="num"> · T_valid = {badge.tValidKyr.toFixed(1)} kyr</span>
-                        ) : null}
-                      </span>
-                    )}
-                  </td>
-                  {present.map((c) => {
-                    const comp = h.components[c];
-                    const v = comp ? (tab === "lr" ? comp.log10_lr_vs_null : comp.log10_p_data_given_h) : null;
-                    return (
-                      <td key={c} className={`r num ${comp && isIllustrative(comp.data_tiers) ? "cell-illustrative" : ""}`}>
-                        {comp ? fmtNum(v, 5) : "—"}
-                      </td>
-                    );
-                  })}
+              </div>
+            </Control>
+          </div>
+          <div className="scroll-x">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>hypothesis</th>
+                  <th>tier</th>
+                  <th className="r">P(Earth reached)</th>
+                  <th className="r">E[N | Earth unreached]</th>
+                  <th className="r">P0 (MC ± se)</th>
+                  <th>local approx</th>
+                  {present.map((c) => (
+                    <th key={c} className="r">
+                      {c}
+                      <br />
+                      <TierSetBadge tiers={colTiers(c)} />
+                    </th>
+                  ))}
                 </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        <p className="muted small">
-          LR = P(data|H) / P(data|component null). For zero-detection radio / Solar System / Earth-unreached the null
-          probability is exactly 1 (raw = LR); for the mid-IR count it is the silent-sky model. Tier-3 hypotheses are
-          never scored here — see the Quarantine Shelf.
-          {marg
-            ? " With the lookback marginalised, P(Earth reached) is prior-weighted over T, E[N] and P0 are weighted by the lookback posterior given Earth unreached, and each component is conditional on the components to its left."
-            : null}
-        </p>
-      </Disclosure>
+              </thead>
+              <tbody>
+                {hyps.map((h) => {
+                  const badge = localApproxBadge(h.expansion);
+                  return (
+                  <tr key={h.hypothesis_id}>
+                    <td>{h.hypothesis_id}</td>
+                    <td className="num">{h.tier}</td>
+                    <td className="r num">{fmtNum(h.expansion?.p_earth_reached)}</td>
+                    <td className="r num">{fmtNum(h.radio?.expected_reached)}</td>
+                    <td className="r num">
+                      {h.radio ? `${fmtNum(h.radio.p_zero_exact_mc, 8)} ± ${fmtNum(h.radio.p_zero_exact_mc_se, 2)}` : "—"}
+                    </td>
+                    <td>
+                      {!badge ? (
+                        "—"
+                      ) : (
+                        <span className={badge.className} title={badge.title}>
+                          {badge.label}
+                          {badge.tValidKyr !== null ? (
+                            <span className="num"> · T_valid = {badge.tValidKyr.toFixed(1)} kyr</span>
+                          ) : null}
+                        </span>
+                      )}
+                    </td>
+                    {present.map((c) => {
+                      const comp = h.components[c];
+                      const v = comp ? (tab === "lr" ? comp.log10_lr_vs_null : comp.log10_p_data_given_h) : null;
+                      return (
+                        <td key={c} className={`r num ${comp && isIllustrative(comp.data_tiers) ? "cell-illustrative" : ""}`}>
+                          {comp ? fmtNum(v, 5) : "—"}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <p className="muted small">
+            LR = P(data|H) / P(data|component null). For zero-detection radio / Solar System / Earth-unreached the null
+            probability is exactly 1 (raw = LR); for the mid-IR count it is the silent-sky model. Tier-3 hypotheses are
+            never scored here — see the Quarantine Shelf.
+            {marg
+              ? " With the lookback marginalised, P(Earth reached) is prior-weighted over T, E[N] and P0 are weighted by the lookback posterior given Earth unreached, and each component is conditional on the components to its left."
+              : null}
+          </p>
+        </Disclosure>
+      ) : null}
 
       <div className="quick">
         <button className="btn" onClick={() => go("radio")}>→ Radio drill-down</button>

@@ -28,7 +28,8 @@ radio_sensitivity:
   reference_eirp_w: 5.2e12          # Table 3, 'This work', most distant target
   reference_distance_pc: 50.0
   beam_fwhm_arcmin: 8.4             # GBT L-band FWHM, Wlodarczyk-Sroka et al. 2020 Sec. 2 (Enriquez Table 3 rounds to 8)
-  citation: "Enriquez et al. 2017, arXiv:1709.03491v2, Sec. 5.1 eqs. 2-5 and Table 3 (verified 2026-11-25)"
+  drift_rate_range_hz_s: [-2.0, 2.0]  # Enriquez et al. 2017 Sec. 3.2 narrowband drift-rate search range
+  citation: "Enriquez et al. 2017, arXiv:1709.03491v2, Sec. 3.2, Sec. 5.1 eqs. 2-5 and Table 3 (verified 2026-11-25)"
 anchor_claims:
   - "data/adversary_claims/hip_1692.yaml"
 citations:

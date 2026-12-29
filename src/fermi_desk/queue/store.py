@@ -261,6 +261,33 @@ JOB_DEFINITIONS: tuple[JobDefinition, ...] = (
         ),
         mission=True,
     ),
+    JobDefinition(
+        job_id=runners.FIXED_POWER_RECOVERY_JOB_ID,
+        tier="1_archival",
+        title=(
+            "Blinded, stratified fixed-power cadence injection-recovery audit of the "
+            "692 Breakthrough Listen primaries (1420.405752 MHz HI topocentric frame)"
+        ),
+        target_module="fermi_desk.models.radio",
+        parameters={
+            "survey": "bl_enriquez_2017_692",
+            "n_targets": 692,
+            "marks": ["beacon_1e13_w", "beacon_1e15_w", "beacon_1e17_w"],
+        },
+        est_cpu_seconds=7200.0,
+        est_reviewer_minutes=240.0,
+        source="SPEC.md Sec. 4.3 (v0.4.0b-prep, bl692_fixed_power_recovery_audit; data/missions/)",
+        archival_script="scripts/run_bl692_recovery_audit.py",
+        notes=(
+            "Tier-1 Methods-Lane cadence injection-recovery audit on the locked 692-star BL "
+            "catalog: shifts 1420.405752 MHz (SSB) into each observation's topocentric frame, "
+            "stratifies by per-pointing HI-line noise and EIRP ratio, checks the zero-drift "
+            "veto and zero-injection decoys, and uses a post-freeze drand round for its "
+            "injection manifest. Completed only when data/calibrations/bl692_fixed_power_recovery.json "
+            "is promoted and pinned on bl_enriquez_2017_692.yaml (v0.4.0b)."
+        ),
+        mission=True,
+    ),
 )
 
 SCHEMA = """

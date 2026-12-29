@@ -1,10 +1,24 @@
 import { useMemo, useState } from "react";
-import { get, type BackgroundFieldBlock, type BeamPair, type GaiaDr4Block, type GaiaDr4Summary, type PointingCentreAudit, type RadioDrill, type Target } from "../api";
+import {
+  get,
+  post,
+  type BackgroundFieldBlock,
+  type BeamPair,
+  type CompareResponse,
+  type GaiaDr4Block,
+  type GaiaDr4Summary,
+  type PointingCentreAudit,
+  type RadioDrill,
+  type Registry,
+  type Target,
+} from "../api";
 import { BeamRolloff } from "../components/charts/BeamRolloff";
 import { HipWink } from "../components/eggs";
+import { FixedPowerMarksPanel } from "../components/FixedPowerMarksPanel";
 import { Command, Control, Disclosure, ErrorBox, Hash, HelpPopover, Loading, Metric, Panel, ScrollTable, SubTabs, TabPanel, TierBadge, useApi } from "../components/ui";
 import { RADIO_TABS, RADIO_TABS_HELP, type RadioTab } from "../lib/disclosure";
 import { PAIR_FILTER_CONTROL, pairFilterCaption } from "../lib/controls";
+import { FIXED_POWER_MARK_IDS, extractMarkCardData } from "../lib/fixedPower";
 import {
   attenuationHeadline,
   auditCaveat,
@@ -34,6 +48,51 @@ const LABELS: Record<string, string> = {
   gaia_dr2_bailer_jones_2018_r_est: "Gaia DR2 Bailer-Jones",
   gaia_dr3_inverse_parallax: "Gaia DR3 1/parallax",
 };
+
+function FixedPowerRadioBenchmark() {
+  const state = useApi(async () => {
+    const reg = await get<Registry>("/api/registry");
+    const driftRange = reg.radio_marks?.[0]?.drift_rate_range_hz_s ?? null;
+    // Ruling v0.4.0b-R4: sequential single-mark requests respect the 2-slot cold-compute limit
+    // and never combine marks into a single headline.
+    const cards = [];
+    for (const markId of FIXED_POWER_MARK_IDS) {
+      const resp = await post<CompareResponse>("/api/compare", {
+        geometry_mode: "thin_disk_2d",
+        radio_mode: "fixed_power_eirp",
+        radio_mark_id: markId,
+        condition_on_earth_unreached: true,
+        channels: ["radio", "infrared", "solar_system"],
+        include_illustrative: false,
+        seed: 42,
+        disk_profile: "uniform",
+        marginalize_lookback: false,
+        pointing_merge_policy: "reject_duplicate_pointing_group",
+      });
+      cards.push(extractMarkCardData(markId, resp));
+    }
+    return { cards, driftRange };
+  }, []);
+
+  if (state.error) {
+    return (
+      <Panel title="Fixed-Power EIRP — Three Benchmark Marks Side by Side">
+        <ErrorBox error={state.error} />
+      </Panel>
+    );
+  }
+  if (state.loading || !state.data) {
+    return <Loading what="fixed-power three-mark benchmark (10¹³ W, 10¹⁵ W, 10¹⁷ W)" />;
+  }
+  return (
+    <FixedPowerMarksPanel
+      cards={state.data.cards}
+      geometryLabel="Flat sheet (2D)"
+      seed={42}
+      driftRateRangeHzS={state.data.driftRange}
+    />
+  );
+}
 
 export function RadioDrilldown() {
   const { data, error, loading } = useApi(() => get<RadioDrill>("/api/radio/drilldown"), []);
@@ -103,6 +162,7 @@ export function RadioDrilldown() {
             >
               <Scatter targets={data.targets} fmin={data.f_min_w_m2} />
             </Panel>
+            <FixedPowerRadioBenchmark />
             <TargetTable targets={data.targets} spot={a.target_name} />
           </>
         ) : null}

@@ -220,6 +220,16 @@ monoculture_audit:
   defector_vulnerability: "A single non-compliant subgroup or breakaway probe breaks observational silence."
 ```
 
+**Hypothesis-owned radio signal marks (`v0.4.0a`, ratified in `v0.4.0b-prep`, ruling `v0.2.3-R7`).**
+In `fixed_power_eirp` mode, the literal transmitter EIRP (`beacon_eirp_w`, unit `W`, registry
+`hypothesis_owned: true` with no registry default and override refusal), rest frequency,
+frame, intrinsic drift rate, polarization, illumination, and `null_interval_bounds` live in
+standalone `kind: radio_signal_mark` files under `data/hypotheses/` (`beacon_1e13_w.yaml`,
+`beacon_1e15_w.yaml`, `beacon_1e17_w.yaml`) rather than in survey YAMLs or `NULL_MODELS`.
+Each mark derives a canonical `signal_class_sha256` over its waveform/frequency/drift/polarization/illumination
+fields (excluding `beacon_eirp_w` and `applies_to`). Marks are evaluated independently side by
+side and are never averaged, summed, or chained into a combined headline across powers.
+
 ### 4.3 Survey Forward-Model Contract (`data/surveys/*.yaml`)
 ```yaml
 id: bl_enriquez_2017_692
@@ -396,6 +406,16 @@ archive query window (`query_window_utc`, when cones were fetched) beside `assem
 `cone_cache_manifest_sha256` (the raw cone bytes) and `cone_cache_code_git_shas` (every commit
 that queried the archive, all clean). `fermi-desk validate` re-checks the pin, the schema, the
 seal and recomputes the validation sample and every suspected star's shell cell offline.
+
+**Fixed-power EIRP mode, distribution-free null bounds, and recovery promotion gate (`v0.4.0a` / `v0.4.0b-prep`, ratified, rulings `v0.2.3-R7` and `v0.4.0b-R1..R4`).**
+
+- **Distribution-free null bounds (`models/radio.py:null_interval_bounds`).** For per-target detection probabilities $l_j \le d_j \le u_j$ (with $l_j = p_{\mathrm{radio}} q_j^{\mathrm{lo}} \varepsilon_j^{\mathrm{lo}}$ and $u_j = p_{\mathrm{radio}} q_j^{\mathrm{hi}} \varepsilon_j^{\mathrm{hi}}$), under arbitrary inter-target dependence:
+  $$\max\!\left(0,\, 1 - \sum_j u_j\right) \le P(D_0 \mid H) \le 1 - \max_j l_j.$$
+  Fixed-power runs always report all three layers side by side — distribution-free interval, model-conditional interval `[MC(u), MC(l)]`, and point Monte Carlo value with SE — and report a vacuous `[0, 1]` interval honestly when $\sum_j u_j \ge 1$. Under Decision 3, the pinned Gaia DR4 overlay may widen $l_j \to 0$ when a DR4 distance pushes a target outside the mark's horizon without mutating `bl_692_targets.csv`.
+- **Term-level disjoint evidence claims.** Every radio component emits an `EvidenceClaim(pointing_group_id, channel, radio_mode, radio_mark_id, catalog_sha256, scope)`. `select_terms`, `_joint`, and `assert_disjoint_evidence` raise `DoubleCountingError` if two terms claim the same pointing group (e.g., flat vs. fixed-power, primary vs. background, or two distinct beacon marks); `compare_pair` requires identical `radio_mode` and `radio_mark_id`.
+- **RecoveryModel promotion gate (`v0.4.0b-R1`, `v0.4.0b-R2`).** The analytical `ideal_radiometer` baseline is always `illustrative_calibration` and held out of `verified_channels_only`. Primaries-only `fixed_power_eirp` enters `verified_channels_only` if and only if the survey pins a `< 5 MB`, SHA-256-sealed `FixedPowerRecoveryFile` with `kind == "stratified_injection_recovery"`, `data_tier == "reproduced_archive"`, clean `code_git_sha`, strict blinding (`frozen_at_utc < earliest_injection_utc`), matching `signal_class_sha256`, and offline-recomputed Clopper–Pearson 95% bounds and decoy stats. Merged background runs (`union_targets_by_pointing`) remain `illustrative_calibration` unless the pinned recovery artifact additionally declares `off_axis_recovery_verified: true` backed by validated off-axis ($\theta > 0$) recovery strata.
+- **Survey drift-rate range and Galactic HI-line stratification (`v0.4.0b-R3`).** `bl_enriquez_2017_692.yaml` pins `drift_rate_range_hz_s: [-2.0, 2.0]` (Enriquez et al. 2017 §3.2) and `check_mark_survey_eligibility` enforces mark coverage. Because `1420.405752 MHz` (SSB) is the Galactic neutral-hydrogen rest line, cadence injections MUST be shifted to each observation's topocentric frame, stratified by per-pointing measured noise at the HI-line frequency (not the band-wide `sefd_jy: 10.0`), and verified against both `[-2.0, 2.0] Hz/s` and the pipeline's zero-drift veto.
+- **Side-by-side marks & public-host budget (`v0.4.0b-R4`).** `POST /api/compare` accepts a single optional `radio_mark_id` (required iff `radio_mode == "fixed_power_eirp"`), keyed in the per-process normalized LRU cache and protected by the `v0.3.3` single-flight table and `503 Retry-After: 30` cold-compute semaphore; the UI renders the three benchmark marks side by side via independent single-mark requests with zero combined headline.
 
 **Unsmoothed unWISE W3 gate on a fresh split (v0.2.2; ratified, rulings v0.2.2-R1 to v0.2.2-R5).**
 Gate #2 failed its image-level screen on AllWISE Atlas coadds (13.69 arcsec empirical PSF,

@@ -1109,8 +1109,9 @@ def test_validate_reports_not_promoted_yet_while_unpinned(data_copy):
     # mission_registry, the Tier-0 pilot mission and ledger (the Tier-1 mission is
     # absent from this pre-promotion tree, see _unpin). v0.3.0e-prep: + the Gaia DR4 audit
     # mission row and gaia_dr4_overlay_promotion (47 -> 49). v0.4.0a: + unit:beacon_eirp_w
-    # and 3 radio_mark:* checks (49 -> 53).
-    assert len(res) == 53
+    # and 3 radio_mark:* checks (49 -> 53). v0.4.0b-prep: + fixed_power_recovery_promotion
+    # and mission:bl692_fixed_power_recovery_audit (53 -> 55).
+    assert len(res) == 55
 
 
 def test_survey_pin_fields_are_optional_and_checked(data_copy):

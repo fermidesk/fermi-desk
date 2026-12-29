@@ -81,6 +81,8 @@ export interface Health {
   gaia_dr4_overlay_data_tier?: string | null;
   gaia_dr4_decision?: string | null;
   gaia_dr4_mirror_status?: string | null;
+  /** v0.4.0b-prep: active recovery tier for fixed_power_eirp (illustrative_calibration while unpinned). */
+  fixed_power_recovery_tier?: string;
   receipt_schema_version: number;
   read_only: boolean;
   /** v0.2.3 public-host contract: seeds this server answers (null = any valid seed). */
@@ -107,6 +109,28 @@ export interface HypothesisDef {
   citations: string[];
 }
 
+export interface RadioSignalMarkMeta {
+  id: string;
+  name: string;
+  summary: string;
+  beacon_eirp_w: number;
+  rest_frequency_mhz: number;
+  frequency_frame: string;
+  intrinsic_drift_hz_s: number;
+  polarization: string;
+  illumination: string;
+  signal_class_sha256: string;
+  applies_to: string[];
+  null_interval_bounds: {
+    method: string;
+    lower_formula: string;
+    upper_formula: string;
+    distribution_free: boolean;
+  };
+  drift_rate_range_hz_s: [number, number] | null;
+  citations: string[];
+}
+
 export interface Registry {
   parameters: { id: string; symbol: string; unit: string; default: number | null }[];
   hypotheses: { tier_1: HypothesisDef[]; tier_2: HypothesisDef[]; tier_3: HypothesisDef[] };
@@ -119,11 +143,13 @@ export interface Registry {
     /** v0.2.1: set on a declared pointing extension (e.g. the Gaia DR3 background field). */
     parent_pointing_survey_id?: string | null;
   }[];
+  /** v0.4.0b-prep: hypothesis-owned narrowband beacon marks for fixed_power_eirp. */
+  radio_marks?: RadioSignalMarkMeta[];
 }
 
 export type Geometry = "thin_disk_2d" | "thick_disk_3d" | "finite_disk_3d";
 export type DiskProfile = "uniform" | "exponential";
-export type RadioMode = "flat_probability" | "distance_scaled_eirp";
+export type RadioMode = "flat_probability" | "distance_scaled_eirp" | "fixed_power_eirp";
 export type Channel = "radio" | "infrared" | "solar_system";
 /** v0.2.1: how surveys sharing a pointing group are combined ("keep_first" is refused). */
 export type PointingMergePolicy = "reject_duplicate_pointing_group" | "union_targets_by_pointing";
@@ -131,6 +157,8 @@ export type PointingMergePolicy = "reject_duplicate_pointing_group" | "union_tar
 export interface CompareRequest {
   geometry_mode: Geometry;
   radio_mode: RadioMode;
+  /** v0.4.0b-prep (ruling v0.4.0b-R4): single mark id, required iff radio_mode === "fixed_power_eirp". */
+  radio_mark_id?: string | null;
   condition_on_earth_unreached: boolean;
   channels: Channel[];
   include_illustrative: boolean;
@@ -384,6 +412,75 @@ export interface RadioBackgroundTerm {
   p_zero_frechet_upper: number | null;
 }
 
+/** v0.4.0a/b-prep: fixed-power radio mark, recovery model, and three-layer null bounds. */
+export interface RadioSignalMarkReceipt {
+  id: string;
+  beacon_eirp_w: number;
+  rest_frequency_mhz: number;
+  frequency_frame: string;
+  intrinsic_drift_hz_s: number;
+  polarization: string;
+  illumination: string;
+  signal_class_sha256: string;
+  null_interval_bounds: {
+    method: string;
+    lower_formula: string;
+    upper_formula: string;
+    distribution_free: boolean;
+  };
+}
+
+export interface RecoveryModelReceipt {
+  kind: string;
+  data_tier: string;
+  source_sha256: string | null;
+  signal_class_sha256: string | null;
+  verified_eligible: boolean;
+  off_axis_recovery_verified?: boolean;
+  merged_verified_eligible?: boolean;
+}
+
+export interface NullIntervalBlock {
+  scope: string;
+  distribution_free: {
+    union_lower: number;
+    frechet_upper: number;
+    sum_upper: number;
+    max_lower: number;
+    is_vacuous: boolean;
+  };
+  model_conditional: {
+    lower: number;
+    upper: number;
+  };
+  point_mc: {
+    p_zero: number | null;
+    p_zero_primary_se: number | null;
+  };
+  primary_only_distribution_free?: {
+    union_lower: number;
+    frechet_upper: number;
+    sum_upper: number;
+    max_lower: number;
+    is_vacuous: boolean;
+  };
+  dr4_overlay_sha256: string | null;
+  n_dr4_interval_widened: number;
+}
+
+export interface RadioNullBfInterval {
+  distribution_free: {
+    log10_bf_lower: number | null;
+    log10_bf_upper: number | null;
+    sign_determined: boolean;
+  };
+  model_conditional: {
+    log10_bf_lower: number | null;
+    log10_bf_upper: number | null;
+    sign_determined: boolean;
+  };
+}
+
 export interface ScoredHypothesis {
   hypothesis_id: string;
   tier: number;
@@ -410,12 +507,18 @@ export interface ScoredHypothesis {
   /** v0.2.0: per-node diagnostics of a lookback-marginalised run (absent at fixed T). */
   lookback_marginalization?: { marginalized: boolean; per_node?: LookbackNode[] } | null;
   radio?: {
+    n_targets?: number;
     expected_reached: number | null;
     expected_reached_unconditional: number | null;
     p_zero_exact_mc: number | null;
     p_zero_exact_mc_se: number | null;
     background?: RadioBackgroundTerm;
     n_targets_merged?: number;
+    /** v0.4.0a/b-prep: fixed_power_eirp mark, recovery model, detectable primaries & null bounds. */
+    radio_mark?: RadioSignalMarkReceipt;
+    recovery_model?: RecoveryModelReceipt;
+    n_detectable_primaries?: number;
+    null_interval?: NullIntervalBlock;
   };
   infrared?: { p_star_reached?: number | null };
   components: Record<string, Component>;
@@ -430,6 +533,8 @@ export interface HeadlineBlock {
   term_data_tiers: Record<string, string[]>;
   log10_bf: number | null;
   verified: { log10_bf: number | null; terms: string[]; log10_bf_by_term: Record<string, number | null> };
+  /** v0.4.0a/b-prep: pairwise radio null Bayes-factor intervals in fixed_power_eirp mode. */
+  radio_null_bf_interval?: RadioNullBfInterval;
   headline: {
     policy: string;
     log10_bf: number | null;
@@ -449,6 +554,8 @@ export interface CompareResponse {
   receipt: {
     git_sha: string;
     rng_seed: number;
+    results_sha256?: string;
+    radio_mark_id?: string | null;
     data_tiers_used: string[];
     geometry_mode?: string;
     disk_profile?: string;

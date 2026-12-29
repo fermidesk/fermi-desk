@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -532,6 +533,11 @@ class Survey(_Frozen):
     # likelihood reads it. Absent until `run_gaia_dr4_bl692_audit.py --promote-from`.
     gaia_dr4_overlay_path: str | None = None
     gaia_dr4_overlay_sha256: str | None = None
+    # v0.4.0b: blinded, stratified fixed-power injection-recovery artifact
+    # (FixedPowerRecoveryFile), pinned by SHA-256. Absent in v0.4.0b-prep;
+    # fixed_power_eirp falls back to ideal_radiometer [illustrative_calibration].
+    fixed_power_recovery_path: str | None = None
+    fixed_power_recovery_sha256: str | None = None
 
     @field_validator("pointing_merge_policy", mode="before")
     @classmethod
@@ -595,6 +601,24 @@ class Survey(_Frozen):
             raise SchemaValidationError(
                 f"{self.id}: a Gaia DR4 overlay audits a survey's own locked catalog and is "
                 "only valid on a survey that pins catalog_path"
+            )
+        if (self.fixed_power_recovery_path is None) != (self.fixed_power_recovery_sha256 is None):
+            raise ProvenanceError(
+                f"{self.id}: fixed_power_recovery_path and fixed_power_recovery_sha256 must be "
+                "given together"
+            )
+        if self.fixed_power_recovery_sha256 is not None and not _SHA256_RE.match(
+            self.fixed_power_recovery_sha256
+        ):
+            raise ProvenanceError(
+                f"{self.id}: fixed_power_recovery_sha256 must be a 64-hex SHA-256"
+            )
+        if self.fixed_power_recovery_path is not None and (
+            self.channel != "radio" or self.catalog_path is None
+        ):
+            raise SchemaValidationError(
+                f"{self.id}: fixed_power_recovery_path is only valid on a radio survey that "
+                "pins catalog_path"
             )
         if self.channel == "radio" and (
             self.radio_sensitivity is None
@@ -3003,3 +3027,217 @@ class GaiaDr4Bl692RehearsalFile(_GaiaDr4OverlayDocument):
     """
 
     data_tier: Literal["synthetic_proxy"]
+
+
+# ------------------------ Fixed-power stratified recovery artifact (v0.4.0b-prep)
+FIXED_POWER_RECOVERY_PATH = "data/calibrations/bl692_fixed_power_recovery.json"
+FIXED_POWER_RECOVERY_MAX_BYTES = 5 * 1024 * 1024
+FixedPowerRecoveryTier = Literal[
+    "reproduced_archive", "synthetic_proxy", "illustrative_calibration"
+]
+SurveySpec = Survey
+
+
+class FixedPowerRecoveryPipelineRules(_Frozen):
+    """Frozen cadence injection-recovery pipeline configuration."""
+
+    channelization_hz: float = Field(gt=0.0)
+    drift_rate_range_hz_s: tuple[float, float]
+    snr_threshold: float = Field(gt=0.0)
+    rfi_mask_spec: str = Field(min_length=1)
+    on_off_veto: str = Field(min_length=1)
+    zero_drift_veto_checked: bool
+    topocentric_hi_shift_applied: bool
+    zero_drift_veto_hz_s: float = Field(default=0.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _checks(self) -> FixedPowerRecoveryPipelineRules:
+        for name in ("channelization_hz", "snr_threshold", "zero_drift_veto_hz_s"):
+            if not math.isfinite(getattr(self, name)):
+                raise SchemaValidationError(f"pipeline_rules.{name} must be finite")
+        lo, hi = self.drift_rate_range_hz_s
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise SchemaValidationError(
+                f"pipeline_rules.drift_rate_range_hz_s must be finite and ordered, got {(lo, hi)}"
+            )
+        return self
+
+
+class ZeroInjectionDecoys(_Frozen):
+    """Zero-injection decoy cadence false-positive control counts."""
+
+    n_decoys: int = Field(ge=0)
+    n_false_positives: int = Field(ge=0)
+    false_positive_rate: float = Field(ge=0.0, le=1.0)
+    clopper_pearson_95: tuple[float, float]
+
+    @model_validator(mode="after")
+    def _checks(self) -> ZeroInjectionDecoys:
+        lo, hi = self.clopper_pearson_95
+        if not (
+            math.isfinite(self.false_positive_rate)
+            and math.isfinite(lo)
+            and math.isfinite(hi)
+            and 0.0 <= lo <= hi <= 1.0
+        ):
+            raise SchemaValidationError(
+                "zero_injection_decoys rates and Clopper-Pearson bounds must be finite in [0, 1]"
+            )
+        if self.n_false_positives > self.n_decoys:
+            raise SchemaValidationError(
+                f"zero_injection_decoys.n_false_positives ({self.n_false_positives}) "
+                f"cannot exceed n_decoys ({self.n_decoys})"
+            )
+        if self.n_decoys > 0 and not (lo - 1e-12 <= self.false_positive_rate <= hi + 1e-12):
+            raise SchemaValidationError(
+                "zero_injection_decoys.false_positive_rate must lie inside clopper_pearson_95"
+            )
+        return self
+
+
+class FixedPowerRecoveryStratum(_Frozen):
+    """One stratified injection-recovery cell with exact 95% Clopper-Pearson bounds."""
+
+    stratum_id: str = Field(min_length=1)
+    eirp_ratio_bin_lo: float = Field(ge=0.0)
+    eirp_ratio_bin_hi: float = Field(gt=0.0)
+    hi_noise_tier: str = Field(min_length=1)
+    n_injected: int = Field(ge=1)
+    n_recovered: int = Field(ge=0)
+    recovery_point: float = Field(ge=0.0, le=1.0)
+    clopper_pearson_95_lo: float = Field(ge=0.0, le=1.0)
+    clopper_pearson_95_hi: float = Field(ge=0.0, le=1.0)
+    off_axis_theta_arcmin_range: tuple[float, float] | None = None
+
+    @model_validator(mode="after")
+    def _checks(self) -> FixedPowerRecoveryStratum:
+        nums = (
+            self.eirp_ratio_bin_lo,
+            self.eirp_ratio_bin_hi,
+            self.recovery_point,
+            self.clopper_pearson_95_lo,
+            self.clopper_pearson_95_hi,
+        )
+        if not all(math.isfinite(x) for x in nums):
+            raise SchemaValidationError(
+                f"stratum {self.stratum_id!r}: all numeric fields must be finite"
+            )
+        if not self.eirp_ratio_bin_lo < self.eirp_ratio_bin_hi:
+            raise SchemaValidationError(
+                f"stratum {self.stratum_id!r}: eirp_ratio_bin_lo must be < eirp_ratio_bin_hi"
+            )
+        if self.n_recovered > self.n_injected:
+            raise SchemaValidationError(
+                f"stratum {self.stratum_id!r}: n_recovered ({self.n_recovered}) > "
+                f"n_injected ({self.n_injected})"
+            )
+        if not (
+            self.clopper_pearson_95_lo - 1e-12
+            <= self.recovery_point
+            <= self.clopper_pearson_95_hi + 1e-12
+        ):
+            raise SchemaValidationError(
+                f"stratum {self.stratum_id!r}: requires "
+                "clopper_pearson_95_lo <= recovery_point <= clopper_pearson_95_hi"
+            )
+        if self.off_axis_theta_arcmin_range is not None:
+            t_lo, t_hi = self.off_axis_theta_arcmin_range
+            if not (math.isfinite(t_lo) and math.isfinite(t_hi) and 0.0 <= t_lo <= t_hi):
+                raise SchemaValidationError(
+                    f"stratum {self.stratum_id!r}: invalid off_axis_theta_arcmin_range {(t_lo, t_hi)}"
+                )
+        return self
+
+
+class FixedPowerRecoveryFile(_Frozen):
+    """Blinded, stratified fixed-power cadence injection-recovery artifact (v0.4.0b).
+
+    Pinned by SHA-256 on the radio survey (``fixed_power_recovery_path`` /
+    ``fixed_power_recovery_sha256``), strictly below 5 MB, sealed with ``content_sha256``.
+    Promotion to ``reproduced_archive`` requires a clean commit SHA, strict blinding order
+    (``frozen_at_utc < earliest_injection_utc``), zero-drift veto verification, and
+    topocentric HI-line frequency shifting.
+    """
+
+    schema_version: Literal[1] = 1
+    survey_id: str = Field(min_length=1)
+    catalog_sha256: str
+    data_tier: FixedPowerRecoveryTier
+    code_git_sha: str = Field(min_length=1)
+    signal_class_sha256: str
+    frozen_state_sha256: str
+    frozen_at_utc: str
+    earliest_injection_utc: str
+    drand_round: int = Field(ge=1)
+    drand_randomness_hex: str
+    injection_manifest_sha256: str
+    pipeline_rules: FixedPowerRecoveryPipelineRules
+    off_axis_recovery_verified: bool = False
+    zero_injection_decoys: ZeroInjectionDecoys
+    strata: list[FixedPowerRecoveryStratum] = Field(min_length=1)
+    target_stratum: list[str] = Field(min_length=1)
+    content_sha256: str
+
+    @model_validator(mode="after")
+    def _contract(self) -> FixedPowerRecoveryFile:
+        for name in (
+            "catalog_sha256",
+            "signal_class_sha256",
+            "frozen_state_sha256",
+            "drand_randomness_hex",
+            "injection_manifest_sha256",
+            "content_sha256",
+        ):
+            if not _SHA256_RE.match(getattr(self, name)):
+                raise ProvenanceError(f"{name} must be a 64-hex SHA-256")
+        frozen_dt = _utc(self.frozen_at_utc, "frozen_at_utc")
+        earliest_dt = _utc(self.earliest_injection_utc, "earliest_injection_utc")
+        if self.data_tier == "reproduced_archive":
+            if not _GIT_SHA_RE.match(self.code_git_sha):
+                raise ProvenanceError(
+                    f"code_git_sha {self.code_git_sha!r} is not a clean 40-hex commit (dirty run?)"
+                )
+            if not (frozen_dt < earliest_dt):
+                raise LeakageError(
+                    f"unblinded fixed-power recovery artifact: frozen_at_utc "
+                    f"({self.frozen_at_utc}) must strictly precede earliest_injection_utc "
+                    f"({self.earliest_injection_utc})"
+                )
+            if not self.pipeline_rules.zero_drift_veto_checked:
+                raise ProvenanceError(
+                    "reproduced_archive fixed-power recovery must check the zero-drift veto"
+                )
+            if not self.pipeline_rules.topocentric_hi_shift_applied:
+                raise ProvenanceError(
+                    "reproduced_archive fixed-power recovery must apply the topocentric HI "
+                    "frequency shift"
+                )
+        ids = [s.stratum_id for s in self.strata]
+        if len(ids) != len(set(ids)):
+            raise SchemaValidationError("FixedPowerRecoveryFile strata must have unique stratum_id")
+        by_tier: dict[str, list[FixedPowerRecoveryStratum]] = {}
+        for s in self.strata:
+            by_tier.setdefault(s.hi_noise_tier, []).append(s)
+        for tier_name, group in by_tier.items():
+            ordered = sorted(group, key=lambda x: (x.eirp_ratio_bin_lo, x.eirp_ratio_bin_hi))
+            for a, b in itertools.pairwise(ordered):
+                if a.eirp_ratio_bin_hi > b.eirp_ratio_bin_lo + 1e-12:
+                    raise SchemaValidationError(
+                        f"overlapping eirp_ratio bins in hi_noise_tier {tier_name!r}: "
+                        f"{a.stratum_id} and {b.stratum_id}"
+                    )
+        valid_labels = set(by_tier) | set(ids)
+        missing = sorted({lbl for lbl in self.target_stratum if lbl not in valid_labels})
+        if missing:
+            raise SchemaValidationError(
+                f"target_stratum references unknown stratum/tier label(s): {missing[:5]}"
+            )
+        if self.off_axis_recovery_verified and not any(
+            s.off_axis_theta_arcmin_range is not None and s.off_axis_theta_arcmin_range[1] > 0.0
+            for s in self.strata
+        ):
+            raise ProvenanceError(
+                "off_axis_recovery_verified=true requires at least one validated off-axis "
+                "(theta > 0) recovery stratum"
+            )
+        return self

@@ -1,0 +1,114 @@
+{
+ "protocol_version": "fermi-desk/v0.3/p0",
+ "job_id": "bl692_fixed_power_recovery_audit",
+ "lane": "methods",
+ "tier": "1_archival",
+ "title": "Blinded, stratified fixed-power cadence injection-recovery audit of the 692 Breakthrough Listen primaries",
+ "question": "What is the empirical end-to-end recovery efficiency of the Breakthrough Listen GBT L-band narrowband search pipeline (Enriquez et al. 2017) for a continuous, unpolarized, 0 Hz/s barycentric narrowband beacon at 1420.405752 MHz (SSB) across the 692 locked targets? Because 1420.405752 MHz is the Galactic HI rest line, sky noise varies strongly with Galactic latitude and pointing; injections must be shifted to each observation's topocentric frame, stratified by per-pointing measured noise at the HI-line frequency (not the band-wide sefd_jy = 10.0) and EIRP ratio, checked against the [-2.0, 2.0] Hz/s searched drift range and the pipeline's zero-drift veto, and controlled with zero-injection decoy cadences drawn from a post-freeze drand round. Primaries-only fixed_power_eirp becomes verified-eligible once a blinded, signal-class-matched reproduced_archive recovery artifact is promoted; merged background shells remain illustrative_calibration unless off_axis_recovery_verified is explicitly established with validated off-axis (theta > 0) strata.",
+ "hypothesis_id": "frequent_slow_expanders",
+ "competing_hypothesis_id": "rare_fast_expanders",
+ "sky_mask": null,
+ "coordinate_frame": "icrs",
+ "epoch": "J2000.0",
+ "pinned_tables": [],
+ "adql_template": null,
+ "cuts": [
+  {
+   "cut_id": "topocentric_hi_frame_shift",
+   "expression": "Shift the 1420.405752 MHz SSB beacon frequency and 0.0 Hz/s intrinsic drift into each GBT cadence's topocentric frame at observation MJD using the observer's barycentric radial velocity and acceleration; verify the topocentric drift lies inside [-2.0, 2.0] Hz/s and outside the pipeline zero-drift veto window."
+  },
+  {
+   "cut_id": "per_pointing_hi_noise_stratification",
+   "expression": "Measure local RMS noise in the channels around the topocentric HI frequency for each pointing rather than assuming band-wide sefd_jy = 10.0, and assign every primary target to one HI noise tier (quiet_off_plane, moderate_hi, bright_hi_plane) in locked catalog order without mutating data/catalogs/bl_692_targets.csv."
+  },
+  {
+   "cut_id": "eirp_ratio_stratum_recovery",
+   "expression": "Inject synthetic narrowband signals into archival ON/OFF cadences across frozen EIRP/EIRP_min ratio bins using a manifest seeded by a post-freeze drand quicknet round, run the full channelization, drift search, RFI mask, ON/OFF veto and adjudication rules unchanged, and record exact 95% Clopper-Pearson intervals per stratum."
+  },
+  {
+   "cut_id": "zero_injection_decoy_control",
+   "expression": "Include at least 10% zero-injection decoy cadences in the blinded manifest to measure the post-adjudication false-positive rate and its exact 95% Clopper-Pearson interval."
+  }
+ ],
+ "frozen_calibration_floors": [],
+ "recovery_control_rules": {
+  "description": "Every HI noise tier and EIRP-ratio stratum must carry blinded synthetic injections plus zero-injection decoy cadences; at least 300 injections must be executed with >= 50% recovery in the high-SNR plateau stratum (eirp_ratio >= 10) for the audit to qualify as sensitive.",
+  "min_controls_injected": 300,
+  "min_control_recovery_rate": 0.5
+ },
+ "stopping_rules": [
+  {
+   "rule_id": "blinded_freeze_before_injection",
+   "description": "Freeze pipeline rules, RFI masks, ON/OFF veto, zero-drift veto check, and stratum definitions into frozen_state_sha256 with frozen_at_utc strictly earlier than earliest_injection_utc and earlier than the drand round that generates the injection manifest."
+  },
+  {
+   "rule_id": "no_post_hoc_retuning",
+   "description": "No threshold, RFI mask, drift-rate cut, or stratum boundary may be altered after any real archival cadence is inspected or injected; failed recovery or low efficiency is a first-class scientific output."
+  },
+  {
+   "rule_id": "promotion_gate",
+   "description": "Promotion to data/calibrations/bl692_fixed_power_recovery.json requires data_tier='reproduced_archive', a clean 40-hex code_git_sha, file size strictly below 5 MB, valid content_sha256, frozen_at_utc < earliest_injection_utc, exact signal_class_sha256 match, and full offline recomputation of every stratum Clopper-Pearson interval and decoy false-positive statistic."
+  }
+ ],
+ "qualified_null_criteria": {
+  "description": "At least 600 of the 692 locked primaries must have usable cadence coverage assigned to an HI noise tier and at least 550 must yield effective stratified recovery bounds; merged background promotion additionally requires off_axis_recovery_verified=true backed by validated off-axis (theta > 0) recovery strata.",
+  "min_n_unmasked": 600,
+  "min_n_effective": 550
+ },
+ "max_cones": 0,
+ "cadence_recovery_protocol": {
+  "survey_id": "bl_enriquez_2017_692",
+  "n_targets": 692,
+  "pinned_inputs": [
+   {
+    "input_id": "bl_692_targets",
+    "path": "data/catalogs/bl_692_targets.csv",
+    "sha256": "c299d61df3cd5f7eb9f2a28111fbcb1ae0c375a1dc7f219b2e86fdb005716ee2",
+    "data_tier": "published_catalog",
+    "role": "Locked 692 Breakthrough Listen L-band primary target list (immutable)"
+   },
+   {
+    "input_id": "isaacson_2017_dec_sign_flip",
+    "path": "data/adversary_claims/isaacson_2017_dec_sign_flip.yaml",
+    "sha256": "7d976fe57e93ca1f38020529ae7e7f2fe106074576223c914547568b35027e74",
+    "data_tier": "reproduced_archive",
+    "role": "Pinned J2000 pointing overlay correcting the 14 Isaacson (2017) -10 deg sign-flipped primaries in memory"
+   }
+  ],
+  "mark_ids": [
+   "beacon_1e13_w",
+   "beacon_1e15_w",
+   "beacon_1e17_w"
+  ],
+  "signal_class_sha256": "1658ff602dea17dc782cfe09c5fd741cef7dc78a49d39f71c46d4443a1a2a4dc",
+  "rest_frequency_mhz": 1420.405752,
+  "frequency_frame": "ssb",
+  "topocentric_hi_shift_required": true,
+  "hi_noise_stratification_required": true,
+  "hi_noise_tiers": [
+   "quiet_off_plane",
+   "moderate_hi",
+   "bright_hi_plane"
+  ],
+  "eirp_ratio_bins": [
+   [0.0, 1.0],
+   [1.0, 1.6],
+   [1.6, 3.2],
+   [3.2, 10.0],
+   [10.0, 1000000000000.0]
+  ],
+  "channelization_hz": 3.0,
+  "drift_rate_range_hz_s": [-2.0, 2.0],
+  "snr_threshold": 25.0,
+  "rfi_mask_spec": "GBT L-band persistent notch + per-cadence narrowband birdie mask frozen before injection",
+  "on_off_veto": "ABACAD 6-pointing ON/OFF spatial filter (hits in all 3 ON scans, 0 OFF scans)",
+  "zero_drift_veto_checked": true,
+  "zero_drift_veto_hz_s": 0.01,
+  "zero_injection_decoy_fraction": 0.1,
+  "post_freeze_drand_manifest_rule": "Injection cadence assignment, frequency offset jitter, and decoy placement are derived deterministically via SHA-256 from the first drand quicknet round whose timestamp strictly follows frozen_at_utc.",
+  "off_axis_recovery_verified_required_for_merged": true,
+  "output_path": "data/calibrations/bl692_fixed_power_recovery.json",
+  "output_data_tier": "reproduced_archive",
+  "output_max_bytes": 4999999
+ }
+}

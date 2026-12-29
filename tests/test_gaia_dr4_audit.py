@@ -3563,6 +3563,7 @@ def test_the_mission_is_a_fixed_catalog_methods_lane_tier_1_audit(graph):
     assert set(load_missions(ROOT)) == {
         "finite_disk_prior_sensitivity_grid",
         "wise_low_latitude_crowding_boundary",
+        "bl692_fixed_power_recovery_audit",
         JOB,
     }
     detail = MISSION_INVARIANTS[JOB](graph, mission)
@@ -3727,7 +3728,7 @@ def test_cli_validate_queue_list_show_and_claim(tmp_path):
     done = runner.invoke(cli_app, ["validate", "--root", str(ROOT)])
     flat = " ".join(done.output.split())
     assert done.exit_code == 0, done.output
-    assert "gaia_dr4_overlay_promotion" in flat and "54/54" in flat
+    assert "gaia_dr4_overlay_promotion" in flat and "56/56" in flat
 
     shown = runner.invoke(cli_app, ["queue", "show", JOB, "--root", str(ROOT)])
     flat = " ".join(shown.output.split())
@@ -3755,7 +3756,7 @@ def test_cli_validate_queue_list_show_and_claim(tmp_path):
 
     db = tmp_path / "queue.sqlite"
     seeded = runner.invoke(cli_app, ["queue", "seed", "--root", str(ROOT), "--db", str(db)])
-    assert seeded.exit_code == 0 and "(9 jobs total)" in seeded.output, seeded.output
+    assert seeded.exit_code == 0 and "(10 jobs total)" in seeded.output, seeded.output
     listed = runner.invoke(cli_app, ["queue", "list", "--root", str(ROOT), "--db", str(db)])
     flat = " ".join(listed.output.split())
     assert listed.exit_code == 0, listed.output
@@ -3832,8 +3833,12 @@ def test_api_queue_and_board_serve_the_methods_lane_mission(tmp_path):
     }
     assert job["expected_eig_bits"] == 0.0 and job["utility_score"] == 0.0
     assert not any(j["job_id"] == JOB for j in queue["tier0_compute"])
-    # Every Data-Lane job keeps its lane.
-    assert {j["lane"] for j in queue["tier1_archival"] if j["job_id"] != JOB} <= {"data", None}
+    # Every Data-Lane job keeps its lane (only the two Methods-Lane missions carry "methods").
+    methods_jobs = {JOB, "bl692_fixed_power_recovery_audit"}
+    assert {j["lane"] for j in queue["tier1_archival"] if j["job_id"] not in methods_jobs} <= {
+        "data",
+        None,
+    }
 
     refused = client.post(f"/api/queue/{JOB}/run", json={"seed": 1})
     assert refused.status_code == 400
@@ -3848,7 +3853,7 @@ def test_api_queue_and_board_serve_the_methods_lane_mission(tmp_path):
     assert mission["artifact_completion"]["output_sha256"] == PINNED_OVERLAY_SHA256
     assert mission["artifact_evidence"]["decision"]["outcome"] == "qualified_null"
     assert mission["artifact_evidence"]["mirror_verification"]["status"] == "dual_mirror_verified"
-    assert board["counts"]["missions"] == 3 and board["counts"]["jobs"] == 9
+    assert board["counts"]["missions"] == 4 and board["counts"]["jobs"] == 10
     assert board["counts"]["missions_completed_by_artifact"] == 1
     assert board["counts"]["missions_completed"] == (
         board["counts"]["missions_closed_by_ledger"] + 1

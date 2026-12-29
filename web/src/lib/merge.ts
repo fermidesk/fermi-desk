@@ -88,6 +88,12 @@ export function mergePolicyCaption(c: MergeCaptionInput): string {
       "so the merged radio term is illustrative and HELD OUT of the verified headline (ruling v0.2.1-R2)."
     );
   }
+  if (c.radioMode === "fixed_power_eirp") {
+    return (
+      `Adds ${n} off-axis background stars at EIRP_min = 4πd²F_min / B(θ) — under fixed_power_eirp, merged background shells stay ` +
+      "illustrative_calibration and HELD OUT of the verified headline unless off_axis_recovery_verified=true is pinned (ruling v0.4.0b-R2)."
+    );
+  }
   return (
     `Adds ${n} off-axis background stars at EIRP_min = 4πd²F_min / B(θ). Radio is already held out of the verified headline in this mode ` +
     "(illustrative transmitter luminosity function), so the verified headline is unchanged."

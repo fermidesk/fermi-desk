@@ -44,6 +44,8 @@ from fermi_desk.models.expansion import DISK_PROFILES, FINITE_DISK, ExpansionMod
 from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
     BACKGROUND_SUMMARY_PATH,
+    FIXED_POWER_RECOVERY_MAX_BYTES,
+    FIXED_POWER_RECOVERY_PATH,
     GAIA_DR4_MIRRORS,
     GAIA_DR4_OVERLAY_MAX_BYTES,
     GAIA_DR4_OVERLAY_PATH,
@@ -61,6 +63,7 @@ from fermi_desk.schemas import (
     WISE_LARGE_N_MIN_WITHHELD,
     WISE_LARGE_N_PATH,
     BackgroundSummaryFile,
+    FixedPowerRecoveryFile,
     GaiaDr4Bl692OverlayFile,
     GaiaDr4Bl692RehearsalFile,
     Hypothesis,
@@ -2962,6 +2965,240 @@ def _check_gaia_dr4_overlay_promotion(graph: FactorGraph) -> str:
     )
 
 
+# ------------------------------------ Fixed-power stratified recovery (v0.4.0b-prep)
+def seal_fixed_power_recovery(doc: Mapping) -> dict:
+    """Return ``doc`` with ``content_sha256`` recomputed over every other field."""
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    return {**body, "content_sha256": _canonical_sha256(body)}
+
+
+def fixed_power_recovery_bytes(doc: Mapping) -> bytes:
+    """Canonical compact UTF-8 JSON bytes of a fixed-power recovery artifact."""
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class FixedPowerRecoveryResult:
+    """Verified fixed-power stratified injection-recovery artifact and its pure model."""
+
+    survey_id: str
+    path: str
+    file_sha256: str
+    n_bytes: int
+    record: FixedPowerRecoveryFile
+    detail: str
+    recovery_model: radio.RecoveryModel
+
+
+def _parse_utc(ts: str) -> datetime:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+
+def build_recovery_model(
+    rec: FixedPowerRecoveryFile, file_sha256: str | None
+) -> radio.RecoveryModel:
+    """Convert a validated ``FixedPowerRecoveryFile`` into a pure ``radio.RecoveryModel``."""
+    frozen_before = _parse_utc(rec.frozen_at_utc) < _parse_utc(rec.earliest_injection_utc)
+    bins = tuple(
+        radio.StratifiedRecoveryBin(
+            stratum_id=s.stratum_id,
+            hi_noise_tier=s.hi_noise_tier,
+            eirp_ratio_bin_lo=s.eirp_ratio_bin_lo,
+            eirp_ratio_bin_hi=s.eirp_ratio_bin_hi,
+            lo=s.clopper_pearson_95_lo,
+            point=s.recovery_point,
+            hi=s.clopper_pearson_95_hi,
+            off_axis_theta_arcmin_range=s.off_axis_theta_arcmin_range,
+        )
+        for s in rec.strata
+    )
+    return radio.stratified_injection_recovery(
+        data_tier=rec.data_tier,
+        source_sha256=file_sha256,
+        signal_class_sha256=rec.signal_class_sha256,
+        frozen_before_injections=frozen_before,
+        strata=bins,
+        target_stratum=tuple(rec.target_stratum),
+        off_axis_recovery_verified=rec.off_axis_recovery_verified,
+    )
+
+
+def verify_fixed_power_recovery(
+    doc: Mapping,
+    rec: FixedPowerRecoveryFile,
+    survey: Survey,
+    *,
+    require_reproduced_archive: bool = True,
+) -> str:
+    """Re-verify a fixed-power recovery artifact completely offline.
+
+    Checks survey/catalog binding, content_sha256, blinding order (for promoted runs),
+    per-stratum recovery rates and exact 95% Clopper-Pearson intervals, decoy false-positive
+    statistics, and ``len(target_stratum) == survey.n_targets``.
+    """
+    if rec.survey_id != survey.id:
+        raise ProvenanceError(
+            f"fixed-power recovery survey_id {rec.survey_id!r} != survey {survey.id!r}"
+        )
+    if survey.catalog_sha256 is not None and rec.catalog_sha256 != survey.catalog_sha256:
+        raise ProvenanceError(
+            f"fixed-power recovery catalog_sha256 {rec.catalog_sha256[:16]}... != "
+            f"survey catalog_sha256 {survey.catalog_sha256[:16]}..."
+        )
+    if len(rec.target_stratum) != survey.n_targets:
+        raise SchemaValidationError(
+            f"fixed-power recovery target_stratum length {len(rec.target_stratum)} != "
+            f"survey.n_targets {survey.n_targets}"
+        )
+    if require_reproduced_archive and rec.data_tier != "reproduced_archive":
+        raise ProvenanceError(
+            f"fixed-power recovery data_tier {rec.data_tier!r} cannot be pinned "
+            "(only a promoted reproduced_archive artifact)"
+        )
+    if _parse_utc(rec.frozen_at_utc) >= _parse_utc(rec.earliest_injection_utc) and (
+        require_reproduced_archive or rec.data_tier == "reproduced_archive"
+    ):
+        raise LeakageError(
+            f"unblinded fixed-power recovery: frozen_at_utc ({rec.frozen_at_utc}) >= "
+            f"earliest_injection_utc ({rec.earliest_injection_utc})"
+        )
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    if _canonical_sha256(body) != rec.content_sha256:
+        raise ProvenanceError("fixed-power recovery content_sha256 mismatch")
+
+    total_inj = 0
+    total_rec = 0
+    for s in rec.strata:
+        expected_pt = s.n_recovered / s.n_injected
+        if abs(s.recovery_point - expected_pt) > 1e-9:
+            raise ProvenanceError(
+                f"stratum {s.stratum_id!r}: recovery_point {s.recovery_point} != "
+                f"n_recovered/n_injected ({expected_pt})"
+            )
+        cp_lo, cp_hi = hephaistos.clopper_pearson(s.n_recovered, s.n_injected, cl=0.95)
+        if (
+            abs(s.clopper_pearson_95_lo - cp_lo) > 1e-9
+            or abs(s.clopper_pearson_95_hi - cp_hi) > 1e-9
+        ):
+            raise ProvenanceError(
+                f"stratum {s.stratum_id!r}: Clopper-Pearson 95% interval "
+                f"({s.clopper_pearson_95_lo}, {s.clopper_pearson_95_hi}) != "
+                f"recomputed ({cp_lo}, {cp_hi})"
+            )
+        total_inj += s.n_injected
+        total_rec += s.n_recovered
+
+    dec = rec.zero_injection_decoys
+    if dec.n_decoys == 0:
+        exp_fpr = 0.0
+        exp_cp = (0.0, 1.0)
+    else:
+        exp_fpr = dec.n_false_positives / dec.n_decoys
+        exp_cp = hephaistos.clopper_pearson(dec.n_false_positives, dec.n_decoys, cl=0.95)
+    if abs(dec.false_positive_rate - exp_fpr) > 1e-9:
+        raise ProvenanceError(
+            f"zero_injection_decoys.false_positive_rate {dec.false_positive_rate} != {exp_fpr}"
+        )
+    if (
+        abs(dec.clopper_pearson_95[0] - exp_cp[0]) > 1e-9
+        or abs(dec.clopper_pearson_95[1] - exp_cp[1]) > 1e-9
+    ):
+        raise ProvenanceError(
+            f"zero_injection_decoys.clopper_pearson_95 {dec.clopper_pearson_95} != "
+            f"recomputed {exp_cp}"
+        )
+    off_axis = "off_axis_verified" if rec.off_axis_recovery_verified else "primaries_only"
+    return (
+        f"{len(rec.strata)} strata ({total_rec}/{total_inj} recovered, Clopper-Pearson 95% "
+        f"recomputed), decoys {dec.n_false_positives}/{dec.n_decoys}, "
+        f"targets {len(rec.target_stratum)}, {off_axis}, frozen {rec.frozen_at_utc} "
+        f"before {rec.earliest_injection_utc}"
+    )
+
+
+def load_fixed_power_recovery_file(
+    path: Path,
+    survey: Survey,
+    *,
+    expected_sha256: str | None = None,
+    require_reproduced_archive: bool = False,
+) -> FixedPowerRecoveryResult:
+    """Load and offline-verify a fixed-power recovery JSON file from disk."""
+    if not path.is_file():
+        raise ProvenanceError(f"fixed-power recovery artifact {path} does not exist")
+    raw = path.read_bytes()
+    if len(raw) >= FIXED_POWER_RECOVERY_MAX_BYTES:
+        raise ProvenanceError(
+            f"{path}: {len(raw)} bytes is not strictly below {FIXED_POWER_RECOVERY_MAX_BYTES}"
+        )
+    sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and sha != expected_sha256:
+        raise ProvenanceError(f"{path}: sha256 {sha} != pinned {expected_sha256}")
+    doc = json.loads(raw)
+    rec = FixedPowerRecoveryFile.model_validate(doc)
+    detail = verify_fixed_power_recovery(
+        doc, rec, survey, require_reproduced_archive=require_reproduced_archive
+    )
+    model = build_recovery_model(rec, sha)
+    return FixedPowerRecoveryResult(
+        survey_id=survey.id,
+        path=path.as_posix(),
+        file_sha256=sha,
+        n_bytes=len(raw),
+        record=rec,
+        detail=detail,
+        recovery_model=model,
+    )
+
+
+def load_fixed_power_recovery(survey: Survey, root: Path) -> FixedPowerRecoveryResult | None:
+    """Load and fully verify a radio survey's pinned fixed-power recovery artifact (or None)."""
+    if survey.fixed_power_recovery_path is None:
+        return None
+    path = root / survey.fixed_power_recovery_path
+    res = load_fixed_power_recovery_file(
+        path,
+        survey,
+        expected_sha256=survey.fixed_power_recovery_sha256,
+        require_reproduced_archive=True,
+    )
+    return FixedPowerRecoveryResult(
+        survey_id=res.survey_id,
+        path=survey.fixed_power_recovery_path,
+        file_sha256=res.file_sha256,
+        n_bytes=res.n_bytes,
+        record=res.record,
+        detail=res.detail,
+        recovery_model=res.recovery_model,
+    )
+
+
+def _check_fixed_power_recovery_promotion(graph: FactorGraph) -> str:
+    """The BL-692 fixed-power recovery artifact must be absent, or pinned and re-verified."""
+    pinned = [s for s in graph.surveys.values() if s.fixed_power_recovery_path is not None]
+    present = (graph.root / FIXED_POWER_RECOVERY_PATH).is_file()
+    if present and FIXED_POWER_RECOVERY_PATH not in {s.fixed_power_recovery_path for s in pinned}:
+        raise ProvenanceError(
+            f"{FIXED_POWER_RECOVERY_PATH} exists but no survey pins its SHA-256 "
+            "(fixed_power_recovery_path / fixed_power_recovery_sha256 in data/surveys/)"
+        )
+    if not pinned:
+        return (
+            "unpinned; fixed_power_eirp uses ideal_radiometer [illustrative_calibration] "
+            "(scripts/run_bl692_recovery_audit.py --dry-run to rehearse offline; once pinned, "
+            "SHA-256, blinding order, Clopper-Pearson intervals and decoy stats are enforced)"
+        )
+    rows = []
+    for s in pinned:
+        res = load_fixed_power_recovery(s, graph.root)
+        assert res is not None
+        rows.append(
+            f"{s.id} -> {res.path}: sha256 {res.file_sha256[:16]}..., {res.n_bytes:,} bytes, "
+            f"{res.record.data_tier}, git {res.record.code_git_sha[:12]}; {res.detail}"
+        )
+    return "pinned by " + "; ".join(rows)
+
+
 # --------------------------------------------------------------------- validation
 @dataclass(frozen=True)
 class CheckResult:
@@ -3282,6 +3519,10 @@ def run_validation(root: Path | None = None, only: set[str] | None = None) -> li
     record("unwise_gate_promotion", lambda: _check_unwise_gate_promotion(graph))
     record("large_n_wise_promotion", lambda: _check_large_n_promotion(graph))
     record("gaia_dr4_overlay_promotion", lambda: _check_gaia_dr4_overlay_promotion(graph))
+    record(
+        "fixed_power_recovery_promotion",
+        lambda: _check_fixed_power_recovery_promotion(graph),
+    )
     for s in graph.surveys.values():
         if s.background_summary_path is not None:
 

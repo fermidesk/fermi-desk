@@ -89,6 +89,11 @@ describe("dynamic merge-policy caption", () => {
     expect(c).toContain("verified headline is unchanged");
     expect(c).not.toContain("v0.2.1-R2");
   });
+  it("flags ruling v0.4.0b-R2 for fixed_power_eirp with merged background", () => {
+    const c = mergePolicyCaption({ ...base, policy: "union_targets_by_pointing", radioMode: "fixed_power_eirp" });
+    expect(c).toContain("off_axis_recovery_verified=true");
+    expect(c).toContain("v0.4.0b-R2");
+  });
   it("changes with every option and never invents a star count", () => {
     const captions = new Set(
       MERGE_POLICY_OPTIONS.flatMap((policy) =>

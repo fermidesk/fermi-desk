@@ -33,7 +33,12 @@ from fermi_desk.inference.ir_drilldown import LEGACY, MEASURED, registration_flo
 from fermi_desk.intake import mission_math
 from fermi_desk.models import hephaistos, radio
 from fermi_desk.models.expansion import C_KPC_PER_GYR
-from fermi_desk.registry import FactorGraph, load_gaia_dr4_overlay, load_large_n
+from fermi_desk.registry import (
+    FactorGraph,
+    load_fixed_power_recovery,
+    load_gaia_dr4_overlay,
+    load_large_n,
+)
 from fermi_desk.schemas import ParameterRegistry
 
 LOCAL_VALIDITY_KPC = 8.0
@@ -206,6 +211,7 @@ def run_hephaistos_blend_recovery_grid(graph: FactorGraph, p: Mapping, seed: int
 PRIOR_GRID_JOB_ID = "finite_disk_prior_sensitivity_grid"
 CROWDING_JOB_ID = "wise_low_latitude_crowding_boundary"
 GAIA_DR4_AUDIT_JOB_ID = "gaia_dr4_bl692_astrometric_audit"
+FIXED_POWER_RECOVERY_JOB_ID = "bl692_fixed_power_recovery_audit"
 
 
 def graph_with_lookback_prior(graph: FactorGraph, bounds_gyr: tuple[float, float]) -> FactorGraph:
@@ -764,10 +770,28 @@ def gaia_dr4_audit_evidence(graph: FactorGraph) -> dict | None:
     return None if summary is None else gaia_dr4_summary.queue_evidence(summary)
 
 
+def fixed_power_recovery_completion(graph: FactorGraph) -> dict | None:
+    """Verified completion record of the BL-692 fixed-power recovery audit, or None."""
+    sv = graph.surveys.get("bl_enriquez_2017_692")
+    if sv is None:
+        return None
+    res = load_fixed_power_recovery(sv, graph.root)
+    if res is None:
+        return None
+    return {
+        "output_sha256": res.file_sha256,
+        "output_path": res.path,
+        "code_git_sha": res.record.code_git_sha,
+        "completed_at": res.record.earliest_injection_utc,
+        "rng_seed": None,
+    }
+
+
 ARCHIVAL_COMPLETIONS: dict[str, Callable[[FactorGraph], dict | None]] = {
     BACKGROUND_JOB_ID: background_extension_completion,
     CONTROL_FIELDS_JOB_ID: control_fields_completion,
     GAIA_DR4_AUDIT_JOB_ID: gaia_dr4_audit_completion,
+    FIXED_POWER_RECOVERY_JOB_ID: fixed_power_recovery_completion,
 }
 # Realized evidence of a fixed-catalog mission completed by its pinned artifact (no ledger
 # record closes such a mission): shown on its queue row and on its board mission card.
@@ -823,8 +847,33 @@ def eig_astrometric_audit(graph: FactorGraph, p: Mapping) -> eig.EIGResult:
     )
 
 
+def eig_fixed_power_recovery(graph: FactorGraph, p: Mapping) -> eig.EIGResult:
+    """No fabricated sky-photon bits are claimed before empirical recovery is measured.
+
+    The audit calibrates pipeline recovery efficiency across HI-line noise and EIRP-ratio
+    strata so fixed_power_eirp can qualify for verified_channels_only under ruling v0.2.3-R7;
+    no prior over transmitter powers is registered.
+    """
+    return eig.EIGResult(
+        bits=0.0,
+        prior={"type": "none"},
+        basis=(
+            "Blinded cadence injection-recovery calibration of the 692 Breakthrough Listen "
+            "primaries (v0.4.0b): no prior over transmitter powers is registered, so 0 bits "
+            "are claimed by construction; the audit's value is validating pipeline recovery "
+            "for verified fixed-power radio bounds"
+        ),
+        details={
+            "n_targets": int(p["n_targets"]),
+            "survey": p["survey"],
+            "marks": list(p.get("marks", ())),
+        },
+    )
+
+
 ARCHIVAL_EIG: dict[str, Callable[[FactorGraph, Mapping], eig.EIGResult]] = {
     GAIA_DR4_AUDIT_JOB_ID: eig_astrometric_audit,
+    FIXED_POWER_RECOVERY_JOB_ID: eig_fixed_power_recovery,
     "wlodarczyk_sroka_288k_background_extension": eig_background_extension,
     "wise_independent_control_fields": eig_control_fields,
     # v0.3 Mission 2 measures the same screen's false-positive count on low-latitude

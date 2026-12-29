@@ -54,6 +54,7 @@ from fermi_desk.registry import (
     TargetTable,
     check_mark_survey_eligibility,
     load_background_summary,
+    load_fixed_power_recovery,
     load_gaia_dr4_distances,
     load_targets,
     resolve_pointing_groups,
@@ -104,12 +105,19 @@ BACKGROUND_REACH_CHUNK = 512
 FLAT_BACKGROUND_INPUT = "flat_probability_on_merged_background_field"
 UNVALIDATED_FIXED_POWER_INPUT = "unvalidated_fixed_power_recovery"
 FIXED_POWER_MERGED_BG_INPUT = "fixed_power_merged_background_unvalidated"
+FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT = "fixed_power_signal_class_mismatch"
+FIXED_POWER_UNBLINDED_INPUT = "fixed_power_recovery_unblinded"
+FIXED_POWER_NON_ARCHIVE_INPUT = "fixed_power_recovery_non_archive"
 # Planning rulings behind an illustrative input. A note gains a `rulings` key only when one
 # of its inputs is listed here, so notes of earlier releases keep their exact shape (and
 # every single-survey results_sha256 is unchanged).
 ILLUSTRATIVE_INPUT_RULINGS = {
     FLAT_BACKGROUND_INPUT: "v0.2.1-R2",
     UNVALIDATED_FIXED_POWER_INPUT: "v0.2.3-R7",
+    FIXED_POWER_MERGED_BG_INPUT: "v0.4.0b-R2",
+    FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT: "v0.2.3-R7",
+    FIXED_POWER_UNBLINDED_INPUT: "v0.2.3-R7",
+    FIXED_POWER_NON_ARCHIVE_INPUT: "v0.2.3-R7",
 }
 # Why each illustrative input is illustrative (surfaced as headline_exclusion_notes).
 ILLUSTRATIVE_INPUT_REASONS = {
@@ -136,7 +144,21 @@ ILLUSTRATIVE_INPUT_REASONS = {
     ),
     FIXED_POWER_MERGED_BG_INPUT: (
         "fixed_power_eirp mode with union_targets_by_pointing: merged background shells "
-        "remain illustrative until blinded off-axis recovery is validated in v0.4.0b"
+        "remain illustrative_calibration unless the pinned recovery artifact explicitly "
+        "declares off_axis_recovery_verified=true with validated off-axis (theta > 0) strata"
+    ),
+    FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT: (
+        "fixed_power_eirp recovery artifact signal_class_sha256 does not match the active "
+        "RadioSignalMark; downgraded to illustrative_calibration and held out of verified headline"
+    ),
+    FIXED_POWER_UNBLINDED_INPUT: (
+        "fixed_power_eirp recovery artifact was not frozen strictly before earliest_injection_utc "
+        "(unblinded); downgraded to illustrative_calibration and held out of verified headline"
+    ),
+    FIXED_POWER_NON_ARCHIVE_INPUT: (
+        "fixed_power_eirp stratified recovery carries a non-archive data tier "
+        "(synthetic_proxy or illustrative_calibration); held out of verified headline until a "
+        "blinded reproduced_archive artifact is pinned"
     ),
     "transmitter_eirp_luminosity_function": (
         "distance_scaled_eirp mode: the log-normal transmitter EIRP luminosity function "
@@ -204,6 +226,9 @@ class RunConfig:
     # Hypothesis-owned RadioSignalMark id; required iff radio_mode == "fixed_power_eirp"
     # and "radio" is in channels. Never combined across marks in one run.
     radio_mark_id: str | None = None
+    # v0.4.0b-prep: optional pure RecoveryModel override (used by offline tests / callers
+    # exercising stratified recovery without modifying locked survey YAMLs).
+    recovery_model_override: radio.RecoveryModel | None = None
 
     def __post_init__(self) -> None:
         if self.geometry not in GEOMETRY_MODES:
@@ -528,7 +553,15 @@ def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
                 f"{sorted(graph.radio_marks)}"
             )
         check_mark_survey_eligibility(radio_mark, by_channel["radio"])
-        recovery_model = radio.ideal_radiometer_recovery(radio_mark.signal_class_sha256)
+        if cfg.recovery_model_override is not None:
+            recovery_model = cfg.recovery_model_override
+        else:
+            pinned_recovery = load_fixed_power_recovery(by_channel["radio"], graph.root)
+            recovery_model = (
+                pinned_recovery.recovery_model
+                if pinned_recovery is not None
+                else radio.ideal_radiometer_recovery(radio_mark.signal_class_sha256)
+            )
         dr4 = load_gaia_dr4_distances(by_channel["radio"], targets, graph.root)
         if dr4 is not None:
             dr4_distances_pc, dr4_overlay_sha256 = dr4
@@ -895,10 +928,22 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
             radio_tiers.append("illustrative_calibration")  # transmitter luminosity function
             radio_illustrative.append("transmitter_eirp_luminosity_function")
         if is_fixed_power:
-            assert ctx.recovery_model is not None
-            radio_tiers.append(ctx.recovery_model.data_tier)
-            if not ctx.recovery_model.is_verified_eligible:
+            assert ctx.recovery_model is not None and ctx.radio_mark is not None
+            rec_m = ctx.recovery_model
+            radio_tiers.append(rec_m.data_tier)
+            if rec_m.kind == "ideal_radiometer":
                 radio_illustrative.append(UNVALIDATED_FIXED_POWER_INPUT)
+            else:
+                if not rec_m.matches_signal_class(ctx.radio_mark.signal_class_sha256):
+                    radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT)
+                if rec_m.data_tier != "reproduced_archive":
+                    if rec_m.data_tier not in ILLUSTRATIVE_TIERS:
+                        radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_NON_ARCHIVE_INPUT)
+                if not rec_m.frozen_before_injections:
+                    radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_UNBLINDED_INPUT)
         out["radio"] = {
             "survey_id": sv.id,
             "radio_mode": cfg.radio_mode,
@@ -987,10 +1032,15 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
                 radio_tiers.append("illustrative_calibration")
                 radio_illustrative.append(FLAT_BACKGROUND_INPUT)
             elif is_fixed_power:
-                # Decision 4 (v0.4.0a): merged background under fixed power stays illustrative
-                # until blinded off-axis recovery is validated in v0.4.0b.
-                radio_tiers.append("illustrative_calibration")
-                radio_illustrative.append(FIXED_POWER_MERGED_BG_INPUT)
+                # Ruling v0.4.0b-R2: merged background shells remain illustrative unless
+                # the recovery artifact explicitly verifies off-axis (theta > 0) strata.
+                assert ctx.recovery_model is not None and ctx.radio_mark is not None
+                if not (
+                    ctx.recovery_model.is_merged_verified_eligible
+                    and ctx.recovery_model.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+                ):
+                    radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_MERGED_BG_INPUT)
 
         radio_claim_dict: dict | None = None
         if is_fixed_power:
@@ -1011,7 +1061,14 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
                 valid = np.isfinite(ctx.dr4_distances_pc)
                 if np.any(valid):
                     eirp_dr4 = radio.min_detectable_eirp(ctx.dr4_distances_pc[valid] * u.pc, f_min)
-                    eff_dr4 = ctx.recovery_model.efficiency(beacon_eirp, eirp_dr4)
+                    dr4_stratum = (
+                        [ctx.recovery_model.target_stratum[i] for i in np.flatnonzero(valid)]
+                        if ctx.recovery_model.target_stratum
+                        else None
+                    )
+                    eff_dr4 = ctx.recovery_model.efficiency(
+                        beacon_eirp, eirp_dr4, stratum=dr4_stratum
+                    )
                     p_dr4_lo = p_radio * eff_dr4.lo
                     dr4_l = p_dr4_lo * q_lo[valid]
                     widened = dr4_l < l_prim[valid]
@@ -1933,15 +1990,27 @@ def _data_tiers(ctx: RunContext) -> list[str]:
     if "radio" in ctx.surveys and ctx.config.radio_mode == "distance_scaled_eirp":
         tiers.add("illustrative_calibration")  # transmitter luminosity function
     if "radio" in ctx.surveys and ctx.config.radio_mode == "fixed_power_eirp":
-        assert ctx.recovery_model is not None
+        assert ctx.recovery_model is not None and ctx.radio_mark is not None
         tiers.add(ctx.recovery_model.data_tier)
-    if ctx.background is not None:
-        tiers.add(ctx.background.data_tier)
-        if "radio" in ctx.surveys and ctx.config.radio_mode in (
-            "flat_probability",
-            "fixed_power_eirp",
+        if (
+            not (
+                ctx.recovery_model.is_verified_eligible
+                and ctx.recovery_model.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+            )
+            and ctx.recovery_model.data_tier not in ILLUSTRATIVE_TIERS
         ):
             tiers.add("illustrative_calibration")
+    if ctx.background is not None:
+        tiers.add(ctx.background.data_tier)
+        if "radio" in ctx.surveys and ctx.config.radio_mode == "flat_probability":
+            tiers.add("illustrative_calibration")
+        elif "radio" in ctx.surveys and ctx.config.radio_mode == "fixed_power_eirp":
+            assert ctx.recovery_model is not None and ctx.radio_mark is not None
+            if not (
+                ctx.recovery_model.is_merged_verified_eligible
+                and ctx.recovery_model.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+            ):
+                tiers.add("illustrative_calibration")
     return sorted(tiers)
 
 
@@ -2051,6 +2120,10 @@ def run_comparison(
     ctx, results = score_hypotheses(graph, cfg, hypothesis_ids)
     git_sha, git_head = git_state(graph.root)
     cfg_dict = asdict(cfg)
+    if cfg.recovery_model_override is None:
+        cfg_dict.pop("recovery_model_override", None)
+    else:
+        cfg_dict["recovery_model_override"] = cfg.recovery_model_override.as_dict()
     created = datetime.now(UTC)
     digest = hashlib.sha256(json.dumps(cfg_dict, sort_keys=True).encode()).hexdigest()[:10]
     extra: dict = {}

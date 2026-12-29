@@ -412,14 +412,15 @@ def test_image_protocol_needs_a_measured_floor_and_consistent_caps():
 
 # ====================================================================== registry
 def test_registry_loads_both_pilot_missions_with_their_file_digests(missions):
-    # v0.3.0e-prep: + Pilot Mission 3, the only Methods-Lane mission. The two Data-Lane
-    # missions are pinned exactly as before.
+    # v0.3.0e-prep: + Pilot Mission 3 (Gaia DR4 audit). v0.4.0b-prep: + BL-692 fixed-power
+    # recovery audit (both Methods Lane). The two Data-Lane missions are pinned as before.
     gaia_audit = "gaia_dr4_bl692_astrometric_audit"
-    assert sorted(missions) == [PRIOR_GRID_JOB, gaia_audit, CROWDING_JOB]
+    fp_audit = "bl692_fixed_power_recovery_audit"
+    assert sorted(missions) == [fp_audit, PRIOR_GRID_JOB, gaia_audit, CROWDING_JOB]
     for job_id, mission in missions.items():
         raw = (ROOT / "data" / "missions" / job_id / "spec.json").read_bytes()
         assert mission.spec_bytes == raw and mission.spec_sha256 == sha256_hex(raw)
-        assert mission.lane == ("methods" if job_id == gaia_audit else "data")
+        assert mission.lane == ("methods" if job_id in (gaia_audit, fp_audit) else "data")
         assert mission.spec.job_id == job_id
         assert raw.endswith(b"\n") and b"\r" not in raw and raw.isascii()
         names = sorted(p.name for p in (ROOT / "data" / "missions" / job_id).iterdir())
@@ -838,7 +839,9 @@ def test_validate_covers_citation_missions_and_ledger():
     ):
         assert rows[name].ok, rows[name].detail
     assert "Zenodo Concept DOI 10.5281/zenodo.25074921" in rows["citation:CITATION.cff"].detail
-    assert len(rows) == 54  # v0.4.0a: + unit:beacon_eirp_w and 3 radio_mark:* checks
+    assert (
+        len(rows) == 56
+    )  # v0.4.0b-prep: + fixed_power_recovery_promotion & mission:bl692_fixed_power_recovery_audit
     assert "82-cone canonical pool" in rows[f"mission:{CROWDING_JOB}"].detail
     assert (
         "assignment witnessed (round 34385204, 6 cones re-drawn, sha256 dd24bcef9d537db5...)"

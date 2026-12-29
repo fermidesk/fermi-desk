@@ -184,8 +184,8 @@ def test_recovery_model_ideal_radiometer_and_deferred_stratified(graph):
     with pytest.raises(UnitValidationError):
         rec.efficiency(1.0e15 * u.W, np.array([1.0e13]))  # type: ignore[arg-type]
 
-    # Stratified injection recovery is explicitly deferred to v0.4.0b.
-    with pytest.raises(NotImplementedError, match=r"v0\.4\.0b"):
+    # Stratified injection recovery fails closed when no strata are supplied.
+    with pytest.raises(ValueError, match="StratifiedRecoveryBin"):
         radio.RecoveryModel(
             kind="stratified_injection_recovery",
             data_tier="reproduced_archive",
@@ -639,3 +639,322 @@ def test_mwa_negative_distance_fixture_rejected_before_squaring(graph, tmp_path)
     # 3. Also guard the ExpansionModel boundary against invalid geometry inputs.
     m = ExpansionModel("thin_disk_2d", rate(4.0), frac(0.005), 1e-3 * u.Gyr)
     assert m.earth_reach_probability() > 0.0
+
+
+# ============================================= v0.4.0b-prep stratified recovery & mission tests
+def _load_recovery_script():
+    import importlib.util
+    import sys
+
+    name = "run_bl692_recovery_audit_mod"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = ROOT / "scripts" / "run_bl692_recovery_audit.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_stratified_recovery_doc(
+    graph,
+    *,
+    data_tier: str = "reproduced_archive",
+    code_git_sha: str = "b9ed3be1234567890abcdef1234567890abcdef0",
+    frozen_at_utc: str = "2026-12-29T00:00:00Z",
+    earliest_injection_utc: str = "2026-12-29T01:00:00Z",
+    signal_class_sha256: str | None = None,
+    off_axis_recovery_verified: bool = False,
+) -> dict:
+    """Build a valid, sealed FixedPowerRecoveryFile dict for offline testing."""
+    from fermi_desk.registry import seal_fixed_power_recovery
+
+    audit_script = _load_recovery_script()
+    sv = graph.surveys["bl_enriquez_2017_692"]
+    mark = graph.radio_marks["beacon_1e15_w"]
+    sc_sha = signal_class_sha256 or mark.signal_class_sha256
+    doc = audit_script.build_dry_run_artifact(
+        ROOT, seed=42, off_axis_recovery_verified=off_axis_recovery_verified
+    )
+    doc["data_tier"] = data_tier
+    doc["code_git_sha"] = code_git_sha
+    doc["frozen_at_utc"] = frozen_at_utc
+    doc["earliest_injection_utc"] = earliest_injection_utc
+    doc["signal_class_sha256"] = sc_sha
+    doc["catalog_sha256"] = sv.catalog_sha256
+    return seal_fixed_power_recovery(doc)
+
+
+def test_survey_drift_rate_range_pinned_and_enforced_from_disk(graph):
+    """v0.4.0b-R3: bl_enriquez_2017_692 pins drift_rate_range_hz_s: [-2.0, 2.0]."""
+    sv = graph.surveys["bl_enriquez_2017_692"]
+    assert sv.radio_sensitivity is not None
+    assert sv.radio_sensitivity.drift_rate_range_hz_s == (-2.0, 2.0)
+
+    for mid in MARKS:
+        check_mark_survey_eligibility(graph.radio_marks[mid], sv)
+
+    bad_drift = graph.radio_marks["beacon_1e15_w"].model_copy(update={"intrinsic_drift_hz_s": 2.5})
+    with pytest.raises(SchemaValidationError, match="intrinsic_drift_hz_s"):
+        check_mark_survey_eligibility(bad_drift, sv)
+
+
+def test_stratified_recovery_kernel_lookup_bounds_and_fail_closed(graph):
+    """Pure stratified_injection_recovery kernel handles ratio bins, eirp<=0, and missing strata."""
+    from fermi_desk.registry import build_recovery_model
+    from fermi_desk.schemas import FixedPowerRecoveryFile
+
+    doc = _make_stratified_recovery_doc(graph)
+    rec_file = FixedPowerRecoveryFile.model_validate(doc)
+    model = build_recovery_model(rec_file, file_sha256="c" * 64)
+
+    assert model.kind == "stratified_injection_recovery"
+    assert model.data_tier == "reproduced_archive"
+    assert model.is_verified_eligible is True
+    assert model.is_merged_verified_eligible is False
+
+    eirp_min = np.full(692, 1.0e13) * u.W
+    eff = model.efficiency(1.0e15 * u.W, eirp_min)
+    assert eff.lo.shape == (692,)
+    assert (
+        np.all(np.isfinite(eff.lo))
+        and np.all(np.isfinite(eff.point))
+        and np.all(np.isfinite(eff.hi))
+    )
+    assert np.all((eff.lo >= 0.0) & (eff.lo <= eff.point) & (eff.point <= eff.hi) & (eff.hi <= 1.0))
+    # Ratio = 100 -> high-SNR plateau stratum has high recovery (> 0.5).
+    assert float(np.min(eff.point)) > 0.5
+
+    # Zero or negative beacon EIRP returns exact (0, 0, 0).
+    eff_zero = model.efficiency(0.0 * u.W, eirp_min)
+    assert (
+        np.all(eff_zero.lo == 0.0) and np.all(eff_zero.point == 0.0) and np.all(eff_zero.hi == 0.0)
+    )
+
+    # Mismatched target_stratum length fails closed.
+    with pytest.raises(ValueError, match="stratum"):
+        model.efficiency(1.0e15 * u.W, np.array([1.0e13, 2.0e13]) * u.W)
+
+    # Unknown hi_noise_tier fails closed.
+    with pytest.raises(ValueError, match="Missing recovery stratum"):
+        model.efficiency(
+            1.0e15 * u.W,
+            np.array([1.0e13]) * u.W,
+            stratum=("nonexistent_tier",),
+        )
+
+
+def test_fixed_power_recovery_schema_blinding_and_offline_rederivation(graph, tmp_path):
+    """Offline loader enforces SHA-256, Clopper-Pearson recomputation, and strict blinding."""
+    from fermi_desk.errors import LeakageError
+    from fermi_desk.registry import (
+        fixed_power_recovery_bytes,
+        load_fixed_power_recovery_file,
+        seal_fixed_power_recovery,
+    )
+    from fermi_desk.schemas import FixedPowerRecoveryFile
+
+    sv = graph.surveys["bl_enriquez_2017_692"]
+
+    # 1. Valid blinded reproduced_archive artifact loads & recomputes cleanly.
+    doc = _make_stratified_recovery_doc(graph, data_tier="reproduced_archive")
+    path = tmp_path / "rec_ok.json"
+    path.write_bytes(fixed_power_recovery_bytes(doc))
+    res = load_fixed_power_recovery_file(path, survey=sv, expected_sha256=sha256_file(path))
+    assert res.record.data_tier == "reproduced_archive"
+    assert "Clopper-Pearson 95% recomputed" in res.detail
+
+    # 2. Unblinded timestamps (frozen_at_utc >= earliest_injection_utc) raise LeakageError.
+    for bad_frozen, bad_inj in (
+        ("2026-12-29T01:00:00Z", "2026-12-29T01:00:00Z"),
+        ("2026-12-29T02:00:00Z", "2026-12-29T01:00:00Z"),
+    ):
+        unblinded = _make_stratified_recovery_doc(
+            graph,
+            data_tier="reproduced_archive",
+            frozen_at_utc=bad_frozen,
+            earliest_injection_utc=bad_inj,
+        )
+        with pytest.raises(LeakageError, match="frozen_at_utc"):
+            FixedPowerRecoveryFile.model_validate(unblinded)
+
+    # 3. Tampered Clopper-Pearson bound is caught by offline re-derivation.
+    from fermi_desk.errors import ProvenanceError
+
+    tampered = json.loads(json.dumps(doc))
+    tampered["strata"][0]["clopper_pearson_95_hi"] = 0.999999
+    tampered = seal_fixed_power_recovery(tampered)
+    bad_path = tmp_path / "rec_tampered.json"
+    bad_path.write_bytes(fixed_power_recovery_bytes(tampered))
+    with pytest.raises(ProvenanceError, match="Clopper-Pearson"):
+        load_fixed_power_recovery_file(bad_path, survey=sv)
+
+    # 4. off_axis_recovery_verified=True without off-axis (theta > 0) strata is refused.
+    bad_off = json.loads(json.dumps(doc))
+    bad_off["off_axis_recovery_verified"] = True
+    bad_off = seal_fixed_power_recovery(bad_off)
+    with pytest.raises(ProvenanceError, match="off_axis_recovery_verified"):
+        FixedPowerRecoveryFile.model_validate(bad_off)
+
+
+def test_stratified_recovery_tier_gating_primaries_and_merged_background(graph):
+    """Verify exact v0.4.0b promotion & downgrade rules for primaries-only vs merged background."""
+    from fermi_desk.registry import build_recovery_model
+    from fermi_desk.schemas import FixedPowerRecoveryFile
+
+    def _run(model: radio.RecoveryModel, merge_policy: str = "reject_duplicate_pointing_group"):
+        cfg = RunConfig(
+            geometry="thin_disk_2d",
+            radio_mode="fixed_power_eirp",
+            radio_mark_id="beacon_1e15_w",
+            pointing_merge_policy=merge_policy,
+            seed=42,
+            n_mc=60,
+            channels=("radio",),
+            headline_pair=PAIR,
+            recovery_model_override=model,
+        )
+        return run_comparison(graph, cfg, list(PAIR))
+
+    # 1. synthetic_proxy stratified recovery stays held out of verified_channels_only headline.
+    syn_doc = _make_stratified_recovery_doc(
+        graph, data_tier="synthetic_proxy", code_git_sha="dirty"
+    )
+    syn_model = build_recovery_model(FixedPowerRecoveryFile.model_validate(syn_doc), "a" * 64)
+    rec_syn = _run(syn_model)
+    hl_syn = rec_syn["results"]["headline"]["headline"]
+    assert "radio" in hl_syn["excluded_illustrative_channels"]
+    assert any(n["channel"] == "radio" for n in hl_syn["headline_exclusion_notes"])
+
+    # 2. Signal-class mismatch downgrades even reproduced_archive to illustrative_calibration.
+    bad_sc_doc = _make_stratified_recovery_doc(
+        graph, data_tier="reproduced_archive", signal_class_sha256="f" * 64
+    )
+    bad_sc_model = build_recovery_model(FixedPowerRecoveryFile.model_validate(bad_sc_doc), "b" * 64)
+    rec_sc = _run(bad_sc_model)
+    hl_sc = rec_sc["results"]["headline"]["headline"]
+    assert "radio" in hl_sc["excluded_illustrative_channels"]
+    assert any(
+        "signal_class_sha256" in r for n in hl_sc["headline_exclusion_notes"] for r in n["reasons"]
+    )
+
+    # 3. Unblinded model (frozen_before_injections=False) stays held out.
+    ok_doc = _make_stratified_recovery_doc(graph, data_tier="reproduced_archive")
+    ok_model = build_recovery_model(FixedPowerRecoveryFile.model_validate(ok_doc), "c" * 64)
+    unblinded_model = replace(ok_model, frozen_before_injections=False)
+    rec_ub = _run(unblinded_model)
+    assert "radio" in rec_ub["results"]["headline"]["headline"]["excluded_illustrative_channels"]
+
+    # 4. Blinded, signal-class-matched reproduced_archive PROMOTES primaries-only fixed_power_eirp!
+    rec_prim = _run(ok_model, merge_policy="reject_duplicate_pointing_group")
+    hl_prim = rec_prim["results"]["headline"]["headline"]
+    assert "radio" in hl_prim["terms"]
+    assert "radio" not in hl_prim["excluded_illustrative_channels"]
+    assert (
+        rec_prim["results"]["hypotheses"]["frequent_slow_expanders"]["radio"]["recovery_model"][
+            "verified_eligible"
+        ]
+        is True
+    )
+
+    # 5. Ruling v0.4.0b-R2: merged background stays illustrative when off_axis_recovery_verified=False.
+    rec_bg_unver = _run(ok_model, merge_policy="union_targets_by_pointing")
+    hl_bg_u = rec_bg_unver["results"]["headline"]["headline"]
+    assert "radio" in hl_bg_u["excluded_illustrative_channels"]
+    assert any(
+        "off_axis_recovery_verified" in r
+        for n in hl_bg_u["headline_exclusion_notes"]
+        for r in n["reasons"]
+    )
+
+    # 6. Merged background promotes iff off_axis_recovery_verified=True with off-axis strata.
+    off_doc = _make_stratified_recovery_doc(
+        graph, data_tier="reproduced_archive", off_axis_recovery_verified=True
+    )
+    off_model = build_recovery_model(FixedPowerRecoveryFile.model_validate(off_doc), "d" * 64)
+    assert off_model.is_merged_verified_eligible is True
+    rec_bg_ver = _run(off_model, merge_policy="union_targets_by_pointing")
+    hl_bg_v = rec_bg_ver["results"]["headline"]["headline"]
+    assert "radio" in hl_bg_v["terms"]
+    assert "radio" not in hl_bg_v["excluded_illustrative_channels"]
+
+
+def test_gbt_topocentric_hi_shift_offline_and_drift_check():
+    """100% offline Astropy topocentric shift at 1420.405752 MHz (zero IERS network calls)."""
+    audit_script = _load_recovery_script()
+
+    # Check a representative GBT target (HIP 1692 / Virgo-area sky) at Enriquez 2017 epoch.
+    res = audit_script.gbt_topocentric_hi_shift(ra_deg=5.329, dec_deg=-12.785, mjd=57500.25)
+    assert math.isfinite(res["topocentric_frequency_mhz"])
+    assert (
+        abs(res["topocentric_frequency_mhz"] - 1420.405752) < 0.25
+    )  # Earth orbital Doppler <= ~30 km/s
+    assert math.isfinite(res["topocentric_drift_hz_s"])
+    # Earth rotation + orbital acceleration at 1.42 GHz is ~0.01-0.16 Hz/s, well inside [-2, 2].
+    assert res["within_drift_range"] is True
+    assert abs(res["topocentric_drift_hz_s"]) <= 2.0
+    assert isinstance(res["clears_zero_drift_veto"], bool)
+
+
+def test_bl692_recovery_audit_runner_dry_run_verify_and_promote_guards(graph, tmp_path):
+    """End-to-end offline rehearsal, verification, and promotion gate checks for the runner."""
+    from fermi_desk.errors import ProvenanceError
+    from fermi_desk.registry import fixed_power_recovery_bytes
+
+    audit_script = _load_recovery_script()
+
+    # 1. --dry-run writes a synthetic_proxy artifact and verifies it offline.
+    dry_out = tmp_path / "dry_run_recovery.json"
+    rc = audit_script.main(["--dry-run", "--out", str(dry_out), "--root", str(ROOT)])
+    assert rc == 0 and dry_out.is_file()
+    rc_v = audit_script.main(["--verify-artifact", str(dry_out), "--root", str(ROOT)])
+    assert rc_v == 0
+
+    # 2. --promote-from REFUSES synthetic_proxy dry-run output.
+    dest = tmp_path / "promoted.json"
+    with pytest.raises((ProvenanceError, SchemaValidationError), match="reproduced_archive"):
+        audit_script.promote_candidate(dry_out, dest, root=ROOT)
+    assert not dest.exists()
+
+    # 3. --promote-from REFUSES dirty code_git_sha even if data_tier=reproduced_archive.
+    dirty_doc = _make_stratified_recovery_doc(
+        graph, data_tier="reproduced_archive", code_git_sha="dirty"
+    )
+    dirty_path = tmp_path / "dirty_candidate.json"
+    dirty_path.write_bytes(fixed_power_recovery_bytes(dirty_doc))
+    with pytest.raises((ProvenanceError, SchemaValidationError), match="40-hex"):
+        audit_script.promote_candidate(dirty_path, dest, root=ROOT)
+    assert not dest.exists()
+
+    # 4. --promote-from ACCEPTS a clean blinded reproduced_archive candidate into tmp_path.
+    clean_doc = _make_stratified_recovery_doc(graph, data_tier="reproduced_archive")
+    clean_path = tmp_path / "clean_candidate.json"
+    clean_path.write_bytes(fixed_power_recovery_bytes(clean_doc))
+    rc_p = audit_script.main(
+        ["--promote-from", str(clean_path), "--dest", str(dest), "--root", str(ROOT)]
+    )
+    assert rc_p == 0 and dest.is_file()
+    assert sha256_file(dest) == sha256_file(clean_path)
+
+
+def test_phase0_cadence_recovery_mission_registered_and_valid(graph):
+    """bl692_fixed_power_recovery_audit mission spec is frozen, verified, and in JOB_DEFINITIONS."""
+    from fermi_desk.intake.missions import check_pinned_artifacts, load_mission
+    from fermi_desk.queue.runners import FIXED_POWER_RECOVERY_JOB_ID
+    from fermi_desk.queue.store import JOB_DEFINITIONS
+
+    m = load_mission(ROOT, FIXED_POWER_RECOVERY_JOB_ID)
+    assert m is not None
+    assert check_pinned_artifacts(m, ROOT) >= 2
+    assert m.spec.tier == "1_archival"
+    assert m.spec.lane == "methods"
+    assert m.spec.cadence_recovery_protocol is not None
+    proto = m.spec.cadence_recovery_protocol
+    assert proto.rest_frequency_mhz == pytest.approx(1420.405752)
+    assert list(proto.drift_rate_range_hz_s) == [-2.0, 2.0]
+    assert proto.topocentric_hi_shift_required is True
+    assert proto.zero_drift_veto_checked is True
+    assert proto.signal_class_sha256 == graph.radio_marks["beacon_1e13_w"].signal_class_sha256
+    assert any(j.job_id == FIXED_POWER_RECOVERY_JOB_ID for j in JOB_DEFINITIONS)

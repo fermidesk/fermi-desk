@@ -55,10 +55,23 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    field_validator,
+    model_validator,
+)
 
 from fermi_desk import __version__
-from fermi_desk.errors import FermiDeskError, QueueStateError, QueueUnavailableError
+from fermi_desk.errors import (
+    FermiDeskError,
+    QueueStateError,
+    QueueUnavailableError,
+    SchemaValidationError,
+)
 from fermi_desk.inference import background_field
 from fermi_desk.inference.engine import (
     CHANNELS,
@@ -66,6 +79,7 @@ from fermi_desk.inference.engine import (
     RunConfig,
     git_state,
     radiometer,
+    results_digest,
     run_comparison,
 )
 from fermi_desk.intake import ledger as board_ledger
@@ -77,6 +91,7 @@ from fermi_desk.registry import (
     FactorGraph,
     load_factor_graph,
     load_fits_gate2,
+    load_fixed_power_recovery,
     load_large_n,
     load_sigma_sys_calibration,
     load_unwise_gate,
@@ -262,7 +277,12 @@ class CompareRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     geometry_mode: Literal["thin_disk_2d", "thick_disk_3d", "finite_disk_3d"] = "thin_disk_2d"
-    radio_mode: Literal["flat_probability", "distance_scaled_eirp"] = "flat_probability"
+    radio_mode: Literal["flat_probability", "distance_scaled_eirp", "fixed_power_eirp"] = (
+        "flat_probability"
+    )
+    # v0.4.0b-prep (ruling v0.4.0b-R4): single mark per request; required iff
+    # radio_mode == "fixed_power_eirp", forbidden otherwise. Marks are never combined.
+    radio_mark_id: str | None = None
     condition_on_earth_unreached: StrictBool = True
     channels: list[ChannelName] = Field(
         default_factory=lambda: list(CHANNELS), min_length=1, max_length=3
@@ -288,6 +308,15 @@ class CompareRequest(BaseModel):
         if len(set(v)) != len(v):
             raise ValueError("channels must be unique")
         return sorted(v, key=CHANNELS.index)
+
+    @model_validator(mode="after")
+    def _check_radio_mark(self) -> CompareRequest:
+        if self.radio_mode == "fixed_power_eirp":
+            if self.radio_mark_id is None or not self.radio_mark_id.strip():
+                raise ValueError("radio_mark_id is required when radio_mode='fixed_power_eirp'")
+        elif self.radio_mark_id is not None:
+            raise ValueError("radio_mark_id is only allowed when radio_mode='fixed_power_eirp'")
+        return self
 
 
 class RunRequest(BaseModel):
@@ -353,6 +382,10 @@ class HealthOut(_Out):
     gaia_dr4_overlay_data_tier: str | None = None
     gaia_dr4_decision: str | None = None
     gaia_dr4_mirror_status: str | None = None
+    # v0.4.0b-prep: active recovery tier for fixed_power_eirp (illustrative_calibration
+    # while unpinned under ideal_radiometer; reproduced_archive once blinded stratified
+    # injection-recovery is promoted).
+    fixed_power_recovery_tier: str = "illustrative_calibration"
     receipt_schema_version: int
     read_only: bool
     # v0.2.3 public-host contract: the seeds this server answers (None = any valid seed)
@@ -366,6 +399,7 @@ class RegistryOut(_Out):
     parameters: list[dict]
     hypotheses: dict[str, list[dict]]
     surveys: list[dict]
+    radio_marks: list[dict] = Field(default_factory=list)
 
 
 class CompareOut(_Out):
@@ -600,6 +634,13 @@ def create_app(
                 "gaia_dr4_mirror_status",
             )
         )
+        out["fixed_power_recovery_tier"] = "illustrative_calibration"
+        try:
+            fp_rec = load_fixed_power_recovery(radio_survey, root)
+        except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
+            fp_rec = None  # validation (health.validation_failures) reports the reason
+        if fp_rec is not None:
+            out["fixed_power_recovery_tier"] = fp_rec.record.data_tier
         try:  # verified on load: pin, < 5 MB, schema, mirror verification, recomputation
             gaia = gaia_dr4_cached(sha)
         except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
@@ -691,12 +732,15 @@ def create_app(
         """Canonical cache key: requests that run the same computation share one entry.
 
         ``disk_profile`` is applied to ``finite_disk_3d`` only, so it is reset for every
-        other geometry; ``channels`` are already in canonical order (request validator).
-        Every other option changes the computation or the receipt and stays in the key.
+        other geometry; ``radio_mark_id`` is included only when ``radio_mode ==
+        "fixed_power_eirp"`` (leaving earlier cache keys untouched); ``channels`` are
+        already in canonical order (request validator).
         """
         doc = req.model_dump()
         if req.geometry_mode != FINITE_DISK:
             doc["disk_profile"] = "uniform"
+        if req.radio_mode != "fixed_power_eirp":
+            doc.pop("radio_mark_id", None)
         return json.dumps(doc, sort_keys=True, separators=(",", ":"))
 
     def compare_compute(key: str) -> dict:
@@ -704,6 +748,7 @@ def create_app(
         cfg = RunConfig(
             geometry=req.geometry_mode,
             radio_mode=req.radio_mode,
+            radio_mark_id=req.radio_mark_id,
             seed=req.seed,
             channels=tuple(req.channels),
             condition_on_earth_unreached=req.condition_on_earth_unreached,
@@ -718,6 +763,7 @@ def create_app(
             pointing_merge_policy=req.pointing_merge_policy,
         )
         rec = run_comparison(graph, cfg)
+        rec["results_sha256"] = results_digest(rec)
         for h in rec["results"]["hypotheses"].values():
             v = h["parameters"].get("expansion_speed_c", {}).get("value")
             if h.get("expansion") and v:
@@ -1072,19 +1118,51 @@ def create_app(
             if s.infrared is not None:  # the 15-point bracket is large and illustrative
                 d["infrared"]["n_calibrations"] = len(s.infrared.calibrations)
             surveys.append(d)
+        drift_range = (
+            list(radio_survey.radio_sensitivity.drift_rate_range_hz_s)
+            if radio_survey.radio_sensitivity
+            and radio_survey.radio_sensitivity.drift_rate_range_hz_s is not None
+            else None
+        )
+        radio_marks = [
+            {
+                "id": m.id,
+                "name": m.name,
+                "summary": m.summary,
+                "beacon_eirp_w": m.beacon_eirp_w,
+                "rest_frequency_mhz": m.rest_frequency_mhz,
+                "frequency_frame": m.frequency_frame,
+                "intrinsic_drift_hz_s": m.intrinsic_drift_hz_s,
+                "polarization": m.polarization,
+                "illumination": m.illumination,
+                "signal_class_sha256": m.signal_class_sha256,
+                "applies_to": list(m.applies_to),
+                "null_interval_bounds": m.null_interval_bounds.model_dump(),
+                "drift_rate_range_hz_s": drift_range,
+                "citations": list(m.citations),
+            }
+            for m in sorted(graph.radio_marks.values(), key=lambda m: (m.beacon_eirp_w, m.id))
+        ]
         return json_safe(
             {
                 "parameters": [p.model_dump() for p in graph.registry.parameters],
                 "hypotheses": groups,
                 "surveys": surveys,
+                "radio_marks": radio_marks,
             }
         )
 
     @app.post("/api/compare", response_model=CompareOut)
     def compare(req: CompareRequest) -> dict:
+        if req.radio_mark_id is not None and req.radio_mark_id not in graph.radio_marks:
+            raise SchemaValidationError(
+                f"Unknown radio_mark_id {req.radio_mark_id!r}; known marks: "
+                f"{sorted(graph.radio_marks)}"
+            )
+        mark_flag = f" --radio-mark {req.radio_mark_id}" if req.radio_mark_id else ""
         local = (
             f"uv run fermi-desk compare --geometry {req.geometry_mode} --radio-mode "
-            f"{req.radio_mode} --seed {req.seed}"
+            f"{req.radio_mode}{mark_flag} --seed {req.seed}"
         )
         check_seed(req.seed, local)
         if (
@@ -1107,8 +1185,11 @@ def create_app(
                 },
             )
         rec, cached = compare_cached(sha(), compare_key(req))
+        req_echo = req.model_dump()
+        if req.radio_mode != "fixed_power_eirp":
+            req_echo.pop("radio_mark_id", None)
         return {
-            "request": req.model_dump(),
+            "request": req_echo,
             "cached": cached,
             "headline_policy": rec["headline_policy"],
             "headline_log10_bf": rec["headline_log10_bf"],
@@ -1211,6 +1292,7 @@ def create_app(
                                 runners.CONTROL_FIELDS_JOB_ID,
                                 runners.CROWDING_JOB_ID,
                                 runners.GAIA_DR4_AUDIT_JOB_ID,
+                                runners.FIXED_POWER_RECOVERY_JOB_ID,
                             )
                             else f"uv run python {script}"
                         )

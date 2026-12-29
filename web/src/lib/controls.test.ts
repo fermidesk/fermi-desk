@@ -59,7 +59,11 @@ describe("legibility audit (DESIGN.md Sec. 2)", () => {
   it("cites the exact CLI flag of each model control", () => {
     expect(GEOMETRY_CONTROL.help.cli).toEqual(["--geometry thin_disk_2d", "--geometry thick_disk_3d", "--geometry finite_disk_3d"]);
     expect(DISK_PROFILE_CONTROL.help.cli.join(" ")).toContain("--disk-profile exponential");
-    expect(RADIO_MODE_CONTROL.help.cli).toEqual(["--radio-mode flat_probability", "--radio-mode distance_scaled_eirp"]);
+    expect(RADIO_MODE_CONTROL.help.cli).toEqual([
+      "--radio-mode flat_probability",
+      "--radio-mode distance_scaled_eirp",
+      "--radio-mode fixed_power_eirp --radio-mark beacon_1e13_w",
+    ]);
     expect(EARTH_CONTROL.help.cli).toEqual(["--earth-condition", "--no-earth-condition"]);
     expect(ILLUSTRATIVE_CONTROL.help.cli).toEqual(["--include-illustrative"]);
     expect(CONTROL_HELP["marginalize_lookback"]!.help.cli).toEqual(["--marginalize-lookback"]);
@@ -73,6 +77,7 @@ describe("legibility audit (DESIGN.md Sec. 2)", () => {
     for (const p of DISK_PROFILE_OPTIONS) expect(DISK_PROFILE_CONTROL.options[p]).not.toMatch(/_/);
     expect(RADIO_MODE_CONTROL.options.flat_probability).toBe("Same chance for every star");
     expect(RADIO_MODE_CONTROL.options.distance_scaled_eirp).toBe("Brightness needed grows with distance");
+    expect(RADIO_MODE_CONTROL.options.fixed_power_eirp).toBe("Fixed-Power EIRP");
     expect(Object.values(CHANNEL_LABEL).every((l) => !/_/.test(l))).toBe(true);
     expect(Object.values(TABLE_TAB_CONTROL.options)).toHaveLength(2);
   });
@@ -103,8 +108,11 @@ describe("dynamic captions change with the active option", () => {
   it("radio mode: says whether radio is in or out of the verified headline", () => {
     expect(radioModeCaption("flat_probability", true)).toContain("stays IN the verified headline");
     expect(radioModeCaption("distance_scaled_eirp", true)).toContain("HELD OUT of the verified headline");
+    expect(radioModeCaption("fixed_power_eirp", true)).toContain("zero combined headline");
+    expect(radioModeCaption("fixed_power_eirp", true)).toContain("illustrative_calibration");
     expect(radioModeCaption("flat_probability", false)).toBe("Radio channel is off: this choice changes nothing in the current run.");
     expect(radioModeCaption("distance_scaled_eirp", false)).toBe(radioModeCaption("flat_probability", false));
+    expect(radioModeCaption("fixed_power_eirp", false)).toBe(radioModeCaption("flat_probability", false));
   });
   it("earth conditioning: on vs off", () => {
     expect(earthCaption(true)).toContain("enters the verified headline as a model term");
@@ -118,6 +126,7 @@ describe("dynamic captions change with the active option", () => {
     expect(channelsCaption(["solar_system", "radio"], "distance_scaled_eirp")).toBe(
       "Active: radio, solar_system. None of the active channels is verified-tier in this mode: the verified headline rests on the model term alone. Held out as illustrative: radio, solar_system.",
     );
+    expect(channelsCaption(["radio"], "fixed_power_eirp")).toContain("Held out as illustrative: radio.");
     expect(channelsCaption(["infrared"], "flat_probability")).toContain("Held out as illustrative: infrared.");
   });
   it("seed: explains replay locally and the allowlist on a read-only host", () => {
