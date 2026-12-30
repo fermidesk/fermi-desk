@@ -45,7 +45,9 @@ from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
     BACKGROUND_SUMMARY_PATH,
     FIXED_POWER_RECOVERY_MAX_BYTES,
+    FIXED_POWER_RECOVERY_MIN_OBSERVED,
     FIXED_POWER_RECOVERY_PATH,
+    FIXED_POWER_UNOBSERVED_STRATUM,
     GAIA_DR4_MIRRORS,
     GAIA_DR4_OVERLAY_MAX_BYTES,
     GAIA_DR4_OVERLAY_PATH,
@@ -3050,6 +3052,13 @@ def verify_fixed_power_recovery(
             f"fixed-power recovery target_stratum length {len(rec.target_stratum)} != "
             f"survey.n_targets {survey.n_targets}"
         )
+    n_observed = sum(lbl != FIXED_POWER_UNOBSERVED_STRATUM for lbl in rec.target_stratum)
+    if n_observed < FIXED_POWER_RECOVERY_MIN_OBSERVED:
+        raise ProvenanceError(
+            f"fixed-power recovery observed targets {n_observed} < minimum "
+            f"{FIXED_POWER_RECOVERY_MIN_OBSERVED} "
+            f"({len(rec.target_stratum) - n_observed} marked {FIXED_POWER_UNOBSERVED_STRATUM!r})"
+        )
     if require_reproduced_archive and rec.data_tier != "reproduced_archive":
         raise ProvenanceError(
             f"fixed-power recovery data_tier {rec.data_tier!r} cannot be pinned "
@@ -3111,8 +3120,8 @@ def verify_fixed_power_recovery(
     return (
         f"{len(rec.strata)} strata ({total_rec}/{total_inj} recovered, Clopper-Pearson 95% "
         f"recomputed), decoys {dec.n_false_positives}/{dec.n_decoys}, "
-        f"targets {len(rec.target_stratum)}, {off_axis}, frozen {rec.frozen_at_utc} "
-        f"before {rec.earliest_injection_utc}"
+        f"targets {n_observed}/{len(rec.target_stratum)} observed, {off_axis}, "
+        f"frozen {rec.frozen_at_utc} before {rec.earliest_injection_utc}"
     )
 
 

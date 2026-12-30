@@ -8,7 +8,7 @@ import json
 import math
 import re
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import astropy.units as u
 from pydantic import (
@@ -3032,6 +3032,12 @@ class GaiaDr4Bl692RehearsalFile(_GaiaDr4OverlayDocument):
 # ------------------------ Fixed-power stratified recovery artifact (v0.4.0b-prep)
 FIXED_POWER_RECOVERY_PATH = "data/calibrations/bl692_fixed_power_recovery.json"
 FIXED_POWER_RECOVERY_MAX_BYTES = 5 * 1024 * 1024
+FIXED_POWER_RECOVERY_MIN_OBSERVED = 600
+FIXED_POWER_UNOBSERVED_STRATUM = "unobserved"
+DEFAULT_HI_NOISE_TIER_THRESHOLDS: dict[str, float] = {
+    "quiet_off_plane_max": 1.25,
+    "moderate_hi_max": 2.25,
+}
 FixedPowerRecoveryTier = Literal[
     "reproduced_archive", "synthetic_proxy", "illustrative_calibration"
 ]
@@ -3039,11 +3045,21 @@ SurveySpec = Survey
 
 
 class FixedPowerRecoveryPipelineRules(_Frozen):
-    """Frozen cadence injection-recovery pipeline configuration."""
+    """Frozen cadence injection-recovery pipeline configuration.
+
+    ``channelization_hz`` accepts both the nominal 3.0 Hz survey spec and the actual
+    VEGAS ``0000.h5`` fine-channel resolution (~2.8355 Hz) without conflict.
+    """
 
     channelization_hz: float = Field(gt=0.0)
     drift_rate_range_hz_s: tuple[float, float]
     snr_threshold: float = Field(gt=0.0)
+    off_snr_threshold: float = Field(default=20.0, gt=0.0)
+    off_veto_window_hz: float = Field(default=600.0, gt=0.0)
+    cadence_patterns: tuple[str, ...] = ("ABACAD", "ABABAB")
+    hi_noise_tier_thresholds: dict[str, float] = Field(
+        default_factory=lambda: dict(DEFAULT_HI_NOISE_TIER_THRESHOLDS)
+    )
     rfi_mask_spec: str = Field(min_length=1)
     on_off_veto: str = Field(min_length=1)
     zero_drift_veto_checked: bool
@@ -3052,13 +3068,47 @@ class FixedPowerRecoveryPipelineRules(_Frozen):
 
     @model_validator(mode="after")
     def _checks(self) -> FixedPowerRecoveryPipelineRules:
-        for name in ("channelization_hz", "snr_threshold", "zero_drift_veto_hz_s"):
+        for name in (
+            "channelization_hz",
+            "snr_threshold",
+            "off_snr_threshold",
+            "off_veto_window_hz",
+            "zero_drift_veto_hz_s",
+        ):
             if not math.isfinite(getattr(self, name)):
                 raise SchemaValidationError(f"pipeline_rules.{name} must be finite")
         lo, hi = self.drift_rate_range_hz_s
         if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
             raise SchemaValidationError(
                 f"pipeline_rules.drift_rate_range_hz_s must be finite and ordered, got {(lo, hi)}"
+            )
+        if not self.cadence_patterns or any(
+            not isinstance(p, str) or not p.strip() for p in self.cadence_patterns
+        ):
+            raise SchemaValidationError(
+                "pipeline_rules.cadence_patterns must be a non-empty sequence of cadence patterns"
+            )
+        if len(self.cadence_patterns) != len(set(self.cadence_patterns)):
+            raise SchemaValidationError(
+                "pipeline_rules.cadence_patterns must not contain duplicates"
+            )
+        req_keys = ("quiet_off_plane_max", "moderate_hi_max")
+        if not all(k in self.hi_noise_tier_thresholds for k in req_keys):
+            raise SchemaValidationError(
+                f"pipeline_rules.hi_noise_tier_thresholds must declare {req_keys}"
+            )
+        for k, val in self.hi_noise_tier_thresholds.items():
+            if not (math.isfinite(val) and val > 0.0):
+                raise SchemaValidationError(
+                    f"pipeline_rules.hi_noise_tier_thresholds[{k!r}] must be finite and > 0"
+                )
+        if not (
+            self.hi_noise_tier_thresholds["quiet_off_plane_max"]
+            < self.hi_noise_tier_thresholds["moderate_hi_max"]
+        ):
+            raise SchemaValidationError(
+                "pipeline_rules.hi_noise_tier_thresholds requires "
+                "quiet_off_plane_max < moderate_hi_max"
             )
         return self
 
@@ -3104,6 +3154,9 @@ class FixedPowerRecoveryStratum(_Frozen):
     hi_noise_tier: str = Field(min_length=1)
     n_injected: int = Field(ge=1)
     n_recovered: int = Field(ge=0)
+    n_vetoed_zero_drift: int | None = Field(default=None, ge=0)
+    n_hit_on1: int | None = Field(default=None, ge=0)
+    n_passed_on_off: int | None = Field(default=None, ge=0)
     recovery_point: float = Field(ge=0.0, le=1.0)
     clopper_pearson_95_lo: float = Field(ge=0.0, le=1.0)
     clopper_pearson_95_hi: float = Field(ge=0.0, le=1.0)
@@ -3111,6 +3164,14 @@ class FixedPowerRecoveryStratum(_Frozen):
 
     @model_validator(mode="after")
     def _checks(self) -> FixedPowerRecoveryStratum:
+        if (
+            self.stratum_id == FIXED_POWER_UNOBSERVED_STRATUM
+            or self.hi_noise_tier == FIXED_POWER_UNOBSERVED_STRATUM
+        ):
+            raise SchemaValidationError(
+                f"stratum {self.stratum_id!r}: {FIXED_POWER_UNOBSERVED_STRATUM!r} is a reserved "
+                "target_stratum label and cannot be declared as a recovery stratum"
+            )
         nums = (
             self.eirp_ratio_bin_lo,
             self.eirp_ratio_bin_hi,
@@ -3131,6 +3192,38 @@ class FixedPowerRecoveryStratum(_Frozen):
                 f"stratum {self.stratum_id!r}: n_recovered ({self.n_recovered}) > "
                 f"n_injected ({self.n_injected})"
             )
+        if self.n_vetoed_zero_drift is not None and self.n_vetoed_zero_drift > self.n_injected:
+            raise SchemaValidationError(
+                f"stratum {self.stratum_id!r}: n_vetoed_zero_drift ({self.n_vetoed_zero_drift}) "
+                f"> n_injected ({self.n_injected})"
+            )
+        if self.n_hit_on1 is not None:
+            if self.n_hit_on1 > self.n_injected:
+                raise SchemaValidationError(
+                    f"stratum {self.stratum_id!r}: n_hit_on1 ({self.n_hit_on1}) > "
+                    f"n_injected ({self.n_injected})"
+                )
+            if self.n_recovered > self.n_hit_on1:
+                raise SchemaValidationError(
+                    f"stratum {self.stratum_id!r}: n_recovered ({self.n_recovered}) > "
+                    f"n_hit_on1 ({self.n_hit_on1})"
+                )
+        if self.n_passed_on_off is not None:
+            if self.n_passed_on_off > self.n_injected:
+                raise SchemaValidationError(
+                    f"stratum {self.stratum_id!r}: n_passed_on_off ({self.n_passed_on_off}) > "
+                    f"n_injected ({self.n_injected})"
+                )
+            if self.n_recovered > self.n_passed_on_off:
+                raise SchemaValidationError(
+                    f"stratum {self.stratum_id!r}: n_recovered ({self.n_recovered}) > "
+                    f"n_passed_on_off ({self.n_passed_on_off})"
+                )
+            if self.n_hit_on1 is not None and self.n_passed_on_off > self.n_hit_on1:
+                raise SchemaValidationError(
+                    f"stratum {self.stratum_id!r}: n_passed_on_off ({self.n_passed_on_off}) > "
+                    f"n_hit_on1 ({self.n_hit_on1})"
+                )
         if not (
             self.clopper_pearson_95_lo - 1e-12
             <= self.recovery_point
@@ -3171,6 +3264,9 @@ class FixedPowerRecoveryFile(_Frozen):
     drand_round: int = Field(ge=1)
     drand_randomness_hex: str
     injection_manifest_sha256: str
+    archive_query_window_utc: tuple[str, str] | None = None
+    cadence_manifest_sha256: str | None = None
+    pointing_header_audit: list[dict[str, Any]] | None = None
     pipeline_rules: FixedPowerRecoveryPipelineRules
     off_axis_recovery_verified: bool = False
     zero_injection_decoys: ZeroInjectionDecoys
@@ -3190,6 +3286,17 @@ class FixedPowerRecoveryFile(_Frozen):
         ):
             if not _SHA256_RE.match(getattr(self, name)):
                 raise ProvenanceError(f"{name} must be a 64-hex SHA-256")
+        if self.cadence_manifest_sha256 is not None and not _SHA256_RE.match(
+            self.cadence_manifest_sha256
+        ):
+            raise ProvenanceError("cadence_manifest_sha256 must be a 64-hex SHA-256")
+        if self.archive_query_window_utc is not None:
+            q_start = _utc(self.archive_query_window_utc[0], "archive_query_window_utc[0]")
+            q_end = _utc(self.archive_query_window_utc[1], "archive_query_window_utc[1]")
+            if q_start > q_end:
+                raise SchemaValidationError(
+                    "archive_query_window_utc start timestamp must be <= end timestamp"
+                )
         frozen_dt = _utc(self.frozen_at_utc, "frozen_at_utc")
         earliest_dt = _utc(self.earliest_injection_utc, "earliest_injection_utc")
         if self.data_tier == "reproduced_archive":
@@ -3226,7 +3333,7 @@ class FixedPowerRecoveryFile(_Frozen):
                         f"overlapping eirp_ratio bins in hi_noise_tier {tier_name!r}: "
                         f"{a.stratum_id} and {b.stratum_id}"
                     )
-        valid_labels = set(by_tier) | set(ids)
+        valid_labels = set(by_tier) | set(ids) | {FIXED_POWER_UNOBSERVED_STRATUM}
         missing = sorted({lbl for lbl in self.target_stratum if lbl not in valid_labels})
         if missing:
             raise SchemaValidationError(

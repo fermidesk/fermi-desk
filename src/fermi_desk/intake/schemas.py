@@ -832,10 +832,19 @@ class CadenceRecoveryProtocol(_Strict):
     topocentric_hi_shift_required: Literal[True]
     hi_noise_stratification_required: Literal[True]
     hi_noise_tiers: list[Slug] = Field(min_length=1, max_length=8)
+    hi_noise_tier_thresholds: dict[str, float] = Field(
+        default_factory=lambda: {"quiet_off_plane_max": 1.25, "moderate_hi_max": 2.25}
+    )
+    unobserved_stratum_label: Slug = "unobserved"
     eirp_ratio_bins: list[list[float]] = Field(min_length=1, max_length=32)
     channelization_hz: float = Field(gt=0.0)
     drift_rate_range_hz_s: list[float] = Field(min_length=2, max_length=2)
     snr_threshold: float = Field(gt=0.0)
+    off_snr_threshold: float = Field(default=20.0, gt=0.0)
+    off_veto_window_hz: float = Field(default=600.0, gt=0.0)
+    cadence_patterns: list[ShortText] = Field(
+        default_factory=lambda: ["ABACAD", "ABABAB"], min_length=1, max_length=8
+    )
     rfi_mask_spec: ShortText
     on_off_veto: ShortText
     zero_drift_veto_checked: Literal[True]
@@ -853,14 +862,40 @@ class CadenceRecoveryProtocol(_Strict):
         _unique([i.path for i in self.pinned_inputs], "cadence_recovery input path")
         _unique(self.mark_ids, "cadence_recovery mark_id")
         _unique(self.hi_noise_tiers, "cadence_recovery hi_noise_tier")
+        _unique(self.cadence_patterns, "cadence_recovery cadence_pattern")
+        if self.unobserved_stratum_label in self.hi_noise_tiers:
+            raise IntakeSchemaError(
+                "cadence_recovery_protocol.unobserved_stratum_label cannot appear in hi_noise_tiers"
+            )
         for name in (
             "rest_frequency_mhz",
             "channelization_hz",
             "snr_threshold",
+            "off_snr_threshold",
+            "off_veto_window_hz",
             "zero_drift_veto_hz_s",
             "zero_injection_decoy_fraction",
         ):
             _finite(getattr(self, name), f"cadence_recovery_protocol.{name}")
+        req_hi_keys = ("quiet_off_plane_max", "moderate_hi_max")
+        if not all(k in self.hi_noise_tier_thresholds for k in req_hi_keys):
+            raise IntakeSchemaError(
+                f"cadence_recovery_protocol.hi_noise_tier_thresholds must declare {req_hi_keys}"
+            )
+        for k, val in self.hi_noise_tier_thresholds.items():
+            _finite(val, f"cadence_recovery_protocol.hi_noise_tier_thresholds.{k}")
+            if val <= 0.0:
+                raise IntakeSchemaError(
+                    f"cadence_recovery_protocol.hi_noise_tier_thresholds.{k} must be > 0"
+                )
+        if not (
+            self.hi_noise_tier_thresholds["quiet_off_plane_max"]
+            < self.hi_noise_tier_thresholds["moderate_hi_max"]
+        ):
+            raise IntakeSchemaError(
+                "cadence_recovery_protocol.hi_noise_tier_thresholds requires "
+                "quiet_off_plane_max < moderate_hi_max"
+            )
         d_lo, d_hi = self.drift_rate_range_hz_s
         if not (math.isfinite(d_lo) and math.isfinite(d_hi) and d_lo < d_hi):
             raise IntakeSchemaError(

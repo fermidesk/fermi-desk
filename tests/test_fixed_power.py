@@ -957,4 +957,478 @@ def test_phase0_cadence_recovery_mission_registered_and_valid(graph):
     assert proto.topocentric_hi_shift_required is True
     assert proto.zero_drift_veto_checked is True
     assert proto.signal_class_sha256 == graph.radio_marks["beacon_1e13_w"].signal_class_sha256
+    assert proto.off_snr_threshold == pytest.approx(20.0)
+    assert proto.off_veto_window_hz == pytest.approx(600.0)
+    assert list(proto.cadence_patterns) == ["ABACAD", "ABABAB"]
+    assert proto.hi_noise_tier_thresholds == {"quiet_off_plane_max": 1.25, "moderate_hi_max": 2.25}
+    assert proto.unobserved_stratum_label == "unobserved"
     assert any(j.job_id == FIXED_POWER_RECOVERY_JOB_ID for j in JOB_DEFINITIONS)
+
+
+# ========================================== v0.4.0b-prep2 schema, kernel & resume tests
+def test_unobserved_target_tier_returns_zero_and_enforces_min_600_observed(graph, tmp_path):
+    """Reserved 'unobserved' returns (0, 0, 0) (P0 = 1.0) and n_observed < 600 fails validation."""
+    from fermi_desk.errors import ProvenanceError
+    from fermi_desk.registry import (
+        build_recovery_model,
+        fixed_power_recovery_bytes,
+        load_fixed_power_recovery_file,
+        seal_fixed_power_recovery,
+    )
+    from fermi_desk.schemas import FixedPowerRecoveryFile
+
+    sv = graph.surveys["bl_enriquez_2017_692"]
+
+    # 1. 650 observed + 42 unobserved passes validation (>= 600) without 'unobserved' in strata.
+    doc_ok = _make_stratified_recovery_doc(graph, data_tier="reproduced_archive")
+    tiers_650 = list(doc_ok["target_stratum"])
+    for idx in range(42):
+        tiers_650[idx] = "unobserved"
+    doc_ok["target_stratum"] = tiers_650
+    doc_ok = seal_fixed_power_recovery(doc_ok)
+
+    path_ok = tmp_path / "rec_unobserved_ok.json"
+    path_ok.write_bytes(fixed_power_recovery_bytes(doc_ok))
+    res_ok = load_fixed_power_recovery_file(path_ok, survey=sv, require_reproduced_archive=True)
+    assert "650/692 observed" in res_ok.detail
+
+    # Unobserved targets return exact (0.0, 0.0, 0.0) regardless of high EIRP ratio.
+    eirp_min = np.full(692, 1.0e12) * u.W
+    eff = res_ok.recovery_model.efficiency(1.0e17 * u.W, eirp_min)
+    assert np.all(eff.lo[:42] == 0.0)
+    assert np.all(eff.point[:42] == 0.0)
+    assert np.all(eff.hi[:42] == 0.0)
+    # Observed targets at ratio = 1e5 recover with > 0.5 efficiency.
+    assert float(np.min(eff.point[42:])) > 0.5
+
+    # Unobserved targets contribute P0 = 1.0 (zero exclusion credit) in null_interval_bounds.
+    q_reach = np.full(42, 0.5)
+    ni_unobs = radio.null_interval_bounds(eff.lo[:42] * q_reach, eff.hi[:42] * q_reach)
+    assert ni_unobs.union_lower == 1.0
+    assert ni_unobs.frechet_upper == 1.0
+
+    # 2. 599 observed + 93 unobserved fails validation (< 600).
+    doc_low = json.loads(json.dumps(doc_ok))
+    tiers_599 = list(doc_low["target_stratum"])
+    for idx in range(93):
+        tiers_599[idx] = "unobserved"
+    doc_low["target_stratum"] = tiers_599
+    doc_low = seal_fixed_power_recovery(doc_low)
+    path_low = tmp_path / "rec_unobserved_low.json"
+    path_low.write_bytes(fixed_power_recovery_bytes(doc_low))
+    with pytest.raises(ProvenanceError, match="observed targets 599 < minimum 600"):
+        load_fixed_power_recovery_file(path_low, survey=sv, require_reproduced_archive=False)
+
+    # 3. Declaring 'unobserved' as a stratum hi_noise_tier is refused.
+    bad_stratum = json.loads(json.dumps(doc_ok))
+    bad_stratum["strata"][0]["hi_noise_tier"] = "unobserved"
+    bad_stratum = seal_fixed_power_recovery(bad_stratum)
+    with pytest.raises(SchemaValidationError, match="reserved"):
+        FixedPowerRecoveryFile.model_validate(bad_stratum)
+    with pytest.raises(ValueError, match="reserved"):
+        radio.StratifiedRecoveryBin(
+            stratum_id="s0",
+            hi_noise_tier="unobserved",
+            eirp_ratio_bin_lo=0.0,
+            eirp_ratio_bin_hi=1.0,
+            lo=0.0,
+            point=0.0,
+            hi=0.0,
+        )
+
+    # Confirm build_recovery_model handles explicit stratum=("unobserved",) too.
+    rec_model = build_recovery_model(FixedPowerRecoveryFile.model_validate(doc_ok), "e" * 64)
+    eff_one = rec_model.efficiency(1.0e17 * u.W, np.array([1.0e12]) * u.W, stratum=("unobserved",))
+    assert (float(eff_one.lo[0]), float(eff_one.point[0]), float(eff_one.hi[0])) == (0.0, 0.0, 0.0)
+
+
+def test_fixed_power_schema_dual_snr_vegas_attrition_and_provenance(graph):
+    """Schema validates dual-SNR/HI thresholds, VEGAS 2.8355 Hz & 3.0 Hz, attrition & provenance."""
+    from fermi_desk.schemas import FixedPowerRecoveryFile
+
+    doc = _make_stratified_recovery_doc(graph, data_tier="reproduced_archive")
+    # Accepts both VEGAS 2.8355 Hz and nominal 3.0 Hz, plus archive provenance fields.
+    for ch_hz in (2.8355, 3.0):
+        cand = json.loads(json.dumps(doc))
+        cand["pipeline_rules"]["channelization_hz"] = ch_hz
+        cand["pipeline_rules"]["off_snr_threshold"] = 20.0
+        cand["pipeline_rules"]["off_veto_window_hz"] = 600.0
+        cand["pipeline_rules"]["cadence_patterns"] = ["ABACAD", "ABABAB"]
+        cand["pipeline_rules"]["hi_noise_tier_thresholds"] = {
+            "quiet_off_plane_max": 1.25,
+            "moderate_hi_max": 2.25,
+        }
+        cand["archive_query_window_utc"] = ["2026-12-28T20:00:00Z", "2026-12-29T05:00:00Z"]
+        cand["cadence_manifest_sha256"] = "1" * 64
+        cand["pointing_header_audit"] = [
+            {"target_name": "HIP 22288", "header_src_dej_deg": -10.9336}
+        ]
+        parsed = FixedPowerRecoveryFile.model_validate(cand)
+        assert parsed.pipeline_rules.channelization_hz == pytest.approx(ch_hz)
+        assert parsed.pipeline_rules.off_snr_threshold == 20.0
+        assert parsed.pipeline_rules.off_veto_window_hz == 600.0
+        assert parsed.pipeline_rules.cadence_patterns == ("ABACAD", "ABABAB")
+
+    # Attrition inconsistency: n_passed_on_off > n_hit_on1 fails (both >= n_recovered).
+    bad_attr = json.loads(json.dumps(doc))
+    bad_attr["strata"][1]["n_hit_on1"] = 40
+    bad_attr["strata"][1]["n_passed_on_off"] = 45
+    with pytest.raises(SchemaValidationError, match="n_passed_on_off"):
+        FixedPowerRecoveryFile.model_validate(bad_attr)
+
+    # Attrition inconsistency: n_recovered > n_hit_on1 fails.
+    bad_rec_on1 = json.loads(json.dumps(doc))
+    bad_rec_on1["strata"][1]["n_hit_on1"] = 10
+    with pytest.raises(SchemaValidationError, match="n_hit_on1"):
+        FixedPowerRecoveryFile.model_validate(bad_rec_on1)
+
+    # Attrition inconsistency: n_vetoed_zero_drift > n_injected fails.
+    bad_zd = json.loads(json.dumps(doc))
+    bad_zd["strata"][0]["n_vetoed_zero_drift"] = 61
+    with pytest.raises(SchemaValidationError, match="n_vetoed_zero_drift"):
+        FixedPowerRecoveryFile.model_validate(bad_zd)
+
+    # Pre-registered R_HI cutpoints: < 1.25, [1.25, 2.25), >= 2.25.
+    audit_script = _load_recovery_script()
+    assert audit_script.classify_hi_noise_tier(1.249) == "quiet_off_plane"
+    assert audit_script.classify_hi_noise_tier(1.25) == "moderate_hi"
+    assert audit_script.classify_hi_noise_tier(2.249) == "moderate_hi"
+    assert audit_script.classify_hi_noise_tier(2.25) == "bright_hi_plane"
+    assert audit_script.classify_hi_noise_tier(None) == "unobserved"
+    assert audit_script.classify_hi_noise_tier(float("nan")) == "unobserved"
+
+
+def _make_synthetic_cadence(
+    audit_script,
+    *,
+    rng: np.random.Generator,
+    f_topo_mhz: float = 1420.41,
+    n_ints: int = 16,
+    n_chans: int = 2048,
+    df_hz: float = 2.8355,
+    tsamp_s: float = 18.2536,
+    mjd0: float = 57500.25,
+    scan_gap_s: float = 300.0,
+    use_hdf5_dir=None,
+):
+    """Build a realistic 6-scan (3 ON + 3 OFF) synthetic cadence (via h5py if installed)."""
+    # Descending frequency axis (GBT convention: foff < 0) centered on f_topo_mhz.
+    foff_mhz = -df_hz * 1.0e-6
+    fch1_mhz = f_topo_mhz + (n_chans // 2) * df_hz * 1.0e-6
+    has_h5 = False
+    if use_hdf5_dir is not None:
+        try:
+            import h5py
+            import hdf5plugin
+
+            has_h5 = True
+        except ImportError:
+            has_h5 = False
+
+    scans = []
+    for scan_idx in range(6):
+        tstart = mjd0 + (scan_idx * scan_gap_s) / 86400.0
+        # Radiometer power noise (positive pedestal + Gaussian thermal fluctuations).
+        arr = (1000.0 + rng.normal(0.0, 10.0, size=(n_ints, n_chans))).astype(np.float32)
+        if has_h5:
+            p = use_hdf5_dir / f"scan_{scan_idx:02d}_0000.h5"
+            with h5py.File(p, "w") as hf:
+                dset = hf.create_dataset(
+                    "data",
+                    data=arr[:, None, :],
+                    chunks=(n_ints, 1, n_chans),
+                    **hdf5plugin.Bitshuffle(nelems=0, cname="lz4"),
+                )
+                dset.attrs["fch1"] = fch1_mhz
+                dset.attrs["foff"] = foff_mhz
+                dset.attrs["tsamp"] = tsamp_s
+                dset.attrs["tstart"] = tstart
+                dset.attrs["src_raj"] = 0.355267
+                dset.attrs["src_dej"] = -12.785
+                dset.attrs["source_name"] = b"HIP1692" if scan_idx % 2 == 0 else b"OFF_CAL"
+                dset.attrs["nfpc"] = n_chans
+            scans.append(audit_script.read_hdf5_coarse_channel(p, f_topo_mhz))
+        else:
+            freqs_raw = fch1_mhz + np.arange(n_chans, dtype=np.float64) * foff_mhz
+            scans.append(
+                audit_script.SubbandData(
+                    data=arr[:, ::-1].astype(np.float64),
+                    freqs_mhz=freqs_raw[::-1].copy(),
+                    fch1_mhz=fch1_mhz,
+                    foff_mhz=foff_mhz,
+                    tsamp_s=tsamp_s,
+                    tstart_mjd=tstart,
+                    src_raj=0.355267,
+                    src_dej=-12.785,
+                    source_name="HIP1692" if scan_idx % 2 == 0 else "OFF_CAL",
+                    coarse_channel_index=0,
+                    channel_offset=0,
+                    nfpc=n_chans,
+                )
+            )
+    on_scans = [scans[0], scans[2], scans[4]]
+    off_scans = [scans[1], scans[3], scans[5]]
+    return on_scans, off_scans
+
+
+def test_pure_numpy_injection_dedoppler_and_mechanical_adjudication_kernel(tmp_path):
+    """End-to-end offline test of injection, 401-drift de-doppler, zero-drift & OFF vetoes."""
+    audit_script = _load_recovery_script()
+    assert len(audit_script.DRIFT_GRID_HZ_S) == 401
+    assert audit_script.DRIFT_GRID_HZ_S[0] == pytest.approx(-2.0)
+    assert audit_script.DRIFT_GRID_HZ_S[-1] == pytest.approx(2.0)
+
+    rng = np.random.default_rng(np.random.SeedSequence(20261229))
+    f_topo_mhz = 1420.41
+    on_scans, off_scans = _make_synthetic_cadence(
+        audit_script, rng=rng, f_topo_mhz=f_topo_mhz, use_hdf5_dir=tmp_path
+    )
+
+    # 1. High-SNR non-zero-drift injection in A1/A2/A3 (absent in B/C/D) -> RECOVERED.
+    res_rec = audit_script.adjudicate_cadence(
+        on_scans,
+        off_scans,
+        f_topo_mhz=f_topo_mhz,
+        drift_topo_hz_s=0.18,
+        eirp_ratio=4.0,
+    )
+    assert res_rec.recovered is True
+    assert res_rec.vetoed_zero_drift is False
+    assert res_rec.hit_on1 is True
+    assert res_rec.passed_on_off is True
+    assert res_rec.false_positive is False
+
+    # 2. Same injection with |drift| < 0.01 Hz/s -> VETOED by zero-drift filter.
+    res_zd = audit_script.adjudicate_cadence(
+        on_scans,
+        off_scans,
+        f_topo_mhz=f_topo_mhz,
+        drift_topo_hz_s=0.002,
+        eirp_ratio=4.0,
+    )
+    assert res_zd.vetoed_zero_drift is True
+    assert res_zd.recovered is False
+
+    # 3. Same non-zero-drift injection also present in OFF scan B within +/-600 Hz -> VETOED.
+    _, cont_rms_off = audit_script.measure_hi_noise_ratio(off_scans[0], f_topo_mhz)
+    off_b_rfi = audit_script.inject_narrowband_signal(
+        off_scans[0],
+        f_topo_mhz=f_topo_mhz + 150.0e-6,  # +150 Hz offset, inside +/-600 Hz OFF veto window
+        drift_hz_s=0.18,
+        eirp_ratio=2.0,  # S/N ~ 50 >= 20 OFF threshold
+        continuum_sum_rms=cont_rms_off,
+        t_ref_mjd=on_scans[0].tstart_mjd,
+    )
+    res_off_veto = audit_script.adjudicate_cadence(
+        on_scans,
+        [off_b_rfi, off_scans[1], off_scans[2]],
+        f_topo_mhz=f_topo_mhz,
+        drift_topo_hz_s=0.18,
+        eirp_ratio=4.0,
+    )
+    assert res_off_veto.hit_on1 is True
+    assert res_off_veto.passed_on_off is False
+    assert res_off_veto.recovered is False
+
+    # 4. Clean uninjected decoy -> 0 false positives.
+    res_decoy = audit_script.adjudicate_cadence(
+        on_scans,
+        off_scans,
+        f_topo_mhz=f_topo_mhz,
+        eirp_ratio=0.0,
+    )
+    assert res_decoy.false_positive is False
+    assert res_decoy.n_passing_events == 0
+
+
+def test_http_range_reader_block_cache_retry_and_byte_cap_offline():
+    """KeepAliveHTTPRangeFile caches 64 KiB blocks, retries 503, and enforces byte safety cap."""
+    import httpx
+
+    audit_script = _load_recovery_script()
+    payload = bytes((i % 251) for i in range(150_000))
+    call_log: list[tuple[str, str | None]] = []
+    fail_once = {"done": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        rng_hdr = request.headers.get("Range")
+        call_log.append((request.method, rng_hdr))
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": str(len(payload))})
+        if not fail_once["done"]:
+            fail_once["done"] = True
+            return httpx.Response(503, headers={"Retry-After": "0"})
+        assert rng_hdr is not None and rng_hdr.startswith("bytes=")
+        s, e = (int(x) for x in rng_hdr.split("=", 1)[1].split("-", 1))
+        chunk = payload[s : e + 1]
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={"Content-Range": f"bytes {s}-{e}/{len(payload)}"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport) as client:
+        rf = audit_script.KeepAliveHTTPRangeFile(
+            "https://example.invalid/mock_0000.h5",
+            client=client,
+            block_size=65536,
+            max_bytes=120_000,
+            backoff_base_s=0.0,
+        )
+        # First small read triggers 503 retry, then caches block 0 (64 KiB).
+        assert rf.read(1024) == payload[:1024]
+        n_reqs_after_first = rf.http_requests
+        # Second small read inside block 0 hits metadata cache (zero new HTTP requests).
+        rf.seek(4096)
+        assert rf.read(2048) == payload[4096 : 4096 + 2048]
+        assert rf.http_requests == n_reqs_after_first
+        # Large read exceeding remaining byte safety cap raises OSError.
+        rf.seek(0)
+        with pytest.raises(OSError, match="safety cap"):
+            rf.read(100_000)
+        rf.close()
+
+
+def test_live_runner_checkpoint_resume_produces_identical_content_sha256(graph, tmp_path):
+    """Simulated partial --work-dir resumes cleanly with identical sealed content_sha256."""
+    from datetime import UTC, datetime
+
+    audit_script = _load_recovery_script()
+    sv = graph.surveys["bl_enriquez_2017_692"]
+    targets = load_targets(sv, ROOT)
+    tiers = audit_script.assign_hi_noise_tiers(targets.ra_deg, targets.dec_deg)
+    mark = graph.radio_marks["beacon_1e15_w"]
+
+    # Build a deterministic offline census_hi.json covering all 692 targets.
+    targets_map = {}
+    for idx in range(len(targets)):
+        tname = str(targets.names[idx])
+        targets_map[tname] = {
+            "index": idx,
+            "target_name": tname,
+            "stratum": tiers[idx],
+            "r_hi": 1.1
+            if tiers[idx] == "quiet_off_plane"
+            else (1.7 if tiers[idx] == "moderate_hi" else 2.6),
+            "cadences": [
+                {
+                    "target_name": tname,
+                    "pattern": "ABACAD",
+                    "mjd_start": 57500.25 + (idx % 10) * 0.05,
+                    "on_urls_0000": [f"mock://{tname}/on{k}_0000.h5" for k in range(3)],
+                    "off_urls_0000": [f"mock://{tname}/off{k}_0000.h5" for k in range(3)],
+                }
+            ],
+        }
+    census_doc = {
+        "schema_version": 1,
+        "survey_id": sv.id,
+        "catalog_sha256": sv.catalog_sha256,
+        "archive_query_window_utc": ["2026-12-28T20:00:00Z", "2026-12-28T22:00:00Z"],
+        "cadence_manifest_sha256": "2" * 64,
+        "target_stratum": tiers,
+        "pointing_header_audit": [],
+        "targets": targets_map,
+    }
+    frozen_doc = {
+        "schema_version": 1,
+        "survey_id": sv.id,
+        "code_git_sha": "6f972760adb33e2d3a674a25373d35e97b593253",
+        "spec_sha256": "3" * 64,
+        "catalog_sha256": sv.catalog_sha256,
+        "pointing_overlay_sha256": "4" * 64,
+        "signal_class_sha256": mark.signal_class_sha256,
+        "cadence_manifest_sha256": "2" * 64,
+        "pipeline_rules": audit_script.build_default_pipeline_rules(),
+        "eirp_ratio_bins": [list(b) for b in audit_script.DEFAULT_EIRP_RATIO_BINS],
+        "eirp_ratio_inject_values": [0.5, 1.3, 2.2, 5.5, 15.0],
+        # Compact per-tier count (2/tier + 2 decoys = 8 tasks total) for fast offline test.
+        "cadences_per_hi_tier": 2,
+        "n_zero_injection_decoys": 2,
+        "frozen_state_sha256": "5" * 64,
+        "frozen_at_utc": "2026-12-29T00:00:00Z",
+    }
+
+    drand_round = 35_000_000
+    drand_rand = "6" * 64
+    drand_dt = datetime(2026, 12, 29, 0, 5, 0, tzinfo=UTC)
+
+    def _mock_drand(r: int):
+        assert r == drand_round
+        return drand_rand, drand_dt
+
+    def _mock_fetch_cadence(cad, f_topo_mhz: float):
+        # Deterministic per-cadence synthetic waterfall (pure NumPy, compact 512 ch x 8 ints).
+        seed_val = int(json.dumps(cad, sort_keys=True).encode("utf-8").hex()[:12], 16) % (2**31)
+        rng = np.random.default_rng(np.random.SeedSequence(seed_val))
+        return _make_synthetic_cadence(
+            audit_script,
+            rng=rng,
+            f_topo_mhz=f_topo_mhz,
+            n_ints=8,
+            n_chans=512,
+            mjd0=float(cad["mjd_start"]),
+            use_hdf5_dir=None,
+        )
+
+    def _fixed_clock() -> str:
+        return "2026-12-29T01:00:00Z"
+
+    # Run A: uninterrupted single pass.
+    wd_full = tmp_path / "wd_full"
+    wd_full.mkdir()
+    audit_script.atomic_write_json(wd_full / "census_hi.json", census_doc)
+    audit_script.atomic_write_json(wd_full / "frozen_state.json", frozen_doc)
+    out_full = tmp_path / "full_candidate.json"
+    sealed_full = audit_script.execute_live_campaign(
+        ROOT,
+        wd_full,
+        drand_round=drand_round,
+        out_path=out_full,
+        workers=1,
+        drand_provider=_mock_drand,
+        cadence_fetcher=_mock_fetch_cadence,
+        clock_fn=_fixed_clock,
+        require_clean_git=False,
+    )
+    assert sealed_full is not None and out_full.is_file()
+
+    # Run B: interrupted after 3 tasks, then resumed from the same --work-dir.
+    wd_resume = tmp_path / "wd_resume"
+    wd_resume.mkdir()
+    audit_script.atomic_write_json(wd_resume / "census_hi.json", census_doc)
+    audit_script.atomic_write_json(wd_resume / "frozen_state.json", frozen_doc)
+    out_resume = tmp_path / "resume_candidate.json"
+
+    partial = audit_script.execute_live_campaign(
+        ROOT,
+        wd_resume,
+        drand_round=drand_round,
+        out_path=out_resume,
+        workers=1,
+        drand_provider=_mock_drand,
+        cadence_fetcher=_mock_fetch_cadence,
+        clock_fn=_fixed_clock,
+        max_tasks_this_run=3,
+        require_clean_git=False,
+    )
+    assert partial is None
+    assert not out_resume.exists()
+    ckpt = json.loads((wd_resume / "live_checkpoint.json").read_text(encoding="utf-8"))
+    assert len(ckpt["completed"]) == 3
+
+    sealed_resume = audit_script.execute_live_campaign(
+        ROOT,
+        wd_resume,
+        drand_round=drand_round,
+        out_path=out_resume,
+        workers=1,
+        drand_provider=_mock_drand,
+        cadence_fetcher=_mock_fetch_cadence,
+        clock_fn=_fixed_clock,
+        require_clean_git=False,
+    )
+    assert sealed_resume is not None and out_resume.is_file()
+    assert sealed_resume["content_sha256"] == sealed_full["content_sha256"]
+    assert sha256_file(out_resume) == sha256_file(out_full)

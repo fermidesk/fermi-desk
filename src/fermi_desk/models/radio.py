@@ -176,6 +176,9 @@ class RecoveryEfficiency:
         object.__setattr__(self, "hi", hi)
 
 
+UNOBSERVED_STRATUM = "unobserved"
+
+
 @dataclass(frozen=True)
 class StratifiedRecoveryBin:
     """One pure stratified injection-recovery cell ``[lo, point, hi]`` in ``[0, 1]``."""
@@ -190,6 +193,11 @@ class StratifiedRecoveryBin:
     off_axis_theta_arcmin_range: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
+        if self.stratum_id == UNOBSERVED_STRATUM or self.hi_noise_tier == UNOBSERVED_STRATUM:
+            raise ValueError(
+                f"{UNOBSERVED_STRATUM!r} is a reserved target_stratum label and cannot be a "
+                "StratifiedRecoveryBin stratum_id or hi_noise_tier"
+            )
         nums = (
             self.eirp_ratio_bin_lo,
             self.eirp_ratio_bin_hi,
@@ -271,7 +279,7 @@ class RecoveryModel:
                             f"Overlapping eirp_ratio bins in hi_noise_tier {tier_name!r}: "
                             f"{a.stratum_id} and {b.stratum_id}"
                         )
-            valid_labels = set(by_tier) | set(ids)
+            valid_labels = set(by_tier) | set(ids) | {UNOBSERVED_STRATUM}
             if target_stratum:
                 unknown = sorted({lbl for lbl in target_stratum if lbl not in valid_labels})
                 if unknown:
@@ -310,6 +318,8 @@ class RecoveryModel:
         by_tier: dict[str, list[StratifiedRecoveryBin]],
         by_id: dict[str, StratifiedRecoveryBin],
     ) -> tuple[float, float, float]:
+        if label == UNOBSERVED_STRATUM:
+            return (0.0, 0.0, 0.0)
         if label in by_tier:
             bins = by_tier[label]
             if ratio < bins[0].eirp_ratio_bin_lo:

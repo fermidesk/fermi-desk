@@ -4,7 +4,7 @@
  "lane": "methods",
  "tier": "1_archival",
  "title": "Blinded, stratified fixed-power cadence injection-recovery audit of the 692 Breakthrough Listen primaries",
- "question": "What is the empirical end-to-end recovery efficiency of the Breakthrough Listen GBT L-band narrowband search pipeline (Enriquez et al. 2017) for a continuous, unpolarized, 0 Hz/s barycentric narrowband beacon at 1420.405752 MHz (SSB) across the 692 locked targets? Because 1420.405752 MHz is the Galactic HI rest line, sky noise varies strongly with Galactic latitude and pointing; injections must be shifted to each observation's topocentric frame, stratified by per-pointing measured noise at the HI-line frequency (not the band-wide sefd_jy = 10.0) and EIRP ratio, checked against the [-2.0, 2.0] Hz/s searched drift range and the pipeline's zero-drift veto, and controlled with zero-injection decoy cadences drawn from a post-freeze drand round. Primaries-only fixed_power_eirp becomes verified-eligible once a blinded, signal-class-matched reproduced_archive recovery artifact is promoted; merged background shells remain illustrative_calibration unless off_axis_recovery_verified is explicitly established with validated off-axis (theta > 0) strata.",
+ "question": "What is the empirical end-to-end recovery efficiency of the Breakthrough Listen GBT L-band narrowband search pipeline (Enriquez et al. 2017) for a continuous, unpolarized, 0 Hz/s barycentric narrowband beacon at 1420.405752 MHz (SSB) across the 692 locked targets? Because 1420.405752 MHz is the Galactic HI rest line, sky noise varies strongly with Galactic latitude and pointing; injections must be shifted to each observation's topocentric frame, stratified by per-pointing measured noise ratio R_HI at the HI-line frequency (quiet_off_plane < 1.25, moderate_hi in [1.25, 2.25), bright_hi_plane >= 2.25; unobserved targets fail closed to (0, 0, 0) with zero exclusion credit, requiring n_observed >= 600) and EIRP ratio, adjudicated with the exact Enriquez (2017) dual-SNR filter (ON S/N > 25, OFF S/N >= 20 within +/-600 Hz across ABACAD/ABABAB cadences), checked against the [-2.0, 2.0] Hz/s searched drift range and the pipeline's zero-drift veto, and controlled with zero-injection decoy cadences drawn from a post-freeze drand round. Primaries-only fixed_power_eirp becomes verified-eligible once a blinded, signal-class-matched reproduced_archive recovery artifact is promoted; merged background shells remain illustrative_calibration unless off_axis_recovery_verified is explicitly established with validated off-axis (theta > 0) strata.",
  "hypothesis_id": "frequent_slow_expanders",
  "competing_hypothesis_id": "rare_fast_expanders",
  "sky_mask": null,
@@ -15,15 +15,15 @@
  "cuts": [
   {
    "cut_id": "topocentric_hi_frame_shift",
-   "expression": "Shift the 1420.405752 MHz SSB beacon frequency and 0.0 Hz/s intrinsic drift into each GBT cadence's topocentric frame at observation MJD using the observer's barycentric radial velocity and acceleration; verify the topocentric drift lies inside [-2.0, 2.0] Hz/s and outside the pipeline zero-drift veto window."
+   "expression": "Shift the 1420.405752 MHz SSB beacon frequency and 0.0 Hz/s intrinsic drift into each GBT cadence's topocentric frame at observation MJD using the observer's barycentric radial velocity and acceleration; verify the topocentric drift lies inside [-2.0, 2.0] Hz/s and outside the pipeline zero-drift veto window (|drift| < 0.01 Hz/s)."
   },
   {
    "cut_id": "per_pointing_hi_noise_stratification",
-   "expression": "Measure local RMS noise in the channels around the topocentric HI frequency for each pointing rather than assuming band-wide sefd_jy = 10.0, and assign every primary target to one HI noise tier (quiet_off_plane, moderate_hi, bright_hi_plane) in locked catalog order without mutating data/catalogs/bl_692_targets.csv."
+   "expression": "Measure dimensionless HI-to-continuum noise ratio R_HI(f_topo) around the topocentric HI frequency from 0002.h5 for each pointing rather than assuming band-wide sefd_jy = 10.0, and assign every primary target in locked catalog order to quiet_off_plane (R_HI < 1.25), moderate_hi (1.25 <= R_HI < 2.25), bright_hi_plane (R_HI >= 2.25), or unobserved (missing/unusable archive cadence, fail-closed efficiency (0, 0, 0) / P0 = 1.0) without mutating data/catalogs/bl_692_targets.csv."
   },
   {
    "cut_id": "eirp_ratio_stratum_recovery",
-   "expression": "Inject synthetic narrowband signals into archival ON/OFF cadences across frozen EIRP/EIRP_min ratio bins using a manifest seeded by a post-freeze drand quicknet round, run the full channelization, drift search, RFI mask, ON/OFF veto and adjudication rules unchanged, and record exact 95% Clopper-Pearson intervals per stratum."
+   "expression": "Inject synthetic narrowband signals into real archival ON scans of ABACAD/ABABAB cadences across frozen EIRP/EIRP_min ratio bins using a manifest seeded by a post-freeze drand quicknet round, run the 401-step de-doppler search and Enriquez (2017) dual-SNR adjudication (ON S/N > 25, OFF S/N >= 20 within +/-600 Hz, 3-ON trajectory consistency, zero-drift veto) unchanged, and record exact 95% Clopper-Pearson intervals and per-stage attrition counts per stratum."
   },
   {
    "cut_id": "zero_injection_decoy_control",
@@ -47,11 +47,11 @@
   },
   {
    "rule_id": "promotion_gate",
-   "description": "Promotion to data/calibrations/bl692_fixed_power_recovery.json requires data_tier='reproduced_archive', a clean 40-hex code_git_sha, file size strictly below 5 MB, valid content_sha256, frozen_at_utc < earliest_injection_utc, exact signal_class_sha256 match, and full offline recomputation of every stratum Clopper-Pearson interval and decoy false-positive statistic."
+   "description": "Promotion to data/calibrations/bl692_fixed_power_recovery.json requires data_tier='reproduced_archive', a clean 40-hex code_git_sha, file size strictly below 5 MB, valid content_sha256, frozen_at_utc < earliest_injection_utc, exact signal_class_sha256 match, n_observed >= 600 (with unobserved targets returning (0, 0, 0)), and full offline recomputation of every stratum Clopper-Pearson interval and decoy false-positive statistic."
   }
  ],
  "qualified_null_criteria": {
-  "description": "At least 600 of the 692 locked primaries must have usable cadence coverage assigned to an HI noise tier and at least 550 must yield effective stratified recovery bounds; merged background promotion additionally requires off_axis_recovery_verified=true backed by validated off-axis (theta > 0) recovery strata.",
+  "description": "At least 600 of the 692 locked primaries must have usable cadence coverage assigned to an HI noise tier (remaining targets labeled 'unobserved' with fail-closed recovery (0, 0, 0)) and at least 550 must yield effective stratified recovery bounds; merged background promotion additionally requires off_axis_recovery_verified=true backed by validated off-axis (theta > 0) recovery strata.",
   "min_n_unmasked": 600,
   "min_n_effective": 550
  },
@@ -90,6 +90,11 @@
    "moderate_hi",
    "bright_hi_plane"
   ],
+  "hi_noise_tier_thresholds": {
+   "quiet_off_plane_max": 1.25,
+   "moderate_hi_max": 2.25
+  },
+  "unobserved_stratum_label": "unobserved",
   "eirp_ratio_bins": [
    [0.0, 1.0],
    [1.0, 1.6],
@@ -97,11 +102,17 @@
    [3.2, 10.0],
    [10.0, 1000000000000.0]
   ],
-  "channelization_hz": 3.0,
+  "channelization_hz": 2.8355,
   "drift_rate_range_hz_s": [-2.0, 2.0],
   "snr_threshold": 25.0,
-  "rfi_mask_spec": "GBT L-band persistent notch + per-cadence narrowband birdie mask frozen before injection",
-  "on_off_veto": "ABACAD 6-pointing ON/OFF spatial filter (hits in all 3 ON scans, 0 OFF scans)",
+  "off_snr_threshold": 20.0,
+  "off_veto_window_hz": 600.0,
+  "cadence_patterns": [
+   "ABACAD",
+   "ABABAB"
+  ],
+  "rfi_mask_spec": "GBT L-band persistent notch + coarse-channel edge + per-cadence narrowband birdie mask frozen before injection",
+  "on_off_veto": "Enriquez (2017) Sec. III.B dual-SNR ON/OFF spatial filter (ABACAD/ABABAB: ON S/N > 25 in all 3 ON scans with trajectory consistency, vetoed if OFF S/N >= 20 within +/-600 Hz)",
   "zero_drift_veto_checked": true,
   "zero_drift_veto_hz_s": 0.01,
   "zero_injection_decoy_fraction": 0.1,
