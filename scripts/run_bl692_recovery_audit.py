@@ -1453,10 +1453,14 @@ def run_freeze_state(
             "blinding state (delete or use a fresh --work-dir only before any live injection)"
         )
 
-    git_sha, is_dirty = git_state(root)
-    if is_dirty or len(git_sha) != 40 or not all(c in "0123456789abcdef" for c in git_sha):
+    git_sha, git_head = git_state(root)
+    if (
+        git_sha != git_head
+        or len(git_sha) != 40
+        or not all(c in "0123456789abcdef" for c in git_sha)
+    ):
         raise ProvenanceError(
-            f"--freeze-state requires a clean 40-hex git commit (got {git_sha!r}, dirty={is_dirty})"
+            f"--freeze-state requires a clean 40-hex git commit (got {git_sha!r}, head={git_head!r})"
         )
 
     graph = load_factor_graph(root)
@@ -1686,10 +1690,10 @@ def execute_live_campaign(
             target_coords[tname] = (float(targets.ra_deg[i]), float(targets.dec_deg[i]))
 
     if require_clean_git:
-        git_sha, is_dirty = git_state(root)
-        if is_dirty or git_sha != frozen_doc["code_git_sha"]:
+        git_sha, git_head = git_state(root)
+        if git_sha != git_head or git_sha != frozen_doc["code_git_sha"]:
             raise ProvenanceError(
-                f"Git state {git_sha!r} (dirty={is_dirty}) disagrees with frozen_state.json "
+                f"Git state {git_sha!r} (head={git_head!r}) disagrees with frozen_state.json "
                 f"{frozen_doc['code_git_sha']!r}"
             )
     else:

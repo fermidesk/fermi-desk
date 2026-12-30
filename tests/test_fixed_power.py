@@ -1432,3 +1432,28 @@ def test_live_runner_checkpoint_resume_produces_identical_content_sha256(graph, 
     assert sealed_resume is not None and out_resume.is_file()
     assert sealed_resume["content_sha256"] == sealed_full["content_sha256"]
     assert sha256_file(out_resume) == sha256_file(out_full)
+
+
+def test_freeze_state_enforces_clean_commit_and_immutability(monkeypatch, tmp_path):
+    """--freeze-state accepts clean 40-hex commits, refuses dirty trees, and never overwrites."""
+    from fermi_desk.errors import LeakageError, ProvenanceError
+
+    audit_script = _load_recovery_script()
+    clean_sha = "6f972760adb33e2d3a674a25373d35e97b593253"
+
+    # Dirty tree is refused.
+    monkeypatch.setattr(audit_script, "git_state", lambda _root: ("dirty", clean_sha))
+    with pytest.raises(ProvenanceError, match="clean 40-hex"):
+        audit_script.run_freeze_state(ROOT, tmp_path / "wd_dirty")
+
+    # Clean commit succeeds and writes immutable frozen_state.json.
+    monkeypatch.setattr(audit_script, "git_state", lambda _root: (clean_sha, clean_sha))
+    wd = tmp_path / "wd_clean"
+    frozen = audit_script.run_freeze_state(ROOT, wd)
+    assert frozen["code_git_sha"] == clean_sha
+    assert len(frozen["frozen_state_sha256"]) == 64
+    assert (wd / "frozen_state.json").is_file()
+
+    # Re-freezing the same work-dir is refused to protect blinding integrity.
+    with pytest.raises(LeakageError, match="already exists"):
+        audit_script.run_freeze_state(ROOT, wd)
