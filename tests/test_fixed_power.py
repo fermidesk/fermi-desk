@@ -1457,3 +1457,182 @@ def test_freeze_state_enforces_clean_commit_and_immutability(monkeypatch, tmp_pa
     # Re-freezing the same work-dir is refused to protect blinding integrity.
     with pytest.raises(LeakageError, match="already exists"):
         audit_script.run_freeze_state(ROOT, wd)
+
+
+# ========================================== v0.4.0b-prep3 ABACAD directory-index hotfix tests
+def test_abacad_nginx_directory_pairing_session_cache_ababab_and_reasons():
+    """Verify ABACAD OFF-scan discovery via cached nginx index, ABABAB preservation, and reasons."""
+    import httpx
+
+    audit_script = _load_recovery_script()
+    session_url = "https://bldata.berkeley.edu/pipeline/AGBT16A_999_219/holding/"
+
+    # Realistic nginx directory index containing two ABACAD cadences in the same session:
+    # - HIP1692 ON scans 0015/0017/0019 paired with HIP1303/HIP1324/HIP1423 (0016/0018/0020)
+    # - HIP2000 ON scans 0021/0023/0025 paired with HIP2001/HIP2002/HIP2003 (0022/0024/0026)
+    scan_specs = [
+        (15, 9539, "HIP1692"),
+        (16, 9887, "HIP1303"),
+        (17, 10234, "HIP1692"),
+        (18, 10581, "HIP1324"),
+        (19, 10928, "HIP1692"),
+        (20, 11275, "HIP1423"),
+        (21, 11622, "HIP2000"),
+        (22, 11969, "HIP2001"),
+        (23, 12316, "HIP2000"),
+        (24, 12663, "HIP2002"),
+        (25, 13010, "HIP2000"),
+        (26, 13357, "HIP2003"),
+    ]
+    links = ['<a href="../">../</a>']
+    for scan_no, sec, tgt in scan_specs:
+        for prod in ("0000", "0002"):
+            fname = f"blc03_guppi_57532_{sec:05d}_{tgt}_{scan_no:04d}.gpuspec.{prod}.h5"
+            links.append(f'<a href="{fname}">{fname}</a> 24-May-2016 05:12  123456')
+    nginx_html = "<html><body><pre>\n" + "\n".join(links) + "\n</pre></body></html>"
+
+    dir_gets = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == session_url:
+            dir_gets["count"] += 1
+            return httpx.Response(200, text=nginx_html)
+        return httpx.Response(404)
+
+    def _on_rows(tgt: str, on_scans: list[tuple[int, int]]):
+        rows = []
+        for idx, (scan_no, sec) in enumerate(on_scans):
+            fname = f"blc03_guppi_57532_{sec:05d}_{tgt}_{scan_no:04d}.gpuspec.0000.h5"
+            rows.append(
+                {
+                    "url": session_url + fname,
+                    "target": tgt,
+                    "mjd": 57532.10 + idx * (600.0 / 86400.0),
+                    "center_freq": 1420.5,
+                }
+            )
+        return rows
+
+    cache = audit_script.SessionDirectoryCache()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        # 1. HIP1692 ABACAD pairs (0015,0017,0019) with (0016,0018,0020) for 0000.h5 and 0002.h5.
+        rows_1692 = _on_rows("HIP1692", [(15, 9539), (17, 10234), (19, 10928)])
+        cads_1692, reason_1692 = audit_script._discover_target_cadences(
+            "HIP 1692", rows_1692, client=client, session_cache=cache
+        )
+        assert reason_1692 is None
+        assert len(cads_1692) == 1
+        cad = cads_1692[0]
+        assert cad["pattern"] == "ABACAD"
+        assert cad["on_urls_0000"] == [
+            f"{session_url}blc03_guppi_57532_09539_HIP1692_0015.gpuspec.0000.h5",
+            f"{session_url}blc03_guppi_57532_10234_HIP1692_0017.gpuspec.0000.h5",
+            f"{session_url}blc03_guppi_57532_10928_HIP1692_0019.gpuspec.0000.h5",
+        ]
+        assert cad["off_urls_0000"] == [
+            f"{session_url}blc03_guppi_57532_09887_HIP1303_0016.gpuspec.0000.h5",
+            f"{session_url}blc03_guppi_57532_10581_HIP1324_0018.gpuspec.0000.h5",
+            f"{session_url}blc03_guppi_57532_11275_HIP1423_0020.gpuspec.0000.h5",
+        ]
+        assert cad["on_urls_0002"] == [
+            f"{session_url}blc03_guppi_57532_09539_HIP1692_0015.gpuspec.0002.h5",
+            f"{session_url}blc03_guppi_57532_10234_HIP1692_0017.gpuspec.0002.h5",
+            f"{session_url}blc03_guppi_57532_10928_HIP1692_0019.gpuspec.0002.h5",
+        ]
+        assert cad["off_urls_0002"] == [
+            f"{session_url}blc03_guppi_57532_09887_HIP1303_0016.gpuspec.0002.h5",
+            f"{session_url}blc03_guppi_57532_10581_HIP1324_0018.gpuspec.0002.h5",
+            f"{session_url}blc03_guppi_57532_11275_HIP1423_0020.gpuspec.0002.h5",
+        ]
+        assert dir_gets["count"] == 1
+
+        # 2. Second target in the same session reuses cached HTML (still exactly 1 HTTP GET).
+        rows_2000 = _on_rows("HIP2000", [(21, 11622), (23, 12316), (25, 13010)])
+        cads_2000, reason_2000 = audit_script._discover_target_cadences(
+            "HIP 2000", rows_2000, client=client, session_cache=cache
+        )
+        assert reason_2000 is None and len(cads_2000) == 1
+        assert cads_2000[0]["pattern"] == "ABACAD"
+        assert cads_2000[0]["off_urls_0000"][0].endswith("_HIP2001_0022.gpuspec.0000.h5")
+        assert cads_2000[0]["off_urls_0000"][2].endswith("_HIP2003_0026.gpuspec.0000.h5")
+        assert dir_gets["count"] == 1
+        assert cache.n_cached == 1
+
+        # 3. Existing ABABAB (<TARGET>_OFF) pairing still works untouched (0 directory GETs).
+        ababab_rows = []
+        for idx in range(6):
+            tgt_lbl = "HIP9999" if idx % 2 == 0 else "HIP9999_OFF"
+            for prod in ("0000", "0002"):
+                ababab_rows.append(
+                    {
+                        "url": (
+                            f"https://bldata.berkeley.edu/pipeline/AGBT16A_999_001/holding/"
+                            f"guppi_57400_{10000 + idx * 300:05d}_{tgt_lbl}_{idx + 1:04d}.gpuspec.{prod}.h5"
+                        ),
+                        "target": tgt_lbl,
+                        "mjd": 57400.10 + idx * (300.0 / 86400.0),
+                        "center_freq": 1500.0,
+                    }
+                )
+        cads_ab, reason_ab = audit_script._discover_target_cadences(
+            "HIP 9999", ababab_rows, client=client, session_cache=cache
+        )
+        assert reason_ab is None and len(cads_ab) == 1
+        assert cads_ab[0]["pattern"] == "ABABAB"
+        assert len(cads_ab[0]["on_urls_0000"]) == 3 and len(cads_ab[0]["off_urls_0000"]) == 3
+        assert len(cads_ab[0]["on_urls_0002"]) == 3 and len(cads_ab[0]["off_urls_0002"]) == 3
+        assert dir_gets["count"] == 1  # untouched, no directory fetch needed for ABABAB
+
+        # 4. Unobserved diagnostic reasons are populated clearly.
+        c_empty, r_empty = audit_script._discover_target_cadences(
+            "HIP 1", [], client=client, session_cache=cache
+        )
+        assert c_empty == [] and r_empty == "no_api_rows"
+
+        c_ooe, r_ooe = audit_script._discover_target_cadences(
+            "HIP 1",
+            [
+                {
+                    "url": session_url + "blc03_guppi_58500_00001_HIP1_0001.gpuspec.0000.h5",
+                    "target": "HIP1",
+                    "mjd": 58500.0,  # outside Enriquez 2017 MJD window
+                    "center_freq": 1500.0,
+                }
+            ],
+            client=client,
+            session_cache=cache,
+        )
+        assert c_ooe == [] and r_ooe == "no_ee17_lband_0000"
+
+        c_inc, r_inc = audit_script._discover_target_cadences(
+            "HIP 1692",
+            rows_1692[:2],  # only 2 ON scans -> incomplete cadence
+            client=client,
+            session_cache=cache,
+        )
+        assert c_inc == [] and r_inc == "incomplete_cadence"
+
+        # 5. Prefix mismatch guard: OFF scans with a different guppi_<mjd> prefix are rejected.
+        bad_session_url = "https://bldata.berkeley.edu/pipeline/AGBT16A_999_220/holding/"
+        bad_html = "\n".join(
+            [
+                '<a href="blc03_guppi_57533_09887_HIP1303_0016.gpuspec.0000.h5">a</a>',
+                '<a href="blc03_guppi_57533_10581_HIP1324_0018.gpuspec.0000.h5">b</a>',
+                '<a href="blc03_guppi_57533_11275_HIP1423_0020.gpuspec.0000.h5">c</a>',
+            ]
+        )
+
+        def bad_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=bad_html)
+
+        with httpx.Client(transport=httpx.MockTransport(bad_handler)) as bad_client:
+            bad_rows = [
+                {**r, "url": r["url"].replace(session_url, bad_session_url)} for r in rows_1692
+            ]
+            c_bad, r_bad = audit_script._discover_target_cadences(
+                "HIP 1692",
+                bad_rows,
+                client=bad_client,
+                session_cache=audit_script.SessionDirectoryCache(),
+            )
+            assert c_bad == [] and r_bad == "incomplete_cadence"

@@ -48,6 +48,7 @@ import io
 import json
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -58,6 +59,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import astropy.units as u
 import numpy as np
@@ -1122,15 +1124,98 @@ def adjudicate_cadence(
 
 
 # =========================================== Live BL API & Cadence Assembly
+_BL_H5_FILENAME_RE = re.compile(
+    r"^(?P<node_prefix>(?:[A-Za-z0-9._-]+_)*?)"
+    r"(?P<session_prefix>guppi_\d{5})_"
+    r"(?P<seconds>\d+)_"
+    r"(?P<target>.+?)_"
+    r"(?P<scan>\d{4})\.gpuspec\.(?P<product>0000|0002)\.h5$",
+    re.IGNORECASE,
+)
+_NGINX_HREF_RE = re.compile(
+    r"""href=["']([^"']+\.gpuspec\.(?:0000|0002)\.h5)["']""",
+    re.IGNORECASE,
+)
+
+
 def _normalize_target_key(name: str) -> str:
     return "".join(ch for ch in name.upper() if ch.isalnum())
 
 
-def _parse_cadences_from_api_rows(
-    target_name: str,
-    rows: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Filter BL Open Data API rows locally and assemble valid 6-scan ABACAD/ABABAB cadences."""
+def parse_bl_h5_filename(filename: str) -> dict[str, Any] | None:
+    """Parse a BL GBT ``.gpuspec.(0000|0002).h5`` filename into scan metadata."""
+    base = filename.rsplit("/", 1)[-1]
+    m = _BL_H5_FILENAME_RE.match(base)
+    if m is None:
+        return None
+    return {
+        "filename": base,
+        "node_prefix": m.group("node_prefix"),
+        "session_prefix": m.group("session_prefix").lower(),
+        "seconds": int(m.group("seconds")),
+        "target": m.group("target"),
+        "target_key": _normalize_target_key(m.group("target")),
+        "scan": int(m.group("scan")),
+        "product": m.group("product"),
+    }
+
+
+def parse_nginx_h5_directory_html(html: str, dir_url: str) -> list[dict[str, Any]]:
+    """Extract parsed ``.gpuspec.0000.h5`` and ``.gpuspec.0002.h5`` entries from nginx HTML."""
+    base_dir = dir_url if dir_url.endswith("/") else dir_url + "/"
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for href in _NGINX_HREF_RE.findall(html):
+        full_url = urljoin(base_dir, href)
+        if full_url in seen:
+            continue
+        meta = parse_bl_h5_filename(href)
+        if meta is None:
+            continue
+        seen.add(full_url)
+        entries.append({**meta, "url": full_url})
+    return entries
+
+
+class SessionDirectoryCache:
+    """Thread-safe in-memory cache of parsed nginx directory listings keyed by session URL.
+
+    Ensures each ``bldata.berkeley.edu/pipeline/<session>/holding/`` index is fetched at
+    most once across all 692 targets, even under ``ThreadPoolExecutor``.
+    """
+
+    def __init__(self) -> None:
+        self._meta_lock = threading.Lock()
+        self._url_locks: dict[str, threading.Lock] = {}
+        self._entries: dict[str, list[dict[str, Any]]] = {}
+
+    @property
+    def n_cached(self) -> int:
+        with self._meta_lock:
+            return len(self._entries)
+
+    def get_entries(self, dir_url: str, client: Any) -> list[dict[str, Any]]:
+        key = dir_url if dir_url.endswith("/") else dir_url + "/"
+        with self._meta_lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                return cached
+            url_lock = self._url_locks.setdefault(key, threading.Lock())
+        with url_lock:
+            with self._meta_lock:
+                cached = self._entries.get(key)
+                if cached is not None:
+                    return cached
+            resp = client.get(key)
+            resp.raise_for_status()
+            parsed = parse_nginx_h5_directory_html(resp.text, key)
+            with self._meta_lock:
+                self._entries[key] = parsed
+            return parsed
+
+
+def _filter_ee17_lband_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Filter BL Open Data API rows locally to Enriquez-epoch L-band 0000/0002 HDF5 files."""
     filtered: list[dict[str, Any]] = []
     for r in rows:
         url = str(r.get("url") or r.get("file_url") or "").strip()
@@ -1159,11 +1244,161 @@ def _parse_cadences_from_api_rows(
                 "size": int(r.get("size") or 0),
             }
         )
+    return filtered
 
+
+def _discover_abacad_cadences(
+    target_name: str,
+    on_rows_0000: Sequence[Mapping[str, Any]],
+    *,
+    client: Any | None,
+    session_cache: SessionDirectoryCache | None,
+) -> list[dict[str, Any]]:
+    """Pair 3-ON ``(s, s+2, s+4)`` scans with ``(s+1, s+3, s+5)`` OFF scans via session index.
+
+    For Enriquez-epoch ``ABACAD`` cadences, the ``B``, ``C``, ``D`` OFF scans are distinct
+    nearby stars in the same ``bldata.berkeley.edu/pipeline/<session>/holding/`` directory
+    and are therefore absent from single-target API queries.
+    """
+    if client is None:
+        return []
+    cache = session_cache if session_cache is not None else SessionDirectoryCache()
     tgt_key = _normalize_target_key(target_name)
+
+    # Group ON 0000.h5 scans by (directory_url, node_prefix, session_prefix).
+    groups: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = {}
+    for row in on_rows_0000:
+        if _normalize_target_key(str(row["target"])) != tgt_key:
+            continue
+        url = str(row["url"])
+        if "/" not in url:
+            continue
+        dir_url, fname = url.rsplit("/", 1)
+        dir_url = dir_url + "/"
+        meta = parse_bl_h5_filename(fname)
+        if meta is None or meta["product"] != "0000":
+            continue
+        gkey = (dir_url, meta["node_prefix"], meta["session_prefix"])
+        scan_map = groups.setdefault(gkey, {})
+        scan_num = int(meta["scan"])
+        if scan_num not in scan_map or float(row["mjd"]) < float(scan_map[scan_num]["mjd"]):
+            scan_map[scan_num] = {**row, **meta, "dir_url": dir_url}
+
+    discovered: list[dict[str, Any]] = []
+    for (dir_url, node_prefix, session_prefix), scan_map in sorted(groups.items()):
+        scans_sorted = sorted(scan_map)
+        if len(scans_sorted) < 3:
+            continue
+        triples: list[tuple[int, int, int]] = []
+        used: set[int] = set()
+        for s in scans_sorted:
+            if s in used:
+                continue
+            if (s + 2) in scan_map and (s + 4) in scan_map:
+                mjd_span = float(scan_map[s + 4]["mjd"]) - float(scan_map[s]["mjd"])
+                if mjd_span <= 0.08:
+                    triples.append((s, s + 2, s + 4))
+                    used.update((s, s + 2, s + 4))
+        if not triples:
+            continue
+
+        dir_entries = cache.get_entries(dir_url, client)
+        # Index directory entries by (product, node_prefix, session_prefix, scan)
+        # and fallback (product, session_prefix, scan).
+        exact_idx: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+        fallback_idx: dict[tuple[str, str, int], dict[str, Any]] = {}
+        for ent in dir_entries:
+            ek = (ent["product"], ent["node_prefix"], ent["session_prefix"], int(ent["scan"]))
+            fk = (ent["product"], ent["session_prefix"], int(ent["scan"]))
+            exact_idx.setdefault(ek, ent)
+            fallback_idx.setdefault(fk, ent)
+
+        def _lookup(
+            prod: str,
+            scan_num: int,
+            *,
+            _np: str = node_prefix,
+            _sp: str = session_prefix,
+            _exact: dict[tuple[str, str, str, int], dict[str, Any]] = exact_idx,
+            _fb: dict[tuple[str, str, int], dict[str, Any]] = fallback_idx,
+        ) -> dict[str, Any] | None:
+            return _exact.get((prod, _np, _sp, scan_num)) or _fb.get((prod, _sp, scan_num))
+
+        for s0, s2, s4 in triples:
+            off_scans_0000 = [
+                _lookup("0000", s0 + 1),
+                _lookup("0000", s2 + 1),
+                _lookup("0000", s4 + 1),
+            ]
+            if any(x is None for x in off_scans_0000):
+                continue
+            off_list = [x for x in off_scans_0000 if x is not None]
+            # Verify every OFF scan has a different target than ON and shares guppi_<mjd>.
+            if any(
+                x["target_key"] == tgt_key or x["session_prefix"] != session_prefix
+                for x in off_list
+            ):
+                continue
+            on_urls_0000 = [
+                str(scan_map[s0]["url"]),
+                str(scan_map[s2]["url"]),
+                str(scan_map[s4]["url"]),
+            ]
+            off_urls_0000 = [str(x["url"]) for x in off_list]
+            on_0002 = [_lookup("0002", s0), _lookup("0002", s2), _lookup("0002", s4)]
+            off_0002 = [_lookup("0002", s0 + 1), _lookup("0002", s2 + 1), _lookup("0002", s4 + 1)]
+            on_urls_0002 = [str(x["url"]) for x in on_0002] if all(on_0002) else []
+            off_urls_0002 = [str(x["url"]) for x in off_0002] if all(off_0002) else []
+            off_keys = tuple(x["target_key"] for x in off_list)
+            pattern = (
+                "ABABAB" if len(set(off_keys)) == 1 and off_keys[0].endswith("OFF") else "ABACAD"
+            )
+            discovered.append(
+                {
+                    "target_name": target_name,
+                    "pattern": pattern,
+                    "mjd_start": float(scan_map[s0]["mjd"]),
+                    "center_freq": float(scan_map[s0]["center_freq"]),
+                    "on_urls_0000": on_urls_0000,
+                    "off_urls_0000": off_urls_0000,
+                    "on_urls_0002": on_urls_0002,
+                    "off_urls_0002": off_urls_0002,
+                }
+            )
+    return discovered
+
+
+def _sort_cadences_hi_first(cadences: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prefer full-band spliced or HI-band-centered cadences first, then earliest MJD."""
+
+    def _key(c: Mapping[str, Any]) -> tuple[int, float, float]:
+        first_url = str(c["on_urls_0000"][0]).lower() if c.get("on_urls_0000") else ""
+        is_spliced = 0 if "spliced" in first_url else 1
+        cf = c.get("center_freq")
+        cf_dist = abs(float(cf) - HI_REST_FREQUENCY_MHZ) if cf is not None else 0.0
+        return (is_spliced, cf_dist, float(c["mjd_start"]))
+
+    return sorted(cadences, key=_key)
+
+
+def _discover_target_cadences(
+    target_name: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    client: Any | None = None,
+    session_cache: SessionDirectoryCache | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Assemble valid 6-scan ``ABABAB`` / ``ABACAD`` cadences and diagnostic failure reason."""
+    if not rows:
+        return [], "no_api_rows"
+    filtered = _filter_ee17_lband_rows(rows)
     by_product: dict[str, list[dict[str, Any]]] = {"0000": [], "0002": []}
     for item in filtered:
         by_product[item["product"]].append(item)
+    if not by_product["0000"]:
+        return [], "no_ee17_lband_0000"
+
+    tgt_key = _normalize_target_key(target_name)
     for lst in by_product.values():
         lst.sort(key=lambda x: (x["mjd"], x["url"]))
 
@@ -1193,6 +1428,7 @@ def _parse_cadences_from_api_rows(
                 {
                     "pattern": pattern,
                     "mjd_start": window[0]["mjd"],
+                    "center_freq": window[0]["center_freq"],
                     "on_urls": [window[0]["url"], window[2]["url"], window[4]["url"]],
                     "off_urls": [window[1]["url"], window[3]["url"], window[5]["url"]],
                     "on_mjds": [window[0]["mjd"], window[2]["mjd"], window[4]["mjd"]],
@@ -1216,13 +1452,40 @@ def _parse_cadences_from_api_rows(
                 "target_name": target_name,
                 "pattern": c0["pattern"],
                 "mjd_start": c0["mjd_start"],
+                "center_freq": c0["center_freq"],
                 "on_urls_0000": c0["on_urls"],
                 "off_urls_0000": c0["off_urls"],
                 "on_urls_0002": match_0002["on_urls"] if match_0002 else [],
                 "off_urls_0002": match_0002["off_urls"] if match_0002 else [],
             }
         )
-    return paired
+
+    if not paired:
+        abacad = _discover_abacad_cadences(
+            target_name,
+            by_product["0000"],
+            client=client,
+            session_cache=session_cache,
+        )
+        paired.extend(abacad)
+
+    if not paired:
+        return [], "incomplete_cadence"
+    return _sort_cadences_hi_first(paired), None
+
+
+def _parse_cadences_from_api_rows(
+    target_name: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    client: Any | None = None,
+    session_cache: SessionDirectoryCache | None = None,
+) -> list[dict[str, Any]]:
+    """Filter BL Open Data API rows locally and assemble valid 6-scan ABACAD/ABABAB cadences."""
+    cadences, _ = _discover_target_cadences(
+        target_name, rows, client=client, session_cache=session_cache
+    )
+    return cadences
 
 
 def _query_bl_opendata_target(client: Any, target_name: str) -> list[dict[str, Any]]:
@@ -1256,11 +1519,17 @@ def _angular_sep_arcsec(ra1_deg: float, dec1_deg: float, ra2_deg: float, dec2_de
     return float(c1.separation(c2).to_value(u.arcsec))
 
 
+def _format_fetch_error(exc: Exception) -> str:
+    msg = f"{type(exc).__name__}:{exc}".replace("\n", " ").strip()
+    return f"fetch_error:{msg[:200]}"
+
+
 def run_census_hi(
     root: Path,
     work_dir: Path,
     *,
     workers: int = 4,
+    client_factory: Callable[[], Any] | None = None,
 ) -> Path:
     """Execute ``--census-hi``: measure ``R_HI(f_topo)`` from ``0002.h5`` for all 692 targets."""
     import httpx
@@ -1285,6 +1554,10 @@ def run_census_hi(
         query_start = _utc_now_iso()
 
     lock = threading.Lock()
+    session_cache = SessionDirectoryCache()
+    make_client = client_factory or (
+        lambda: httpx.Client(http2=False, follow_redirects=True, timeout=60.0)
+    )
     todo: list[tuple[int, str, float, float, float, float]] = []
     for idx in range(len(targets)):
         tname = str(targets.names[idx])
@@ -1299,62 +1572,79 @@ def run_census_hi(
             eff_ra, eff_dec = cat_ra, cat_dec
         todo.append((idx, tname, cat_ra, cat_dec, eff_ra, eff_dec))
 
+    def _unobserved_entry(
+        idx: int, tname: str, reason: str, *, cadences: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        return {
+            "index": idx,
+            "target_name": tname,
+            "stratum": FIXED_POWER_UNOBSERVED_STRATUM,
+            "reason": reason,
+            "r_hi": None,
+            "cadences": cadences or [],
+            "header_audit": None,
+        }
+
     def _process_one(item: tuple[int, str, float, float, float, float]) -> dict[str, Any]:
         idx, tname, cat_ra, cat_dec, eff_ra, eff_dec = item
-        with httpx.Client(http2=False, follow_redirects=True, timeout=60.0) as client:
-            rows = _query_bl_opendata_target(client, tname)
-            cadences = _parse_cadences_from_api_rows(tname, rows)
-            if not cadences:
+        try:
+            with make_client() as client:
+                rows = _query_bl_opendata_target(client, tname)
+                cadences, reason = _discover_target_cadences(
+                    tname, rows, client=client, session_cache=session_cache
+                )
+                if not cadences:
+                    return _unobserved_entry(idx, tname, reason or "incomplete_cadence")
+                cad0 = cadences[0]
+                shift = gbt_topocentric_hi_shift(eff_ra, eff_dec, float(cad0["mjd_start"]))
+                f_topo_mhz = float(shift["topocentric_frequency_mhz"])
+                probe_url = (
+                    cad0["on_urls_0002"][0] if cad0["on_urls_0002"] else cad0["on_urls_0000"][0]
+                )
+                with KeepAliveHTTPRangeFile(probe_url, client=client) as rf:
+                    sub = read_hdf5_coarse_channel(rf, f_topo_mhz)
+                r_hi, _ = measure_hi_noise_ratio(sub, f_topo_mhz)
+                tier = classify_hi_noise_tier(r_hi)
+                if tier == FIXED_POWER_UNOBSERVED_STRATUM:
+                    return _unobserved_entry(idx, tname, "non_finite_r_hi", cadences=cadences)
+                audit_rec = None
+                if tname in audit_names:
+                    hdr_ra_deg = sub.src_raj * 15.0 if abs(sub.src_raj) <= 24.0 else sub.src_raj
+                    hdr_dec_deg = sub.src_dej
+                    audit_rec = {
+                        "target_name": tname,
+                        "audit_group": (
+                            "isaacson_minus_10" if tname in corrections else "enriquez_minus_00"
+                        ),
+                        "header_src_raj_raw": sub.src_raj,
+                        "header_ra_deg": hdr_ra_deg,
+                        "header_src_dej_deg": hdr_dec_deg,
+                        "catalog_ra_deg": cat_ra,
+                        "catalog_dec_deg": cat_dec,
+                        "true_ra_deg": eff_ra,
+                        "true_dec_deg": eff_dec,
+                        "sep_from_true_arcsec": _angular_sep_arcsec(
+                            hdr_ra_deg, hdr_dec_deg, eff_ra, eff_dec
+                        ),
+                        "sep_from_catalog_arcsec": _angular_sep_arcsec(
+                            hdr_ra_deg, hdr_dec_deg, cat_ra, cat_dec
+                        ),
+                        "source_url": probe_url,
+                    }
                 return {
                     "index": idx,
                     "target_name": tname,
-                    "stratum": FIXED_POWER_UNOBSERVED_STRATUM,
-                    "r_hi": None,
-                    "cadences": [],
-                    "header_audit": None,
+                    "stratum": tier,
+                    "r_hi": r_hi if math.isfinite(r_hi) else None,
+                    "f_topo_mhz": f_topo_mhz,
+                    "topocentric_drift_hz_s": float(shift["topocentric_drift_hz_s"]),
+                    "cadences": cadences,
+                    "header_audit": audit_rec,
                 }
-            cad0 = cadences[0]
-            shift = gbt_topocentric_hi_shift(eff_ra, eff_dec, float(cad0["mjd_start"]))
-            f_topo_mhz = float(shift["topocentric_frequency_mhz"])
-            probe_url = cad0["on_urls_0002"][0] if cad0["on_urls_0002"] else cad0["on_urls_0000"][0]
-            with KeepAliveHTTPRangeFile(probe_url, client=client) as rf:
-                sub = read_hdf5_coarse_channel(rf, f_topo_mhz)
-            r_hi, _ = measure_hi_noise_ratio(sub, f_topo_mhz)
-            tier = classify_hi_noise_tier(r_hi)
-            audit_rec = None
-            if tname in audit_names:
-                hdr_ra_deg = sub.src_raj * 15.0 if abs(sub.src_raj) <= 24.0 else sub.src_raj
-                hdr_dec_deg = sub.src_dej
-                audit_rec = {
-                    "target_name": tname,
-                    "audit_group": (
-                        "isaacson_minus_10" if tname in corrections else "enriquez_minus_00"
-                    ),
-                    "header_src_raj_raw": sub.src_raj,
-                    "header_ra_deg": hdr_ra_deg,
-                    "header_src_dej_deg": hdr_dec_deg,
-                    "catalog_ra_deg": cat_ra,
-                    "catalog_dec_deg": cat_dec,
-                    "true_ra_deg": eff_ra,
-                    "true_dec_deg": eff_dec,
-                    "sep_from_true_arcsec": _angular_sep_arcsec(
-                        hdr_ra_deg, hdr_dec_deg, eff_ra, eff_dec
-                    ),
-                    "sep_from_catalog_arcsec": _angular_sep_arcsec(
-                        hdr_ra_deg, hdr_dec_deg, cat_ra, cat_dec
-                    ),
-                    "source_url": probe_url,
-                }
-            return {
-                "index": idx,
-                "target_name": tname,
-                "stratum": tier,
-                "r_hi": r_hi if math.isfinite(r_hi) else None,
-                "f_topo_mhz": f_topo_mhz,
-                "topocentric_drift_hz_s": float(shift["topocentric_drift_hz_s"]),
-                "cadences": cadences,
-                "header_audit": audit_rec,
-            }
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            return _unobserved_entry(idx, tname, _format_fetch_error(exc))
 
     def _save_snapshot() -> None:
         target_stratum = [
@@ -1397,6 +1687,21 @@ def run_census_hi(
         }
         atomic_write_json(census_path, snapshot)
 
+    def _log_progress() -> None:
+        n_done = len(entries)
+        n_total = len(targets)
+        if n_done % 25 == 0 or n_done == n_total:
+            n_q = sum(1 for r in entries.values() if r["stratum"] == "quiet_off_plane")
+            n_m = sum(1 for r in entries.values() if r["stratum"] == "moderate_hi")
+            n_b = sum(1 for r in entries.values() if r["stratum"] == "bright_hi_plane")
+            n_u = sum(1 for r in entries.values() if r["stratum"] == FIXED_POWER_UNOBSERVED_STRATUM)
+            print(
+                f"[census-hi] {n_done}/{n_total} completed | observed={n_q + n_m + n_b} "
+                f"(quiet={n_q} moderate={n_m} bright={n_b}) | unobserved={n_u} | "
+                f"cached_sessions={session_cache.n_cached}",
+                flush=True,
+            )
+
     if todo:
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
             futs = {pool.submit(_process_one, item): item[1] for item in todo}
@@ -1405,8 +1710,10 @@ def run_census_hi(
                 with lock:
                     entries[rec["target_name"]] = rec
                     _save_snapshot()
+                    _log_progress()
     else:
         _save_snapshot()
+        _log_progress()
     return census_path
 
 
@@ -1831,6 +2138,17 @@ def execute_live_campaign(
             # Discard raw arrays immediately so peak memory & disk stay bounded.
             del on_scans, off_scans
 
+    def _log_live_progress() -> None:
+        n_done = len(completed)
+        n_total = len(tasks)
+        if n_done % 10 == 0 or n_done == n_total:
+            n_inj = sum(1 for r in completed.values() if r["kind"] == "injection")
+            n_dec = sum(1 for r in completed.values() if r["kind"] == "decoy")
+            print(
+                f"[run-live] {n_done}/{n_total} cadences completed (inj={n_inj}, decoys={n_dec})",
+                flush=True,
+            )
+
     if pending:
         if int(workers) <= 1:
             for t in pending:
@@ -1838,6 +2156,7 @@ def execute_live_campaign(
                 completed[out["task_id"]] = out
                 ckpt["completed"] = completed
                 atomic_write_json(ckpt_path, ckpt)
+                _log_live_progress()
         else:
             with ThreadPoolExecutor(max_workers=int(workers)) as pool:
                 futs = {pool.submit(_run_one_task, t): t["task_id"] for t in pending}
@@ -1847,6 +2166,7 @@ def execute_live_campaign(
                         completed[out["task_id"]] = out
                         ckpt["completed"] = completed
                         atomic_write_json(ckpt_path, ckpt)
+                        _log_live_progress()
 
     if len(completed) < len(tasks):
         return None
