@@ -19,7 +19,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from conftest import ROOT
+from conftest import ROOT, assert_toolchain_digest
 from fermi_desk.cli import app
 from fermi_desk.errors import DoubleCountingError, ProvenanceError, SchemaValidationError
 from fermi_desk.inference import background_field as bgf
@@ -68,6 +68,10 @@ LOCKED = {
     ),
 }
 CANONICAL_THIN_DISK_FLAT = "4b70118aaded7861cb14d77379843dfacec2d4c517bbce5efc9654e139fbc269"
+CANONICAL_THIN_DISK_FLAT_BY_SCIPY = {
+    "1.17": CANONICAL_THIN_DISK_FLAT,
+    "1.18": "663b1c9acd303d17a57becb537ae8978b01da45e22d5ae42728089f6f62247cf",
+}
 GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 JOB = next(j for j in JOB_DEFINITIONS if j.job_id == runners.BACKGROUND_JOB_ID)
 
@@ -355,15 +359,22 @@ def test_default_policy_still_reproduces_the_canonical_hash_and_holds_the_extens
         ir_pair=IR_PAIR,
     )
     rec = run_comparison(graph, cfg)
-    assert results_digest(rec) == CANONICAL_THIN_DISK_FLAT
+    assert_toolchain_digest(
+        results_digest(rec),
+        CANONICAL_THIN_DISK_FLAT_BY_SCIPY,
+        label="thin_disk_2d/flat_probability",
+    )
     assert rec["pointing_merge_policy"] == REJECT_DUPLICATE_POINTING_GROUP
     assert rec["merge_provenance"] is None and rec["background_field"] is None
     (held,) = rec["held_out_extension_surveys"]
     assert held["survey_id"] == EXT and held["parent_pointing_survey_id"] == PARENT
     assert "NOT in this run" in held["reason"]
-    head = rec["results"]["headline"]["headline"]
+    bf = rec["results"]["headline"]
+    head = bf["headline"]
     assert head["policy"] == HEADLINE_VERIFIED and head["terms"] == ["earth_unreached", "radio"]
-    assert rec["headline_log10_bf"] == pytest.approx(-8.04966e-05, rel=1e-5)
+    assert abs(rec["headline_log10_bf"] - (-8.049657923411398e-05)) <= 1e-12
+    assert abs(bf["log10_bf_by_term"]["earth_unreached"] - (-8.673617379884035e-19)) <= 1e-12
+    assert abs(bf["log10_bf_by_term"]["radio"] - (-8.049657923411312e-05)) <= 1e-12
     assert [s["id"] for s in rec["active_surveys"] if s["channel"] == "radio"] == [PARENT]
 
 

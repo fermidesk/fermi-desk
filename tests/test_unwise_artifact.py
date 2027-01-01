@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime
 
@@ -187,13 +188,63 @@ def test_freeze_precedes_every_withheld_fetch(gate):
 
 
 # ---------------------------------------------------------- offline recomputation
+def _assert_matches(
+    actual,
+    expected,
+    *,
+    float_tol_keys: frozenset[str],
+    in_tol: bool = False,
+    path: str = "root",
+) -> None:
+    """Assert exact equality everywhere except explicitly audited 1-ULP float fields."""
+    assert type(actual) is type(expected), (
+        f"type mismatch at {path}: {type(actual)} != {type(expected)}"
+    )
+    if isinstance(actual, dict):
+        assert set(actual) == set(expected), f"key mismatch at {path}"
+        for key in actual:
+            _assert_matches(
+                actual[key],
+                expected[key],
+                float_tol_keys=float_tol_keys,
+                in_tol=in_tol or key in float_tol_keys,
+                path=f"{path}.{key}",
+            )
+    elif isinstance(actual, list):
+        assert len(actual) == len(expected), f"length mismatch at {path}"
+        for idx, (a, e) in enumerate(zip(actual, expected, strict=True)):
+            _assert_matches(
+                a,
+                e,
+                float_tol_keys=float_tol_keys,
+                in_tol=in_tol,
+                path=f"{path}[{idx}]",
+            )
+    elif isinstance(actual, float) and in_tol:
+        assert math.isclose(actual, expected, rel_tol=1e-14, abs_tol=1e-15), (
+            f"1-ULP float bound drift at {path}: {actual!r} != {expected!r}"
+        )
+    else:
+        assert actual == expected, f"exact mismatch at {path}: {actual!r} != {expected!r}"
+
+
 def test_all_screens_and_both_centroid_floors_recompute_offline(graph, gate, raw):
     doc = json.loads(raw)
     got = uf.recompute_unwise_gate(doc)
     rec = gate.record
     assert got["frozen_state_sha256"] == rec.frozen_state_sha256
-    assert got["summary"] == doc["withheld"]["summary"]
-    assert got["screens"] == doc["frozen_screens"]["screens"]
+    _assert_matches(
+        got["summary"],
+        doc["withheld"]["summary"],
+        float_tol_keys=frozenset({"clopper_pearson_95", "arm_a_clopper_pearson_95"}),
+        path="summary",
+    )
+    _assert_matches(
+        got["screens"],
+        doc["frozen_screens"]["screens"],
+        float_tol_keys=frozenset({"threshold_arcsec_at_calibration_median_snr"}),
+        path="screens",
+    )
     assert got["torus_covariance_max_abs_diff"] <= 1e-9 * rec.noise_model.variance_inflation
     # Positive-definite pixel covariance: eigenvalues >= shrinkage * V(0) > 0.
     assert got["minimum_eigenvalue_bound"] >= got["minimum_eigenvalue_required"] * (1 - 1e-9) > 0

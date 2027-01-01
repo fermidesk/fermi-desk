@@ -6,7 +6,7 @@
 
 **Live Observatory:** [fermidesk.org](https://fermidesk.org) · **Permanent Archive:** [doi:10.5281/zenodo.25074921](https://doi.org/10.5281/zenodo.25074921)
 
-An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.4.1`).
+An offline-reproducible **empirical constraint engine and Bayesian Optimal Experimental Design (BOED) desk** for the Fermi paradox (`v0.4.2`).
 
 Instead of cataloging verbal hypotheses or static Drake Equation sliders, this repository encodes Galactic-scale Fermi resolutions as parameterized probability models over a shared physical registry, evaluates them against SHA-256-locked astronomical catalogs and archive calibrations, audits catalog and geometric assumptions adversarially, and ranks the highest-leverage next archival queries and diagnostic compute sweeps by **Expected Information Gain (bits per hour)** and **diagnostic priority**.
 
@@ -45,7 +45,7 @@ Since `v0.3.1` the desk discloses detail progressively: a slim header with a `Pr
 
 ---
 
-## Verified Empirical Results (`v0.4.1`)
+## Verified Empirical Results (`v0.4.2`)
 
 Null verdicts and out-of-sample screen failures are first-class outputs here, never tuned away:
 
@@ -68,7 +68,7 @@ Null verdicts and out-of-sample screen failures are first-class outputs here, ne
 
 ## Why Infrared and Distance-Scaled Radio Remain Quarantined
 
-Two channels stay out of the verified headline in `v0.4.1`: `infrared`, and radio under `distance_scaled_eirp` (alongside merged-background `fixed_power_eirp`, which stays `illustrative_calibration` because `off_axis_recovery_verified` is `false`; primaries-only `fixed_power_eirp` is now promoted to `verified_channels_only` via the blinded `reproduced_archive` recovery artifact). The release statement:
+Two channels stay out of the verified headline in `v0.4.2`: `infrared`, and radio under `distance_scaled_eirp` (alongside merged-background `fixed_power_eirp`, which stays `illustrative_calibration` because `off_axis_recovery_verified` is `false`; primaries-only `fixed_power_eirp` is now promoted to `verified_channels_only` via the blinded `reproduced_archive` recovery artifact). The release statement:
 
 > The infrared channel remains in illustrative calibration. JWST identified background galaxies at two candidate positions. Our W3 experiments measure how often close blends survive screening, while the number expected to enter the selected stellar sample remains uncertain enough to reverse the model ranking. For radio, we can report the sensitivity of the archived Breakthrough Listen observations to explicitly defined beacon powers. A conditional comparison becomes eligible once recovery for that signal class is validated. The archive does not determine the distribution of transmitter powers in the Galaxy.
 
@@ -146,7 +146,7 @@ uv run fermi-desk serve --host 0.0.0.0 --read-only     # LAN/public bind: queue 
 
 `serve` fails closed (exit code `2`) on any non-loopback `--host` unless `--read-only` is passed, preventing unauthenticated synchronous compute jobs from being exposed over the network.
 
-### Production Read-Only Serving (Docker, `v0.4.1`)
+### Production Read-Only Serving (Docker, `v0.4.2`)
 
 ```bash
 # The image runs `fermi-desk validate` and `fermi-desk queue rebuild` at build time, then serves as a non-root user
@@ -154,8 +154,8 @@ docker compose build --build-arg GIT_SHA="$(git rev-parse HEAD)" && docker compo
 curl -s http://127.0.0.1:8000/api/health
 
 # Or build and run the image directly (as in the Dockerfile header)
-docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.4.1 .
-docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.4.1
+docker build --build-arg GIT_SHA="$(git rev-parse HEAD)" -t fermi-desk:0.4.2 .
+docker run --rm -p 8000:8000 --read-only --tmpfs /tmp fermi-desk:0.4.2
 
 # The container's command; the same line works without Docker after `fermi-desk queue rebuild` and a web build
 uv run fermi-desk serve --host 0.0.0.0 --port 8000 --read-only --prewarm --allowed-seeds 42 --static-dir web/dist

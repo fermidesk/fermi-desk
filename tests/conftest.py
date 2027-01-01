@@ -90,3 +90,39 @@ def rate(x: float) -> u.Quantity:
 
 def frac(x: float) -> u.Quantity:
     return x * u.dimensionless_unscaled
+
+
+def scipy_minor_version() -> str:
+    """Return the installed SciPy ``major.minor`` string (e.g. ``'1.17'`` or ``'1.18'``)."""
+    import scipy
+
+    parts = scipy.__version__.split(".")
+    return f"{parts[0]}.{parts[1]}" if len(parts) >= 2 else scipy.__version__
+
+
+def assert_toolchain_digest(
+    actual: str,
+    digests_by_scipy_minor: dict[str, str],
+    *,
+    label: str = "results_sha256",
+) -> None:
+    """Verify a raw-float SHA-256 digest against audited SciPy minor-version pins (ruling v0.4.2-R1).
+
+    On a pinned SciPy minor version (e.g. ``'1.17'`` or ``'1.18'``), requires exact
+    equality with that toolchain's audited digest. On any other SciPy version, falls back
+    strictly to membership in the audited digest set and fails hard on any unrecognized
+    digest.
+    """
+    minor = scipy_minor_version()
+    expected = digests_by_scipy_minor.get(minor)
+    if expected is not None:
+        assert actual == expected, (
+            f"{label} mismatch on SciPy {minor}: got {actual!r}, expected {expected!r} "
+            f"(audited pins: {digests_by_scipy_minor!r})"
+        )
+        return
+    audited = frozenset(digests_by_scipy_minor.values())
+    assert actual in audited, (
+        f"{label} {actual!r} on SciPy {minor} does not match any audited toolchain pin "
+        f"{digests_by_scipy_minor!r}"
+    )

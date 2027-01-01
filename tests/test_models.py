@@ -12,7 +12,7 @@ import yaml
 from astropy.coordinates import ICRS, Galactocentric, SkyCoord
 from typer.testing import CliRunner
 
-from conftest import ROOT, frac, rate
+from conftest import ROOT, assert_toolchain_digest, frac, rate
 from fermi_desk.cli import app
 from fermi_desk.errors import GeometryError, UnitValidationError
 from fermi_desk.inference.engine import (
@@ -280,11 +280,38 @@ def test_unconditioned_run_includes_solar_system_jointly(graph):
 # ================================================================== v0.2.0 finite disk
 R_GAL, R_0, R_D = 15.0 * u.kpc, 8.178 * u.kpc, 2.6 * u.kpc
 # docs/PLANNING_LEDGER.md Sec. 3 (seed 42). Recorded under receipt schema v4; receipt schema
-# v5 (v0.2.1) adds merge-policy fields OUTSIDE `results`, so the hashes must not move.
+# v5 (v0.2.1) and v6 (v0.4.0a) add metadata OUTSIDE `results`, so hashes only vary by 1-ULP
+# SciPy minor-version special-function rounding (ruling v0.4.2-R1).
 CANONICAL_SHA256 = {
-    "thin_disk_2d": "4b70118aaded7861cb14d77379843dfacec2d4c517bbce5efc9654e139fbc269",
-    "thick_disk_3d": "be2053912fc0a1d6970878a473dc3ee37d92d62f7904e73dfe369762634f5d41",
-    "finite_disk_3d": "87a746589ac07447fdad129f335cd32f164dc11e170220f7a7a81ce0b13b9422",
+    "thin_disk_2d": {
+        "1.17": "4b70118aaded7861cb14d77379843dfacec2d4c517bbce5efc9654e139fbc269",
+        "1.18": "663b1c9acd303d17a57becb537ae8978b01da45e22d5ae42728089f6f62247cf",
+    },
+    "thick_disk_3d": {
+        "1.17": "be2053912fc0a1d6970878a473dc3ee37d92d62f7904e73dfe369762634f5d41",
+        "1.18": "20b57eee0bef5d2e0a41e722f80cd9fb4ad056b655bd45e0ba5793d474dd5a38",
+    },
+    "finite_disk_3d": {
+        "1.17": "87a746589ac07447fdad129f335cd32f164dc11e170220f7a7a81ce0b13b9422",
+        "1.18": "b4870860310ebf9a1ff217138c12928b284e5d6a95e9802bd162dc4758afb78b",
+    },
+}
+CANONICAL_SCALARS = {
+    "thin_disk_2d": (
+        -8.049657923411398e-05,
+        -8.673617379884035e-19,
+        -8.049657923411312e-05,
+    ),
+    "thick_disk_3d": (
+        9.623222402587767e-05,
+        1.4958727391119805e-04,
+        -5.335504988532038e-05,
+    ),
+    "finite_disk_3d": (
+        -4.064041388682369e-03,
+        -4.012612044568984e-03,
+        -5.142934411338498e-05,
+    ),
 }
 
 
@@ -323,7 +350,16 @@ def test_canonical_v01x_baselines_are_byte_identical(graph, geometry):
         ir_pair=("quiet_expanders", "partial_dyson_conspicuous"),
     )
     rec = run_comparison(graph, cfg)
-    assert results_digest(rec) == CANONICAL_SHA256[geometry]
+    assert_toolchain_digest(
+        results_digest(rec),
+        CANONICAL_SHA256[geometry],
+        label=f"{geometry}/flat_probability",
+    )
+    ref_head, ref_earth, ref_radio = CANONICAL_SCALARS[geometry]
+    bf_terms = rec["results"]["headline"]["log10_bf_by_term"]
+    assert abs(rec["headline_log10_bf"] - ref_head) <= 1e-12
+    assert abs(bf_terms["earth_unreached"] - ref_earth) <= 1e-12
+    assert abs(bf_terms["radio"] - ref_radio) <= 1e-12
     # Receipt schema v6 (v0.4.0a): new metadata lives beside `results`, never inside it.
     assert rec["receipt_schema_version"] == 6
     assert rec["pointing_merge_policy"] == "reject_duplicate_pointing_group"
@@ -542,3 +578,25 @@ def test_lookback_sweep_job_reports_finite_disk_validity(graph):
     fast = {r["lookback_gyr"]: r for r in res["rows"] if r["geometry"] == "finite_disk_3d"}
     p_fast = fast[1.0e-2]["hypotheses"]["rare_fast_expanders"]["p_earth_reached"]
     assert 0 < p_fast < 0.01  # the infinite disk would give ~1 at 10 Myr
+
+
+def test_toolchain_digest_helper_enforces_exact_minor_and_audited_fallback(monkeypatch):
+    """Ruling v0.4.2-R1: pinned SciPy minor matches strictly; future versions check the audited set."""
+    import scipy
+
+    pins = {"1.17": "a" * 64, "1.18": "b" * 64}
+    monkeypatch.setattr(scipy, "__version__", "1.17.1")
+    assert_toolchain_digest("a" * 64, pins)
+    with pytest.raises(AssertionError, match=r"SciPy 1\.17"):
+        assert_toolchain_digest("b" * 64, pins)
+
+    monkeypatch.setattr(scipy, "__version__", "1.18.1")
+    assert_toolchain_digest("b" * 64, pins)
+    with pytest.raises(AssertionError, match=r"SciPy 1\.18"):
+        assert_toolchain_digest("a" * 64, pins)
+
+    monkeypatch.setattr(scipy, "__version__", "1.19.0")
+    assert_toolchain_digest("a" * 64, pins)
+    assert_toolchain_digest("b" * 64, pins)
+    with pytest.raises(AssertionError, match="does not match any audited toolchain pin"):
+        assert_toolchain_digest("c" * 64, pins)

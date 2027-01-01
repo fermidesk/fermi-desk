@@ -380,7 +380,12 @@ def test_beam_sharing_pairs_are_structured_receipt_records(graph):
 def test_cosmic_table3_integrity_audit_and_validation(graph):
     f = audit_cosmic_table3_integrity(graph)
     assert (f.check, f.status, f.severity) == ("cosmic_table3_integrity", "finding", "warning")
+    assert f.summary.startswith(
+        "VLA COSMIC Table 3 (Myburgh et al. 2026, arXiv:2608.18275) gated ("
+    )
+    assert f.summary.count("VLA COSMIC Table 3") == 1
     d = f.details
+    assert d["survey_reference"] == "Myburgh et al. 2026, arXiv:2608.18275, VLA COSMIC Table 3"
     assert d["data_tier"] == "published_catalog"
     assert d["ingest_gate_status"] == "hold_physical_eirp_ingest"
     assert d["target_milestone"] == "v0.5.0"

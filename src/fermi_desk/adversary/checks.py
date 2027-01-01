@@ -1070,11 +1070,18 @@ def audit_cosmic_table3_integrity(
 
     status = "fail" if problems else "finding"
     severity = "critical" if problems else "warning"
+    label = "VLA COSMIC Table 3"
+    ref_display = rec.survey_reference.strip()
+    if ref_display.endswith(f", {label}"):
+        ref_display = ref_display[: -len(f", {label}")].strip()
+    elif ref_display == label:
+        ref_display = ""
+    header = f"{label} ({ref_display})" if ref_display else label
     summary = (
         "; ".join(problems)
         if problems
         else (
-            f"VLA COSMIC Table 3 ({rec.survey_reference}) gated ({rec.ingest_gate_status}, "
+            f"{header} gated ({rec.ingest_gate_status}, "
             f"target {rec.target_milestone}): flux ratio {anchor.flux_limit_band_b_jy:.2f}/"
             f"{anchor.flux_limit_band_a_jy:.2f} Jy = {computed_ratio:.3f} conflicts with printed "
             f"{anchor.band_b_ghz:g}/{anchor.band_a_ghz:g} GHz EIRP ratio "

@@ -23,7 +23,7 @@ from astropy.coordinates import SkyCoord
 from scipy.stats import beta
 from typer.testing import CliRunner
 
-from conftest import ROOT, NetworkBlockedError
+from conftest import ROOT, NetworkBlockedError, assert_toolchain_digest
 from fermi_desk.cli import app
 from fermi_desk.errors import (
     IntakeSchemaError,
@@ -140,8 +140,8 @@ def test_no_zenodo_json_no_claude_md_one_concept_doi_and_one_pinned_trust_root()
     # v0.3.3: the minted Zenodo Concept DOI is pinned, exactly once.
     assert citation.lower().count("doi") == 1 and f'doi: "{CITATION_CONCEPT_DOI}"' in citation
     assert CITATION_CONCEPT_DOI == "10.5281/zenodo.25074921"
-    assert 'version: "0.4.1"' in citation
-    assert 'version = "0.4.1"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "0.4.2"' in citation
+    assert 'version = "0.4.2"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
 
 # ================================================================== pure arithmetic
@@ -905,7 +905,7 @@ def test_validate_fails_on_a_missing_citation_a_wrong_doi_or_a_zenodo_json(data_
     extra = text + 'identifiers:\n  - type: doi\n    value: "10.5281/zenodo.0000000"\n'
     (data_copy / "CITATION.cff").write_text(extra, "utf-8")
     assert not citation(data_copy).ok and "further DOI" in citation(data_copy).detail
-    (data_copy / "CITATION.cff").write_text(text.replace('"0.4.1"', '"0.4.2"'), "utf-8")
+    (data_copy / "CITATION.cff").write_text(text.replace('"0.4.2"', '"0.4.3"'), "utf-8")
     assert not citation(data_copy).ok and "package version" in citation(data_copy).detail
     (data_copy / "CITATION.cff").write_text(text.replace("fermidesk/fermi-desk", "x/y"), "utf-8")
     assert not citation(data_copy).ok
@@ -1156,8 +1156,13 @@ def test_the_canonical_cell_reproduces_the_v0_2_3_marginalised_baseline(graph, m
     assert out["earth_unreached"] == pytest.approx(-0.0855352, abs=5e-8)
     assert out["radio"] == pytest.approx(-1.21949e-04, abs=5e-10)
     assert out["local_approx_status"] == "valid_finite_galaxy"
-    assert out["results_sha256"] == (
-        "3ba2dc62f5c545247b2f5addfb39d0e7d9a213ba28f6386b5e18167e60a45bad"
+    assert_toolchain_digest(
+        out["results_sha256"],
+        {
+            "1.17": "3ba2dc62f5c545247b2f5addfb39d0e7d9a213ba28f6386b5e18167e60a45bad",
+            "1.18": "76e5da3b583f92fe3a7a0a3e98bda3c635bff9b5dade809b185e15a10e2ccf4d",
+        },
+        label="mission1/rgal15_uniform",
     )
     assert result["decision"] == "qualified_null"  # of this one cell: |BF| < 0.5
 
