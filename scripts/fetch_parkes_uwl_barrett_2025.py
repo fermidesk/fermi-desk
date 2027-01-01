@@ -49,8 +49,6 @@ import math
 import re
 import sys
 import tarfile
-import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
@@ -63,6 +61,7 @@ import astropy.units as u
 import numpy as np
 import yaml
 from astropy.coordinates import SkyCoord
+from astropy.time import Time
 
 from fermi_desk.errors import FermiDeskError, SchemaValidationError
 from fermi_desk.inference.engine import canonical_sha256, git_state
@@ -86,40 +85,43 @@ SURVEY_ID = "parkes_uwl_barrett_2025"
 POINTING_GROUP_ID = "parkes_uwl_barrett_2025_eclipse"
 ARXIV_ID = "2506.13459"
 ARXIV_SOURCE_URL = f"https://arxiv.org/src/{ARXIV_ID}"
-UA = "fermi-desk-parkes-uwl-fetch/0.5.0a (MIT)"
+UA = "fermi-desk-parkes-uwl-fetch/0.5.0 (MIT)"
 SOURCE_CITATION = (
     "Barrett et al. 2025, arXiv:2506.13459 (CC BY 4.0) — Parkes Murriyang UWL "
-    "exoplanet-eclipse narrowband technosignature search (27 targets / 25 sessions)"
+    "exoplanet-eclipse narrowband technosignature search (27 exoplanets / 25 sessions; "
+    "22 analyzed host stars across 24 sessions excluding corrupt TIC 251852984)"
 )
 
 CACHE_DIR = ROOT / "data/cache/parkes_uwl_barrett_2025"
 OUT_DIR = ROOT / "runs/parkes_uwl_barrett_2025"
 DEFAULT_CATALOG_OUT = ROOT / "data/catalogs/parkes_uwl_barrett_2025_targets.csv"
-DEFAULT_LEDGER_OUT = ROOT / "data/calibrations/parkes_uwl_barrett_2025_ledger.json"
+DEFAULT_LEDGER_OUT = ROOT / "data/catalogs/parkes_uwl_barrett_2025_ledger.json"
 DEFAULT_SURVEY_OUT = ROOT / "data/surveys/parkes_uwl_barrett_2025.yaml"
 
-# Nominal Parkes Murriyang UWL receiver parameters (Hobbs et al. 2020; Barrett et al. 2025).
+# Published Parkes Murriyang UWL receiver & turboSETI parameters
+# (Hobbs et al. 2020; Barrett et al. 2025, arXiv:2506.13459 §3-§4.1.1).
 PARKES_UWL_FREQ_MIN_MHZ = 704.0
 PARKES_UWL_FREQ_MAX_MHZ = 4032.0
 PARKES_UWL_BEAM_FWHM_ARCMIN = 14.4  # 64 m dish at ~1.4 GHz reference band
-PARKES_UWL_CHANNEL_BW_HZ = 2.79  # typical BL/Parkes high-res narrowband channel
-PARKES_UWL_SNR_THRESHOLD = 10.0
-PARKES_UWL_DRIFT_RANGE_HZ_S = (-4.0, 4.0)
-PARKES_UWL_DEFAULT_SEFD_JY = 35.0
-PARKES_UWL_DEFAULT_INT_S = 300.0
+PARKES_UWL_CHANNEL_BW_HZ = 2.0  # Barrett et al. (2025) §4.1.1 B = 2 Hz
+PARKES_UWL_SNR_THRESHOLD = 10.0  # Barrett et al. (2025) §3 / §4.1.1 S/N_min = 10
+PARKES_UWL_DRIFT_RANGE_HZ_S = (-4.0, 4.0)  # Barrett et al. (2025) §3 max drift +/-4 Hz/s
+PARKES_UWL_DEFAULT_SEFD_JY = 33.0  # Barrett et al. (2025) §4.1.1 minimum median SEFD at 1664 MHz
+PARKES_UWL_DEFAULT_INT_S = 300.0  # Barrett et al. (2025) §4.1.1 5-minute cadence
 NPOL_RATIO_REL_TOL = 0.01  # 1% rounding tolerance around sqrt(2) (e.g. 1.34e12 / 9.46e11 = 1.4165)
+EIRP_PRINT_REL_TOL = 0.01  # 1% rounding tolerance for 3-sig-fig printed EIRP_min values
 MAX_CONSECUTIVE_FAILURES = 3
 SYNTHETIC_ID_BASE = 9_500_000_000_000_000_000
 
 TAP_ENDPOINTS = {
-    "ari": {
-        "url": "https://gaia.ari.uni-heidelberg.de/tap/sync",
-        "label": "ARI Heidelberg Gaia TAP (gaia.ari.uni-heidelberg.de)",
-        "gaia_source": "gaiadr3.gaia_source",
-    },
     "esa": {
         "url": "https://gea.esac.esa.int/tap-server/tap/sync",
         "label": "ESA Gaia Archive TAP (gea.esac.esa.int)",
+        "gaia_source": "gaiadr3.gaia_source",
+    },
+    "ari": {
+        "url": "https://gaia.ari.uni-heidelberg.de/tap/sync",
+        "label": "ARI Heidelberg Gaia TAP (gaia.ari.uni-heidelberg.de)",
         "gaia_source": "gaiadr3.gaia_source",
     },
 }
@@ -230,7 +232,7 @@ def verify_physics_integrity(
     ceiling = min(float(rec.domain_quarantine_max_pc), float(domain_quarantine_max_pc))
     beam_map = {r.beam_id: r for r in rec.rows}
 
-    # Check 2: positive distances & extragalactic quarantine.
+    # Check 2: positive distances, extragalactic quarantine, and printed EIRP_min reconciliation.
     for link in rec.target_beam_links:
         if not (math.isfinite(link.distance_pc) and link.distance_pc > 0.0):
             failures.append(f"{link.target_name}: non-positive distance_pc={link.distance_pc}")
@@ -241,6 +243,19 @@ def verify_physics_integrity(
                 f"{link.target_name}: extragalactic target (d={link.distance_pc} pc, "
                 f"class={link.source_class!r}) not quarantined"
             )
+        if link.domain_status == "galactic_stellar" and link.printed_eirp_min_w is not None:
+            bm = beam_map[link.beam_id]
+            e_calc = float(
+                radio.min_detectable_eirp(link.distance_pc * u.pc, bm.min_detectable_flux).to_value(
+                    u.W
+                )
+            )
+            if not math.isclose(link.printed_eirp_min_w, e_calc, rel_tol=EIRP_PRINT_REL_TOL):
+                failures.append(
+                    f"{link.target_name} ({link.beam_id}): printed_eirp_min_w="
+                    f"{link.printed_eirp_min_w:.4g} W disagrees with computed "
+                    f"{e_calc:.4g} W (rel_tol={EIRP_PRINT_REL_TOL})"
+                )
 
     # Check 3: single-pol vs. dual-pol sqrt(2) sensitivity ratio across multi-epoch stars.
     npol_checks: list[dict[str, Any]] = []
@@ -436,7 +451,7 @@ def build_ledger_and_catalog(
     )
     catalog_rows = [
         {
-            "target_name": star.target_name,
+            "target_name": star.target_name.split(" / ", 1)[0].strip(),
             "ra_deg": f"{star.ra_deg:.6f}",
             "dec_deg": f"{star.dec_deg:.6f}",
             "dist_pc": f"{star.distance.to_value(u.pc):.6f}",
@@ -594,12 +609,12 @@ def build_synthetic_dry_run_rows(seed: int = 42) -> list[RawParkesRow]:
 
 
 # ----------------------------------------------------------- live parser helpers
-_SEXAGESIMAL_RA_RE = re.compile(r"(\d{1,2})[:h\s]+(\d{1,2})[:m\s]+(\d{1,2}(?:\.\d+)?)")
-_SEXAGESIMAL_DEC_RE = re.compile(r"([+-]?\d{1,2})[:d\s]+(\d{1,2})[:m\s]+(\d{1,2}(?:\.\d+)?)")
+_TNOTE_RE = re.compile(r"\\tnote\{[^}]+\}")
+_EIRP_TEX_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*\\times\s*10\^\{([+-]?[0-9]+)\}")
 
 
 def parse_coordinate_deg(ra_str: str, dec_str: str) -> tuple[float, float]:
-    """Parse sexagesimal or decimal RA/Dec into ICRS degrees."""
+    """Parse sexagesimal (including ``00h41m22.68s`` / ``-37d20m34.80s``) or decimal RA/Dec."""
     ra_s = ra_str.strip()
     dec_s = dec_str.strip()
     try:
@@ -609,35 +624,160 @@ def parse_coordinate_deg(ra_str: str, dec_str: str) -> tuple[float, float]:
             raise SchemaValidationError(f"Coordinates out of range: ({ra_val}, {dec_val})")
         return ra_val, dec_val
     except ValueError:
-        coord = SkyCoord(f"{ra_s} {dec_s}", unit=(u.hourangle, u.deg), frame="icrs")
+        coord = SkyCoord(ra_s, dec_s, unit=(u.hourangle, u.deg), frame="icrs")
         return float(coord.ra.deg % 360.0), float(coord.dec.deg)
 
 
-def parse_barrett_2025_latex_table(tex_source: str) -> list[dict[str, Any]]:
-    """Extract target observation rows from Barrett et al. (2025, arXiv:2506.13459) Table 1 LaTeX.
+def _jd_to_iso_utc(jd: float) -> str:
+    return str(Time(jd, format="jd", scale="utc").utc.isot) + "Z"
 
-    Parses ``\\begin{tabular}`` blocks containing target labels (TIC/TOI/GJ/HD/HIP),
-    coordinates, distances, polarization count, and EIRP limits. Raises
-    ``SchemaValidationError`` if no valid Table 1 rows are extracted.
+
+def parse_barrett_2025_latex_table(tex_source: str) -> dict[str, Any]:
+    """Parse Barrett et al. (2025, arXiv:2506.13459) Table 1 (``tab:TSI``) LaTeX source.
+
+    Handles:
+    - Multi-planet shared-session continuation rows (``HD 108236 b-e`` on ``TIC 260647166``;
+      ``TOI 836.01/.02`` on ``TIC 440887364``).
+    - Multi-epoch continuation rows (``TIC 370133522`` single-pol & dual-pol epochs;
+      ``TIC 80166433`` two single-pol epochs).
+    - Single-polarization ``*`` markers (``n_pol=1`` vs. default ``n_pol=2``).
+    - Corrupt/unanalyzed observations with blank ``EIRP_min`` (``TIC 251852984`` /
+      ``TIC 323.01``, Table 1 footnote ``b``), which are recorded in
+      ``excluded_corrupt_targets`` and never assigned a fabricated null limit.
     """
-    rows: list[dict[str, Any]] = []
-    for raw_line in tex_source.splitlines():
+    m = re.search(
+        r"\\label\{tab:TSI\}.*?\\begin\{tabular\}\{[^}]+\}(.*?)\\end\{tabular\}",
+        tex_source,
+        re.S,
+    )
+    body = m.group(1) if m is not None else tex_source
+
+    cur_host: str | None = None
+    cur_dist_pc: float | None = None
+    cur_ra_deg: float | None = None
+    cur_dec_deg: float | None = None
+    cur_planet: str | None = None
+    cur_obs_jd: float | None = None
+    cur_n_pol: int | None = None
+    cur_eirp_w: float | None = None
+    cur_session_id: str | None = None
+    cur_beam_id: str | None = None
+    epoch_counter_by_host: dict[str, int] = {}
+
+    analyzed_rows: list[dict[str, Any]] = []
+    excluded_corrupt: list[dict[str, Any]] = []
+    all_hosts: set[str] = set()
+    all_sessions: set[tuple[str, float]] = set()
+    all_planets: set[tuple[str, str]] = set()
+
+    for raw_line in body.splitlines():
         line = raw_line.split("%", 1)[0].strip()
-        if "&" not in line or "\\\\" not in line:
+        if "&" not in line or "\\\\" not in line or "\\headrow" in line:
             continue
-        cleaned = line.split("\\\\", 1)[0]
-        cols = [re.sub(r"\$|\{|\}|\\text[a-z]*", "", c).strip() for c in cleaned.split("&")]
-        if len(cols) < 5:
+        cols = [c.strip() for c in line.split("\\\\", 1)[0].split("&")]
+        if len(cols) < 13:
             continue
-        name = cols[0]
-        if not re.match(r"^(?:TIC|TOI|GJ|HD|HIP|LHS|WD|LTT|K2-|WASP-|HAT-)", name):
+
+        tic = _TNOTE_RE.sub("", cols[0]).strip()
+        dist_s = cols[2].strip()
+        ra_s = cols[3].strip()
+        dec_s = cols[4].strip()
+        planet_s = cols[5].strip()
+        obs_jd_s = cols[10].strip()
+        eirp_s = cols[12].strip()
+
+        if tic:
+            if not re.match(r"^(?:TIC|TOI|GJ|HD|HIP|LHS|WD|LTT|K2-|WASP-|HAT-)", tic):
+                continue
+            cur_host = tic
+            cur_dist_pc = float(dist_s)
+            cur_ra_deg, cur_dec_deg = parse_coordinate_deg(ra_s, dec_s)
+            cur_planet = planet_s or tic
+            all_hosts.add(cur_host)
+        elif cur_host is None:
             continue
-        rows.append({"raw_columns": cols, "target_name": name})
-    if not rows:
+
+        planet_label = planet_s if planet_s else (cur_planet or cur_host)
+        all_planets.add((cur_host, planet_label))
+
+        if obs_jd_s:
+            cur_obs_jd = float(obs_jd_s)
+            all_sessions.add((cur_host, cur_obs_jd))
+            epoch_idx = epoch_counter_by_host.get(cur_host, 0) + 1
+            epoch_counter_by_host[cur_host] = epoch_idx
+            jd_tag = f"{cur_obs_jd:.3f}".replace(".", "_")
+            host_slug = cur_host.replace(" ", "_")
+            cur_session_id = f"S_{host_slug}_JD{jd_tag}"
+            if eirp_s:
+                cur_n_pol = 1 if "*" in eirp_s else 2
+                em = _EIRP_TEX_RE.search(eirp_s)
+                if em is None:
+                    raise SchemaValidationError(
+                        f"Could not parse EIRP value {eirp_s!r} for {cur_host}"
+                    )
+                cur_eirp_w = float(em.group(1)) * (10.0 ** int(em.group(2)))
+                cur_beam_id = f"B_{host_slug}_E{epoch_idx}_pol{cur_n_pol}"
+            else:
+                cur_n_pol = None
+                cur_eirp_w = None
+                cur_beam_id = None
+
+        assert cur_host is not None and cur_dist_pc is not None
+        assert cur_ra_deg is not None and cur_dec_deg is not None
+        assert cur_obs_jd is not None and cur_session_id is not None
+
+        if cur_eirp_w is None or cur_n_pol is None or cur_beam_id is None:
+            excluded_corrupt.append(
+                {
+                    "host_target_name": cur_host,
+                    "planet_label": planet_label,
+                    "ra_deg": cur_ra_deg,
+                    "dec_deg": cur_dec_deg,
+                    "distance_pc": cur_dist_pc,
+                    "obs_epoch_jd": cur_obs_jd,
+                    "epoch_utc": _jd_to_iso_utc(cur_obs_jd),
+                    "reason": (
+                        "Corrupt data files upon analysis; no EIRP_min metric reported "
+                        "(Barrett et al. 2025 Table 1 footnote b; excluded from N_stars=22)"
+                    ),
+                }
+            )
+            continue
+
+        analyzed_rows.append(
+            {
+                "host_target_name": cur_host,
+                "planet_label": planet_label,
+                "target_name": f"{cur_host} / {planet_label}",
+                "session_id": cur_session_id,
+                "beam_id": cur_beam_id,
+                "ra_deg": cur_ra_deg,
+                "dec_deg": cur_dec_deg,
+                "distance_pc": cur_dist_pc,
+                "n_pol": cur_n_pol,
+                "obs_epoch_jd": cur_obs_jd,
+                "epoch_utc": _jd_to_iso_utc(cur_obs_jd),
+                "printed_eirp_min_w": cur_eirp_w,
+            }
+        )
+
+    if not analyzed_rows:
         raise SchemaValidationError(
             f"No Barrett et al. (2025, arXiv:{ARXIV_ID}) Table 1 rows parsed from LaTeX source"
         )
-    return rows
+    return {
+        "analyzed_rows": analyzed_rows,
+        "excluded_corrupt_targets": excluded_corrupt,
+        "table1_counts": {
+            "n_table1_exoplanets": len(all_planets),
+            "n_table1_sessions": len(all_sessions),
+            "n_table1_host_stars": len(all_hosts),
+            "n_excluded_corrupt_targets": len(excluded_corrupt),
+            "n_analyzed_planet_epoch_rows": len(analyzed_rows),
+            "n_analyzed_sessions": len({r["session_id"] for r in analyzed_rows}),
+            "n_analyzed_host_stars": len({r["host_target_name"] for r in analyzed_rows}),
+        },
+    }
 
 
 def _http_get_bytes(url: str, *, timeout_s: float = 60.0) -> bytes:
@@ -646,31 +786,136 @@ def _http_get_bytes(url: str, *, timeout_s: float = 60.0) -> bytes:
         return resp.read()
 
 
-def _query_gaia_id_by_cone(
-    endpoint_key: str, ra_deg: float, dec_deg: float, radius_arcsec: float = 10.0
-) -> tuple[str | None, str]:
-    """Query ARI/ESA Gaia TAP sync endpoint for the nearest DR3 source_id (exact text)."""
+def _query_gaia_batch_cones(
+    endpoint_key: str,
+    hosts: Sequence[tuple[str, float, float, float]],
+    *,
+    radius_arcsec: float = 15.0,
+) -> tuple[dict[str, dict[str, Any]], str, bytes]:
+    """Query ESA/ARI Gaia DR3 TAP in one batch ADQL query and match each host star."""
     ep = TAP_ENDPOINTS[endpoint_key]
-    radius_deg = radius_arcsec / 3600.0
+    r_deg = radius_arcsec / 3600.0
+    conds = " OR ".join(
+        f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {r_deg:.6f}))"
+        for _, _, ra, dec in hosts
+    )
     adql = (
-        f"SELECT TOP 1 source_id, ra, dec, parallax, parallax_error "
-        f"FROM {ep['gaia_source']} "
-        f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), "
-        f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {radius_deg:.7f})) "
-        f"ORDER BY DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra_deg:.7f}, {dec_deg:.7f})) ASC"
+        f"SELECT source_id, ra, dec, parallax, parallax_error, ruwe, phot_g_mean_mag "
+        f"FROM {ep['gaia_source']} WHERE {conds}"
     )
     params = urllib.parse.urlencode(
         {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}
     ).encode("utf-8")
     req = urllib.request.Request(ep["url"], data=params, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=60.0) as resp:
-        text = resp.read().decode("utf-8")
-    reader = csv.DictReader(io.StringIO(text))
-    for row in reader:
-        sid = (row.get("source_id") or "").strip()
-        if _GAIA_ID_RE.match(sid):
-            return sid, adql
-    return None, adql
+    with urllib.request.urlopen(req, timeout=90.0) as resp:
+        raw_bytes = resp.read()
+    text = raw_bytes.decode("utf-8")
+    gaia_rows = list(csv.DictReader(io.StringIO(text)))
+
+    resolved: dict[str, dict[str, Any]] = {}
+    fetched_utc = datetime.now(UTC).isoformat()
+    adql_sha = hashlib.sha256(adql.encode("utf-8")).hexdigest()
+    for host, d_pc, ra_deg, dec_deg in hosts:
+        sc = SkyCoord(ra_deg * u.deg, dec_deg * u.deg)
+        cands: list[tuple[bool, float, float, dict[str, Any]]] = []
+        for gr in gaia_rows:
+            sid = (gr.get("source_id") or "").strip()
+            if not _GAIA_ID_RE.match(sid):
+                continue
+            gc = SkyCoord(float(gr["ra"]) * u.deg, float(gr["dec"]) * u.deg)
+            sep_arcsec = float(sc.separation(gc).arcsec)
+            if sep_arcsec > radius_arcsec:
+                continue
+            plx = float(gr["parallax"]) if gr.get("parallax") else None
+            d_gaia = (1000.0 / plx) if (plx is not None and plx > 0.0) else None
+            gmag = float(gr["phot_g_mean_mag"]) if gr.get("phot_g_mean_mag") else 99.0
+            ruwe = float(gr["ruwe"]) if gr.get("ruwe") else None
+            dist_consistent = d_gaia is not None and abs(d_gaia - d_pc) / d_pc <= 0.15
+            cands.append(
+                (
+                    not dist_consistent,
+                    sep_arcsec > 2.0,
+                    gmag,
+                    {
+                        "gaia_dr3_source_id": sid,
+                        "ra_deg_gaia": float(gr["ra"]),
+                        "dec_deg_gaia": float(gr["dec"]),
+                        "sep_arcsec": sep_arcsec,
+                        "parallax_mas": plx,
+                        "distance_gaia_pc": d_gaia,
+                        "ruwe": ruwe,
+                        "phot_g_mean_mag": gmag if gmag < 99.0 else None,
+                        "adql_sha256": adql_sha,
+                        "fetched_at_utc": fetched_utc,
+                    },
+                )
+            )
+        cands.sort(key=lambda item: (item[0], item[1], item[2], item[3]["sep_arcsec"]))
+        if not cands:
+            raise SchemaValidationError(
+                f"No Gaia DR3 source matched within {radius_arcsec} arcsec of {host} "
+                f"({ra_deg:.5f}, {dec_deg:.5f})"
+            )
+        resolved[host] = cands[0][3]
+    return resolved, adql, raw_bytes
+
+
+def _compute_bl692_overlap(
+    catalog_rows: Sequence[Mapping[str, Any]], *, root: Path = ROOT
+) -> dict[str, Any]:
+    """Audit exact cross-survey star overlap against locked ``bl_692_targets.csv``."""
+    bl_path = root / "data/catalogs/bl_692_targets.csv"
+    bl_rows = list(csv.DictReader(bl_path.open(encoding="utf-8")))
+    bl_by_gid = {
+        r["gaia_dr3_source_id"].strip(): r["target_name"]
+        for r in bl_rows
+        if (r.get("gaia_dr3_source_id") or "").strip()
+    }
+    bl_coords = SkyCoord(
+        [float(r["ra_deg"]) for r in bl_rows] * u.deg,
+        [float(r["dec_deg"]) for r in bl_rows] * u.deg,
+    )
+    gaia_overlaps: list[dict[str, str]] = []
+    angular_overlaps_5arcsec: list[dict[str, Any]] = []
+    min_sep_arcsec = float("inf")
+    nearest_pair: dict[str, Any] | None = None
+    for row in catalog_rows:
+        gid = str(row.get("gaia_dr3_source_id") or "").strip()
+        if gid and gid in bl_by_gid:
+            gaia_overlaps.append(
+                {
+                    "parkes_target_name": str(row["target_name"]),
+                    "bl692_target_name": bl_by_gid[gid],
+                    "gaia_dr3_source_id": gid,
+                }
+            )
+        sc = SkyCoord(float(row["ra_deg"]) * u.deg, float(row["dec_deg"]) * u.deg)
+        seps = sc.separation(bl_coords).arcsec
+        idx = int(np.argmin(seps))
+        sep = float(seps[idx])
+        if sep < min_sep_arcsec:
+            min_sep_arcsec = sep
+            nearest_pair = {
+                "parkes_target_name": str(row["target_name"]),
+                "bl692_target_name": bl_rows[idx]["target_name"],
+                "separation_arcsec": sep,
+            }
+        if sep <= 5.0:
+            angular_overlaps_5arcsec.append(
+                {
+                    "parkes_target_name": str(row["target_name"]),
+                    "bl692_target_name": bl_rows[idx]["target_name"],
+                    "separation_arcsec": sep,
+                }
+            )
+    return {
+        "bl692_catalog_sha256": hashlib.sha256(bl_path.read_bytes()).hexdigest(),
+        "n_gaia_dr3_id_overlaps": len(gaia_overlaps),
+        "n_angular_overlaps_within_5arcsec": len(angular_overlaps_5arcsec),
+        "gaia_dr3_id_overlaps": gaia_overlaps,
+        "angular_overlaps_within_5arcsec": angular_overlaps_5arcsec,
+        "nearest_bl692_star": nearest_pair,
+    }
 
 
 # ------------------------------------------------------------------ CLI modes
@@ -738,7 +983,7 @@ def dry_run(args: argparse.Namespace) -> int:
 
 
 def live_fetch(args: argparse.Namespace, *, root: Path = ROOT) -> int:
-    """Opt-in LIVE fetch of arXiv:2506.13459 + ARI/ESA Gaia TAP cross-match (for v0.5.0b)."""
+    """Opt-in LIVE fetch of arXiv:2506.13459 + ESA/ARI Gaia DR3 TAP cross-match."""
     git_sha, git_head = git_state(root)
     if not _CLEAN_GIT_SHA_RE.match(git_sha) and not args.allow_dirty:
         print(
@@ -779,60 +1024,97 @@ def live_fetch(args: argparse.Namespace, *, root: Path = ROOT) -> int:
         tex_chunks.append(blob.decode("utf-8", errors="replace"))
 
     parsed = parse_barrett_2025_latex_table("\n".join(tex_chunks))
-    gaia_cache_path = cache_dir / "gaia_resolution_cache.json"
-    gaia_cache: dict[str, Any] = (
-        json.loads(gaia_cache_path.read_text("utf-8")) if gaia_cache_path.is_file() else {}
-    )
-    consecutive_failures = 0
-    for item in parsed:
-        tname = item["target_name"]
-        if tname in gaia_cache:
-            continue
-        cols = item["raw_columns"]
-        try:
-            ra_deg, dec_deg = parse_coordinate_deg(cols[1], cols[2])
-            gid, adql = _query_gaia_id_by_cone(args.endpoint, ra_deg, dec_deg)
-            gaia_cache[tname] = {
-                "ra_deg": ra_deg,
-                "dec_deg": dec_deg,
-                "gaia_dr3_source_id": gid,
-                "adql_sha256": hashlib.sha256(adql.encode("utf-8")).hexdigest(),
-                "fetched_at_utc": datetime.now(UTC).isoformat(),
-            }
-            consecutive_failures = 0
-            time.sleep(float(args.sleep))
-        except (urllib.error.URLError, OSError, FermiDeskError, ValueError) as exc:
-            consecutive_failures += 1
-            gaia_cache[tname] = {"error": f"{type(exc).__name__}: {exc}"}
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                break
-    gaia_cache_path.write_text(json.dumps(gaia_cache, indent=2, sort_keys=True) + "\n", "utf-8")
+    analyzed_rows: list[dict[str, Any]] = parsed["analyzed_rows"]
+
+    # Unique analyzed host stars in deterministic order.
+    seen_hosts: set[str] = set()
+    unique_hosts: list[tuple[str, float, float, float]] = []
+    for item in analyzed_rows:
+        host = item["host_target_name"]
+        if host not in seen_hosts:
+            seen_hosts.add(host)
+            unique_hosts.append((host, item["distance_pc"], item["ra_deg"], item["dec_deg"]))
+
+    gaia_cache_path = cache_dir / f"gaia_dr3_resolutions_{args.endpoint}.json"
+    gaia_raw_path = cache_dir / f"gaia_dr3_tap_reply_{args.endpoint}.csv"
+    if gaia_cache_path.is_file() and gaia_raw_path.is_file():
+        gaia_cache: dict[str, dict[str, Any]] = json.loads(gaia_cache_path.read_text("utf-8"))
+        gaia_raw_bytes = gaia_raw_path.read_bytes()
+    else:
+        gaia_cache, _adql, gaia_raw_bytes = _query_gaia_batch_cones(args.endpoint, unique_hosts)
+        gaia_raw_path.write_bytes(gaia_raw_bytes)
+        gaia_cache_path.write_text(
+            json.dumps(gaia_cache, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    manifest["files"][gaia_raw_path.name] = hashlib.sha256(gaia_raw_bytes).hexdigest()
     manifest["files"][gaia_cache_path.name] = hashlib.sha256(
         gaia_cache_path.read_bytes()
     ).hexdigest()
     (cache_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", "utf-8"
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+
+    raw_rows: list[RawParkesRow] = []
+    for item in analyzed_rows:
+        host = item["host_target_name"]
+        gid = gaia_cache[host]["gaia_dr3_source_id"]
+        raw_rows.append(
+            RawParkesRow(
+                target_name=item["target_name"],
+                session_id=item["session_id"],
+                beam_id=item["beam_id"],
+                ra_deg=float(item["ra_deg"]),
+                dec_deg=float(item["dec_deg"]),
+                distance_pc=float(item["distance_pc"]),
+                dist_source="barrett_2025_table1",
+                n_pol=int(item["n_pol"]),
+                integration_time_s=PARKES_UWL_DEFAULT_INT_S,
+                sefd_jy=PARKES_UWL_DEFAULT_SEFD_JY,
+                channel_bandwidth_hz=PARKES_UWL_CHANNEL_BW_HZ,
+                snr_threshold=PARKES_UWL_SNR_THRESHOLD,
+                epoch_utc=str(item["epoch_utc"]),
+                printed_eirp_min_w=float(item["printed_eirp_min_w"]),
+                gaia_dr3_source_id=str(gid),
+            )
+        )
+
+    ledger_doc, catalog_rows = build_ledger_and_catalog(
+        raw_rows,
+        data_tier="published_catalog",
+        code_git_sha=git_sha if _CLEAN_GIT_SHA_RE.match(git_sha) else None,
+        source_citation=SOURCE_CITATION,
+    )
+    physics_report = verify_physics_integrity(ledger_doc)
+    bl692_overlap = _compute_bl692_overlap(catalog_rows, root=root)
 
     out_dir: Path = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
     receipt = {
         "kind": KIND,
-        "status": "ok" if consecutive_failures < MAX_CONSECUTIVE_FAILURES else "partial",
-        "data_tier": "reproduced_archive",
+        "status": "ok" if physics_report.passed else "failed_physics_check",
+        "data_tier": "published_catalog",
         "code_git_sha": git_sha,
         "code_git_head": git_head,
         "arxiv_id": ARXIV_ID,
         "endpoint": args.endpoint,
-        "n_parsed_rows": len(parsed),
+        "table1_counts": parsed["table1_counts"],
+        "excluded_corrupt_targets": parsed["excluded_corrupt_targets"],
+        "bl692_overlap": bl692_overlap,
+        "physics_integrity": physics_report.as_dict(),
         "cache_manifest": manifest,
-        "parsed_rows": parsed,
         "gaia_resolutions": gaia_cache,
+        "sensitivity_ledger": ledger_doc,
+        "catalog_rows": catalog_rows,
     }
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out_path = out_dir / f"parkes_uwl_{ts}.json"
     out_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(f"Wrote live fetch receipt -> {out_path.as_posix()} ({len(parsed)} parsed rows)")
+    print(
+        f"Wrote live fetch receipt -> {out_path.as_posix()} "
+        f"(stars={len(catalog_rows)}, sessions={parsed['table1_counts']['n_analyzed_sessions']}, "
+        f"physics_passed={physics_report.passed}, "
+        f"bl692_overlaps={bl692_overlap['n_gaia_dr3_id_overlaps']})"
+    )
     return 0 if receipt["status"] == "ok" else 1
 
 
@@ -965,7 +1247,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", help="100% offline synthetic rehearsal")
     mode.add_argument("--fetch", action="store_true", help="LIVE arXiv + Gaia TAP fetch (v0.5.0b)")
     mode.add_argument("--promote-from", type=Path, default=None, metavar="RECEIPT")
-    ap.add_argument("--endpoint", choices=sorted(TAP_ENDPOINTS), default="ari")
+    ap.add_argument("--endpoint", choices=sorted(TAP_ENDPOINTS), default="esa")
     ap.add_argument("--seed", type=int, default=42, help="dry-run fixture seed")
     ap.add_argument("--cache-dir", type=Path, default=CACHE_DIR)
     ap.add_argument("--out", type=Path, default=OUT_DIR)
