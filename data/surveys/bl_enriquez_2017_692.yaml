@@ -36,3 +36,5 @@ citations:
   - "Enriquez et al. 2017, ApJ 849, 104 (arXiv:1709.03491)"
   - "Isaacson et al. 2017, PASP 129, 054501 (VizieR J/PASP/129/E4501)"
   - "Gaia Collaboration 2023, A&A 674, A1 (Gaia DR3)"
+fixed_power_recovery_path: "data/calibrations/bl692_fixed_power_recovery.json"
+fixed_power_recovery_sha256: "60dc302d0afa0a25af24dbf2288e1f2cc5168f3397952aeef4db2e6dd891a0cd"
