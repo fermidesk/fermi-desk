@@ -24,7 +24,7 @@ import os
 import re
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -51,15 +51,20 @@ from fermi_desk.models.expansion import (
 from fermi_desk.registry import (
     BackgroundField,
     FactorGraph,
+    LoadedSensitivityLedger,
     TargetTable,
+    check_commensal_ingest_unlock,
     check_mark_survey_eligibility,
     load_background_summary,
+    load_cosmic_table3_claim,
     load_fixed_power_recovery,
     load_gaia_dr4_distances,
+    load_sensitivity_ledger,
     load_targets,
     resolve_pointing_groups,
 )
 from fermi_desk.schemas import (
+    RECEIPT_SCHEMA_VERSION,
     REJECT_DUPLICATE_POINTING_GROUP,
     UNION_TARGETS_BY_POINTING,
     EvidenceClaim,
@@ -92,11 +97,6 @@ CHANNELS = ("radio", "infrared", "solar_system")
 ILLUSTRATIVE_TIERS = frozenset(
     {"illustrative_calibration", "synthetic_proxy", "synthetic_proxy_692"}
 )
-# v6 (v0.4.0a): receipts carry `radio_mark_id` (in `config` and top-level) and
-# `evidence_claims` beside `results`, and fixed-power receipts add `radio.null_interval`
-# and `radio_null_bf_interval`. `results` - the payload behind `results_sha256` - is
-# byte-identical for flat_probability and distance_scaled_eirp runs.
-RECEIPT_SCHEMA_VERSION = 6
 # Reach nodes of the background shells are evaluated in blocks: the finite-disk importance
 # sampler shares its sample budget across one target set, so each block keeps its own.
 BACKGROUND_REACH_CHUNK = 512
@@ -108,6 +108,7 @@ FIXED_POWER_MERGED_BG_INPUT = "fixed_power_merged_background_unvalidated"
 FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT = "fixed_power_signal_class_mismatch"
 FIXED_POWER_UNBLINDED_INPUT = "fixed_power_recovery_unblinded"
 FIXED_POWER_NON_ARCHIVE_INPUT = "fixed_power_recovery_non_archive"
+MULTI_SURVEY_UNVALIDATED_RECOVERY_INPUT = "multi_survey_fixed_power_unvalidated_recovery"
 # Planning rulings behind an illustrative input. A note gains a `rulings` key only when one
 # of its inputs is listed here, so notes of earlier releases keep their exact shape (and
 # every single-survey results_sha256 is unchanged).
@@ -118,6 +119,7 @@ ILLUSTRATIVE_INPUT_RULINGS = {
     FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT: "v0.2.3-R7",
     FIXED_POWER_UNBLINDED_INPUT: "v0.2.3-R7",
     FIXED_POWER_NON_ARCHIVE_INPUT: "v0.2.3-R7",
+    MULTI_SURVEY_UNVALIDATED_RECOVERY_INPUT: "v0.2.3-R7",
 }
 # Why each illustrative input is illustrative (surfaced as headline_exclusion_notes).
 ILLUSTRATIVE_INPUT_REASONS = {
@@ -159,6 +161,12 @@ ILLUSTRATIVE_INPUT_REASONS = {
         "fixed_power_eirp stratified recovery carries a non-archive data tier "
         "(synthetic_proxy or illustrative_calibration); held out of verified headline until a "
         "blinded reproduced_archive artifact is pinned"
+    ),
+    MULTI_SURVEY_UNVALIDATED_RECOVERY_INPUT: (
+        "multi-survey fixed_power_eirp mode obeys weakest-link provenance (ruling v0.5.0-R4 / "
+        "v0.2.3-R7): at least one selected radio survey lacks a blinded, signal-class-matched "
+        "reproduced_archive injection-recovery artifact, so the combined radio term enters "
+        "strictly as illustrative_calibration and is held out of verified_channels_only headlines"
     ),
     "transmitter_eirp_luminosity_function": (
         "distance_scaled_eirp mode: the log-normal transmitter EIRP luminosity function "
@@ -229,6 +237,12 @@ class RunConfig:
     # v0.4.0b-prep: optional pure RecoveryModel override (used by offline tests / callers
     # exercising stratified recovery without modifying locked survey YAMLs).
     recovery_model_override: radio.RecoveryModel | None = None
+    # v0.5.0a ------------------------------------------------------------------
+    # Explicit radio survey selection for multi-survey or opt-in runs (v0.5.0-R2).
+    # None preserves the exact default single-survey code path and canonical hashes.
+    radio_survey_ids: tuple[str, ...] | None = None
+    # Optional per-survey RecoveryModel overrides for offline multi-survey testing.
+    recovery_models_by_survey: tuple[tuple[str, radio.RecoveryModel], ...] = ()
 
     def __post_init__(self) -> None:
         if self.geometry not in GEOMETRY_MODES:
@@ -247,6 +261,15 @@ class RunConfig:
         if self.n_importance < 16:
             raise ValueError("n_importance must be >= 16")
         validate_pointing_merge_policy(self.pointing_merge_policy)  # MergePolicyError
+        if self.radio_survey_ids is not None:
+            if not self.radio_survey_ids:
+                raise SchemaValidationError("radio_survey_ids must be omitted or non-empty")
+            if any(not isinstance(s, str) or not s.strip() for s in self.radio_survey_ids):
+                raise SchemaValidationError("radio_survey_ids entries must be non-empty strings")
+            if len(self.radio_survey_ids) != len(set(self.radio_survey_ids)):
+                raise DoubleCountingError(
+                    f"Duplicate survey id in radio_survey_ids: {self.radio_survey_ids}"
+                )
         if self.radio_mode == "fixed_power_eirp":
             if "radio" in self.channels and not self.radio_mark_id:
                 raise SchemaValidationError(
@@ -494,7 +517,7 @@ def ir_signature_grid(
 class RunContext:
     graph: FactorGraph
     config: RunConfig
-    surveys: dict[str, Survey]  # channel -> survey
+    surveys: dict[str, Survey]  # channel -> primary/lead survey
     targets: TargetTable | None
     ir_footprint: u.Quantity | None
     catalog_column_tiers: tuple[str, ...]
@@ -511,12 +534,66 @@ class RunContext:
     dr4_distances_pc: np.ndarray | None = None
     dr4_overlay_sha256: str | None = None
     evidence_claims: tuple[EvidenceClaim, ...] = ()
+    # v0.5.0a multi-survey radio & per-beam sensitivity ledgers (v0.5.0-R1..R4).
+    radio_surveys: tuple[Survey, ...] = ()
+    is_multi_survey_radio: bool = False
+    multi_survey_union: radio.DeduplicatedRadioUnion | None = None
+    multi_survey_recovery_models: Mapping[str, radio.RecoveryModel] = field(default_factory=dict)
+    multi_survey_ledgers: Mapping[str, LoadedSensitivityLedger] = field(default_factory=dict)
+    multi_survey_dr4_sha256s: Mapping[str, str] = field(default_factory=dict)
 
 
 def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
-    resolution = resolve_pointing_groups(
-        graph.surveys_for_channels(cfg.channels), cfg.pointing_merge_policy
-    )
+    non_radio_surveys = [
+        s for s in graph.surveys_for_channels(cfg.channels) if s.channel != "radio"
+    ]
+    default_radio_ids = {
+        s.id
+        for s in graph.surveys.values()
+        if s.channel == "radio" and not s.is_pointing_extension and not s.opt_in_only
+    }
+    if "radio" in cfg.channels:
+        if cfg.radio_survey_ids is None:
+            all_radio = [s for s in graph.surveys.values() if s.channel == "radio"]
+            if default_radio_ids:
+                selected_radio = [
+                    s
+                    for s in all_radio
+                    if (not s.opt_in_only and not s.is_pointing_extension)
+                    or (
+                        s.is_pointing_extension and s.parent_pointing_survey_id in default_radio_ids
+                    )
+                ]
+            else:
+                selected_radio = all_radio
+        else:
+            selected_radio = []
+            selected_ids = set(cfg.radio_survey_ids)
+            for sid in cfg.radio_survey_ids:
+                sv = graph.surveys.get(sid)
+                if sv is None:
+                    raise SchemaValidationError(
+                        f"Unknown radio survey id {sid!r}; available: "
+                        f"{sorted(k for k, v in graph.surveys.items() if v.channel == 'radio')}"
+                    )
+                if sv.channel != "radio":
+                    raise SchemaValidationError(
+                        f"Survey {sid!r} is on channel {sv.channel!r}, not 'radio'"
+                    )
+                selected_radio.append(sv)
+            for s in graph.surveys.values():
+                if (
+                    s.channel == "radio"
+                    and s.is_pointing_extension
+                    and s.parent_pointing_survey_id in selected_ids
+                    and s.id not in selected_ids
+                ):
+                    selected_radio.append(s)
+        candidate_surveys = [*selected_radio, *non_radio_surveys]
+    else:
+        candidate_surveys = non_radio_surveys
+
+    resolution = resolve_pointing_groups(candidate_surveys, cfg.pointing_merge_policy)
     background_field = None
     for merge in resolution.merges:
         ext = merge.extensions
@@ -531,59 +608,177 @@ def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
                 f"on {merge.parent.id})"
             )
         background_field = load_background_summary(ext[0], merge.parent, graph.root)
+
     by_channel: dict[str, Survey] = {}
+    radio_active_list: list[Survey] = []
     for sv in resolution.active:
+        if sv.channel == "radio":
+            radio_active_list.append(sv)
+            continue
         if sv.channel in by_channel:
             raise SchemaValidationError(
                 f"Multiple {sv.channel} surveys selected ({by_channel[sv.channel].id}, {sv.id}); "
                 "joint runs take one survey per channel"
             )
         by_channel[sv.channel] = sv
-    targets = load_targets(by_channel["radio"], graph.root) if "radio" in by_channel else None
+
+    if cfg.radio_survey_ids is not None and radio_active_list:
+        order = {sid: idx for idx, sid in enumerate(cfg.radio_survey_ids)}
+        radio_active_list.sort(key=lambda s: order.get(s.id, len(order)))
+    radio_surveys = tuple(radio_active_list)
+    if radio_surveys:
+        by_channel["radio"] = radio_surveys[0]
+
+    is_multi_survey = bool(
+        radio_surveys
+        and (
+            len(radio_surveys) > 1
+            or radio_surveys[0].sensitivity_ledger_path is not None
+            or (
+                cfg.radio_survey_ids is not None
+                and (
+                    len(cfg.radio_survey_ids) > 1
+                    or (default_radio_ids and radio_surveys[0].id not in default_radio_ids)
+                )
+            )
+        )
+    )
+
+    # Check COSMIC / commensal ingest unlock gates fail-closed before loading likelihoods.
+    loaded_ledgers: dict[str, LoadedSensitivityLedger] = {}
+    for sv in radio_surveys:
+        if sv.sensitivity_ledger_path is not None:
+            loaded = load_sensitivity_ledger(sv, graph.root)
+            assert loaded is not None
+            loaded_ledgers[sv.id] = loaded
+        if sv.commensal_gate_claim_id is not None:
+            claim = load_cosmic_table3_claim(graph.root)
+            check_commensal_ingest_unlock(sv, loaded_ledgers.get(sv.id), claim, fail_closed=True)
+
+    targets: TargetTable | None = None
     radio_mark: RadioSignalMark | None = None
     recovery_model: radio.RecoveryModel | None = None
     dr4_distances_pc: np.ndarray | None = None
     dr4_overlay_sha256: str | None = None
-    if cfg.radio_mode == "fixed_power_eirp" and "radio" in by_channel:
-        assert cfg.radio_mark_id is not None and targets is not None
-        radio_mark = graph.radio_marks.get(cfg.radio_mark_id)
-        if radio_mark is None:
-            raise SchemaValidationError(
-                f"Unknown radio_mark_id {cfg.radio_mark_id!r}; available: "
-                f"{sorted(graph.radio_marks)}"
-            )
-        check_mark_survey_eligibility(radio_mark, by_channel["radio"])
-        if cfg.recovery_model_override is not None:
-            recovery_model = cfg.recovery_model_override
-        else:
-            pinned_recovery = load_fixed_power_recovery(by_channel["radio"], graph.root)
-            recovery_model = (
-                pinned_recovery.recovery_model
-                if pinned_recovery is not None
-                else radio.ideal_radiometer_recovery(radio_mark.signal_class_sha256)
-            )
-        dr4 = load_gaia_dr4_distances(by_channel["radio"], targets, graph.root)
-        if dr4 is not None:
-            dr4_distances_pc, dr4_overlay_sha256 = dr4
+    multi_union: radio.DeduplicatedRadioUnion | None = None
+    multi_recovery: dict[str, radio.RecoveryModel] = {}
+    multi_dr4_shas: dict[str, str] = {}
+
+    if not is_multi_survey:
+        targets = load_targets(by_channel["radio"], graph.root) if "radio" in by_channel else None
+        if cfg.radio_mode == "fixed_power_eirp" and "radio" in by_channel:
+            assert cfg.radio_mark_id is not None and targets is not None
+            radio_mark = graph.radio_marks.get(cfg.radio_mark_id)
+            if radio_mark is None:
+                raise SchemaValidationError(
+                    f"Unknown radio_mark_id {cfg.radio_mark_id!r}; available: "
+                    f"{sorted(graph.radio_marks)}"
+                )
+            check_mark_survey_eligibility(radio_mark, by_channel["radio"])
+            if cfg.recovery_model_override is not None:
+                recovery_model = cfg.recovery_model_override
+            else:
+                pinned_recovery = load_fixed_power_recovery(by_channel["radio"], graph.root)
+                recovery_model = (
+                    pinned_recovery.recovery_model
+                    if pinned_recovery is not None
+                    else radio.ideal_radiometer_recovery(radio_mark.signal_class_sha256)
+                )
+            dr4 = load_gaia_dr4_distances(by_channel["radio"], targets, graph.root)
+            if dr4 is not None:
+                dr4_distances_pc, dr4_overlay_sha256 = dr4
+    else:
+        overrides_by_sv = dict(cfg.recovery_models_by_survey)
+        if cfg.radio_mode == "fixed_power_eirp":
+            assert cfg.radio_mark_id is not None
+            radio_mark = graph.radio_marks.get(cfg.radio_mark_id)
+            if radio_mark is None:
+                raise SchemaValidationError(
+                    f"Unknown radio_mark_id {cfg.radio_mark_id!r}; available: "
+                    f"{sorted(graph.radio_marks)}"
+                )
+        beam_ledgers: list[radio.BeamLedger] = []
+        for sv in radio_surveys:
+            led = loaded_ledgers.get(sv.id)
+            if cfg.radio_mode == "fixed_power_eirp":
+                assert radio_mark is not None
+                check_mark_survey_eligibility(radio_mark, sv, led)
+                if sv.id in overrides_by_sv:
+                    rec_m = overrides_by_sv[sv.id]
+                elif cfg.recovery_model_override is not None and len(radio_surveys) == 1:
+                    rec_m = cfg.recovery_model_override
+                else:
+                    pinned_recovery = load_fixed_power_recovery(sv, graph.root)
+                    rec_m = (
+                        pinned_recovery.recovery_model
+                        if pinned_recovery is not None
+                        else radio.ideal_radiometer_recovery(radio_mark.signal_class_sha256)
+                    )
+                multi_recovery[sv.id] = rec_m
+
+            if led is not None:
+                beam_ledgers.append(led.beam_ledger)
+            else:
+                tbl = load_targets(sv, graph.root)
+                sv_dr4_dist: np.ndarray | None = None
+                if cfg.radio_mode == "fixed_power_eirp":
+                    dr4 = load_gaia_dr4_distances(sv, tbl, graph.root)
+                    if dr4 is not None:
+                        sv_dr4_dist, sv_dr4_sha = dr4
+                        multi_dr4_shas[sv.id] = sv_dr4_sha
+                strata_arg = None
+                if cfg.radio_mode == "fixed_power_eirp":
+                    rm = multi_recovery[sv.id]
+                    if rm.kind == "stratified_injection_recovery" and rm.target_stratum:
+                        strata_arg = rm.target_stratum
+                beam_ledgers.append(
+                    radio.beam_ledger_from_survey(
+                        sv, tbl, strata=strata_arg, dr4_distances_pc=sv_dr4_dist
+                    )
+                )
+        multi_union = radio.deduplicate_multi_survey_targets(beam_ledgers)
+        if len(radio_surveys) == 1 and radio_surveys[0].id in multi_recovery:
+            recovery_model = multi_recovery[radio_surveys[0].id]
 
     claims: list[EvidenceClaim] = []
     for chan in sorted(by_channel):
-        sv = by_channel[chan]
         if chan == "radio":
-            merged = background_field is not None
-            claims.append(
-                EvidenceClaim(
-                    pointing_group_id=sv.pointing_group_id,
-                    channel="radio",
-                    radio_mode=cfg.radio_mode,
-                    radio_mark_id=cfg.radio_mark_id,
-                    catalog_sha256=sv.catalog_sha256,
-                    scope="merged" if merged else "primary",
-                    n_primary_targets=len(targets) if targets is not None else 0,
-                    n_background_stars=background_field.shells.n_stars if merged else 0,
+            if not is_multi_survey:
+                sv = by_channel["radio"]
+                merged = background_field is not None
+                claims.append(
+                    EvidenceClaim(
+                        pointing_group_id=sv.pointing_group_id,
+                        channel="radio",
+                        radio_mode=cfg.radio_mode,
+                        radio_mark_id=cfg.radio_mark_id,
+                        catalog_sha256=sv.catalog_sha256,
+                        scope="merged" if merged else "primary",
+                        n_primary_targets=len(targets) if targets is not None else 0,
+                        n_background_stars=background_field.shells.n_stars if merged else 0,
+                    )
                 )
-            )
+            else:
+                for sv in radio_surveys:
+                    merged_sv = (
+                        background_field is not None
+                        and background_field.shells.survey_id != sv.id
+                        and sv.pointing_group_id == by_channel["radio"].pointing_group_id
+                    )
+                    claims.append(
+                        EvidenceClaim(
+                            pointing_group_id=sv.pointing_group_id,
+                            channel="radio",
+                            radio_mode=cfg.radio_mode,
+                            radio_mark_id=cfg.radio_mark_id,
+                            catalog_sha256=sv.catalog_sha256 or sv.sensitivity_ledger_sha256,
+                            scope="merged" if merged_sv else "primary",
+                            n_primary_targets=sv.n_targets,
+                            n_background_stars=background_field.shells.n_stars if merged_sv else 0,
+                        )
+                    )
         else:
+            sv = by_channel[chan]
             claims.append(
                 EvidenceClaim(
                     pointing_group_id=sv.pointing_group_id,
@@ -600,7 +795,8 @@ def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
             by_channel["infrared"].infrared.footprint_max_distance_pc * u.pc
         )
     col_tiers: set[str] = set()
-    for sv in by_channel.values():
+    all_active_surveys = [*radio_surveys, *(s for c, s in by_channel.items() if c != "radio")]
+    for sv in all_active_surveys:
         if sv.catalog_provenance_path:
             prov = json.loads((graph.root / sv.catalog_provenance_path).read_text("utf-8"))
             col_tiers |= {t for t in prov.get("column_data_tiers", {}) if t != "derived"}
@@ -620,6 +816,12 @@ def build_context(graph: FactorGraph, cfg: RunConfig) -> RunContext:
         dr4_distances_pc=dr4_distances_pc,
         dr4_overlay_sha256=dr4_overlay_sha256,
         evidence_claims=tuple(claims),
+        radio_surveys=radio_surveys,
+        is_multi_survey_radio=is_multi_survey,
+        multi_survey_union=multi_union,
+        multi_survey_recovery_models=multi_recovery,
+        multi_survey_ledgers=loaded_ledgers,
+        multi_survey_dr4_sha256s=multi_dr4_shas,
     )
 
 
@@ -787,6 +989,7 @@ def _component(
     illustrative_inputs: Sequence[str] = (),
     *,
     evidence_claim: dict | None = None,
+    evidence_claims: Sequence[dict] | None = None,
 ) -> dict:
     if not math.isfinite(raw_ln) and not math.isfinite(null_ln) and raw_ln == null_ln:
         raise ModelLikelihoodError(
@@ -808,7 +1011,399 @@ def _component(
     }
     if evidence_claim is not None:
         comp["evidence_claim"] = evidence_claim
+    if evidence_claims is not None:
+        comp["evidence_claims"] = list(evidence_claims)
     return comp
+
+
+def _evaluate_multi_survey_radio(
+    ctx: RunContext,
+    model: ExpansionModel,
+    params: ResolvedParameters,
+    *,
+    cond: bool,
+    ss_active: bool,
+    p_ss: float,
+    ss_tiers: Sequence[str],
+) -> tuple[dict, dict, dict | None]:
+    """Evaluate a multi-survey or per-beam-ledger radio term under one latent beacon per star.
+
+    Implements rulings v0.5.0-R1 through v0.5.0-R4:
+    * Stars are deduplicated across distinct pointing groups / epochs / shared sessions.
+    * Per-observation efficiencies combine via ``p_i = p_radio * [1 - prod_s (1 - eps_{i,s})]``
+      with monotonic interval composition ``[lo, point, hi]`` in ``fixed_power_eirp``.
+    * Weakest-link data tiering holds the combined radio term out of ``verified_channels_only``
+      in ``fixed_power_eirp`` whenever ANY selected survey lacks a blinded, signal-class-matched
+      ``reproduced_archive`` recovery artifact.
+    """
+    cfg = ctx.config
+    union = ctx.multi_survey_union
+    assert union is not None and ctx.radio_surveys
+    for sv in ctx.radio_surveys:
+        if sv.observed_detections != 0:
+            raise NotImplementedError("radio likelihood implements the zero-detection case only")
+
+    lf = None
+    if cfg.radio_mode == "distance_scaled_eirp":
+        lf = radio.LogNormalEIRP(
+            params.quantity("transmitter_eirp_median_w"),
+            params.value("transmitter_eirp_sigma_dex"),
+        )
+    p_radio = params.value("radio_detect_prob")
+    is_fixed_power = cfg.radio_mode == "fixed_power_eirp"
+    beacon_eirp = params.quantity("beacon_eirp_w") if is_fixed_power else None
+
+    n_stars = len(union)
+    p_det = np.zeros(n_stars, dtype=float)
+    p_lo_eff = np.zeros(n_stars, dtype=float)
+    p_hi_eff = np.zeros(n_stars, dtype=float)
+    p_lo_mc = np.zeros(n_stars, dtype=float)
+    eirp_min_best = np.zeros(n_stars, dtype=float)
+    f_min_values: list[float] = []
+    n_detectable_prim = 0
+    n_dr4_widened = 0
+
+    for i, star in enumerate(union.stars):
+        obs_eirps = [float(o.eirp_min().to_value(u.W)) for o in star.observations]
+        for o in star.observations:
+            f_min_values.append(float(o.f_min.to_value(u.W / u.m**2)))
+        eirp_min_best[i] = min(obs_eirps)
+        if cfg.radio_mode == "flat_probability":
+            # Every observation has eps_{i,s} = 1.0 under one latent beacon: p_i = p_radio once.
+            eps_comb = radio.combine_star_efficiencies([1.0] * len(star.observations))
+            p_det[i] = float(p_radio) * eps_comb
+        elif cfg.radio_mode == "distance_scaled_eirp":
+            assert lf is not None
+            eps_list = [float(lf.survival(e * u.W)) for e in obs_eirps]
+            p_det[i] = float(p_radio) * radio.combine_star_efficiencies(eps_list)
+        else:
+            assert beacon_eirp is not None
+            lo_list: list[float] = []
+            pt_list: list[float] = []
+            hi_list: list[float] = []
+            lo_mc_list: list[float] = []
+            star_widened = False
+            for o, e_w in zip(star.observations, obs_eirps, strict=True):
+                rec_s = ctx.multi_survey_recovery_models[o.survey_id]
+                stratum_arg = [o.stratum] if o.stratum is not None else None
+                eff = rec_s.efficiency(beacon_eirp, np.array([e_w]) * u.W, stratum=stratum_arg)
+                lo_s = float(eff.lo[0])
+                pt_s = float(eff.point[0])
+                hi_s = float(eff.hi[0])
+                lo_mc_s = lo_s
+                if o.dr4_distance_pc is not None and math.isfinite(o.dr4_distance_pc):
+                    e_dr4 = (
+                        radio.min_detectable_eirp_off_axis(
+                            o.dr4_distance_pc * u.pc, o.theta, o.f_min, o.beam_fwhm
+                        )
+                        if (float(o.theta.to_value(u.arcmin)) > 0.0 and o.beam_fwhm is not None)
+                        else radio.min_detectable_eirp(o.dr4_distance_pc * u.pc, o.f_min)
+                    )
+                    eff_dr4 = rec_s.efficiency(beacon_eirp, e_dr4, stratum=stratum_arg)
+                    dr4_lo = float(eff_dr4.lo[0])
+                    if dr4_lo < lo_mc_s:
+                        lo_mc_s = dr4_lo
+                        star_widened = True
+                lo_list.append(lo_s)
+                pt_list.append(pt_s)
+                hi_list.append(hi_s)
+                lo_mc_list.append(lo_mc_s)
+            eps_lo, eps_pt, eps_hi = radio.combine_star_efficiency_intervals(
+                lo_list, pt_list, hi_list
+            )
+            eps_lo_mc = radio.combine_star_efficiencies(lo_mc_list)
+            if star_widened:
+                n_dr4_widened += 1
+            if eps_pt > 0.0:
+                n_detectable_prim += 1
+            p_lo_eff[i] = float(p_radio) * eps_lo
+            p_det[i] = float(p_radio) * eps_pt
+            p_hi_eff[i] = float(p_radio) * eps_hi
+            p_lo_mc[i] = float(p_radio) * eps_lo_mc
+
+    xyz = union.xyz
+    if is_fixed_power:
+        q_lo, q, q_hi = _reach_bounds(model, xyz, cond)
+    else:
+        q = model.reach_probabilities(xyz, cond)
+        q_lo = q_hi = q
+    q_unc = q if not cond else model.reach_probabilities(xyz, False)
+    joint_ss = ss_active and not cond
+    mc = model.zero_detection_probability(
+        xyz,
+        p_det,
+        rng=np.random.default_rng(np.random.SeedSequence(cfg.seed)),
+        condition_on_earth_unreached=cond,
+        n_mc=cfg.n_mc,
+        p_earth=p_ss if joint_ss else 0.0,
+    )
+    bounds = radio.zero_detection_bounds(p_det, q)
+
+    # Weakest-link data tiering across all selected radio surveys (v0.5.0-R4).
+    radio_tiers: list[str] = list(ctx.catalog_column_tiers)
+    for sv in ctx.radio_surveys:
+        radio_tiers.append(sv.data_tier)
+        if sv.radio_sensitivity is not None:
+            radio_tiers.append(sv.radio_sensitivity.data_tier)
+        if sv.id in ctx.multi_survey_ledgers:
+            radio_tiers.append(ctx.multi_survey_ledgers[sv.id].record.data_tier)
+    radio_illustrative: list[str] = []
+    if lf is not None:
+        radio_tiers.append("illustrative_calibration")
+        radio_illustrative.append("transmitter_eirp_luminosity_function")
+
+    unverified_recovery_surveys: list[str] = []
+    if is_fixed_power:
+        assert ctx.radio_mark is not None
+        for sv in ctx.radio_surveys:
+            rec_m = ctx.multi_survey_recovery_models[sv.id]
+            radio_tiers.append(rec_m.data_tier)
+            sv_ok = True
+            if rec_m.kind == "ideal_radiometer":
+                sv_ok = False
+                radio_illustrative.append(
+                    MULTI_SURVEY_UNVALIDATED_RECOVERY_INPUT
+                    if len(ctx.radio_surveys) > 1
+                    else UNVALIDATED_FIXED_POWER_INPUT
+                )
+            else:
+                if not rec_m.matches_signal_class(ctx.radio_mark.signal_class_sha256):
+                    sv_ok = False
+                    radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_SIGNAL_CLASS_MISMATCH_INPUT)
+                if rec_m.data_tier != "reproduced_archive":
+                    sv_ok = False
+                    if rec_m.data_tier not in ILLUSTRATIVE_TIERS:
+                        radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_NON_ARCHIVE_INPUT)
+                if not rec_m.frozen_before_injections:
+                    sv_ok = False
+                    radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(FIXED_POWER_UNBLINDED_INPUT)
+            if not sv_ok:
+                unverified_recovery_surveys.append(sv.id)
+                if len(ctx.radio_surveys) > 1:
+                    radio_tiers.append("illustrative_calibration")
+                    radio_illustrative.append(MULTI_SURVEY_UNVALIDATED_RECOVERY_INPUT)
+
+    i_max = int(np.argmax(eirp_min_best)) if n_stars else 0
+    max_target_block = (
+        {
+            "target_name": str(union.names[i_max]),
+            "dist_pc": float(union.distance[i_max].to_value(u.pc)),
+            "dist_source": str(union.dist_source[i_max]),
+            "eirp_min_w": float(eirp_min_best[i_max]),
+            "p_detect_given_reached": float(p_det[i_max]),
+        }
+        if n_stars
+        else None
+    )
+    radio_out: dict = {
+        "survey_id": "+".join(sv.id for sv in ctx.radio_surveys),
+        "survey_ids": [sv.id for sv in ctx.radio_surveys],
+        "radio_mode": cfg.radio_mode,
+        "n_targets": n_stars,
+        "observed_detections": 0,
+        "f_min_w_m2": float(min(f_min_values)) if f_min_values else 0.0,
+        "mean_p_detect_given_reached": float(p_det.mean()) if p_det.size else 0.0,
+        "expected_reached_unconditional": float(q_unc.sum()),
+        "expected_reached": float(q.sum()),
+        "expected_reached_conditioned_on_earth_unreached": cond,
+        "mc_expected_reached": mc.mc_expected_reached,
+        "mc_expected_reached_se": mc.mc_expected_reached_se,
+        "expected_detections": bounds.expected_detections,
+        "p_zero_exact_mc": mc.p_zero_targets_only,
+        "p_zero_exact_mc_se": mc.p_zero_se,
+        "p_zero_independent_fkg_lower": bounds.independent,
+        "p_zero_markov_lower": bounds.markov,
+        "p_zero_frechet_upper": bounds.frechet_upper,
+        "mc_mu_rim": mc.mu_rim,
+        "mc_mu_core": mc.mu_core,
+        "mc_points_sampled": mc.n_points,
+        "max_eirp_min_target": max_target_block,
+        "multi_survey_provenance": union.provenance.as_dict(),
+    }
+    if model.is_finite:
+        fd = model.finite_disk_reach(xyz)
+        radio_out["finite_disk_reach"] = {
+            "estimator": (
+                "multiple-importance sampling (balance heuristic) of age-integrated "
+                "reach kernels over slab-clipped balls about Earth and each target"
+            ),
+            "n_importance_samples": fd.n_samples,
+            "importance_seed": fd.seed,
+            "expected_reached_se": model.expected_reached_se(xyz, cond),
+            "expected_reached_unconditional_se": model.expected_reached_se(xyz, False),
+            "sum_lambda_conditional": fd.sum_conditional,
+            "sum_lambda_conditional_se": fd.sum_conditional_se,
+            "sum_lambda_unconditional": fd.sum_unconditional,
+            "sum_lambda_unconditional_se": fd.sum_unconditional_se,
+            "earth_lambda_importance_crosscheck": fd.earth_lambda_mc,
+            "earth_lambda_importance_crosscheck_se": fd.earth_lambda_mc_se,
+            "mc_proposal_points_accepted": mc.n_points_accepted,
+            "mc_proposal_density_bound": mc.proposal_density_bound,
+            "bounds_note": (
+                "FKG / Markov / Frechet bounds use the importance-sampled reach "
+                "probabilities, so they carry the Monte Carlo error reported here"
+            ),
+        }
+
+    ln_radio = math.log(mc.p_zero_targets_only)
+    ln_radio_ss = math.log(mc.p_zero) if joint_ss else 0.0
+    fp_bg_aux: dict | None = None
+    if ctx.background is not None:
+        parent_rec = (
+            ctx.multi_survey_recovery_models.get(ctx.radio_surveys[0].id)
+            if is_fixed_power
+            else None
+        )
+        bg, fp_bg_aux = _background_radio_term_impl(
+            model,
+            ctx.background,
+            cfg.radio_mode,
+            p_radio,
+            lf,
+            cond,
+            beacon_eirp=beacon_eirp,
+            recovery=parent_rec,
+        )
+        ln_bg = bg["log10_p_zero_independent_fkg_lower"] * LN10
+        bg["log10_p_zero_primary_mc"] = ln_radio / LN10
+        bg["log10_p_zero_merged"] = (ln_radio + ln_bg) / LN10
+        ln_radio += ln_bg
+        ln_radio_ss += ln_bg
+        radio_out["background"] = bg
+        radio_out["n_targets_merged"] = n_stars + bg["n_stars"]
+        radio_tiers.append(ctx.background.data_tier)
+        if ctx.background.data_tier in ILLUSTRATIVE_TIERS:
+            radio_illustrative.append("synthetic_background_field")
+        if cfg.radio_mode == "flat_probability":
+            radio_tiers.append("illustrative_calibration")
+            radio_illustrative.append(FLAT_BACKGROUND_INPUT)
+        elif is_fixed_power:
+            assert parent_rec is not None and ctx.radio_mark is not None
+            if not (
+                parent_rec.is_merged_verified_eligible
+                and parent_rec.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+            ):
+                radio_tiers.append("illustrative_calibration")
+                radio_illustrative.append(FIXED_POWER_MERGED_BG_INPUT)
+
+    if is_fixed_power:
+        assert ctx.radio_mark is not None and beacon_eirp is not None
+        l_prim = p_lo_mc * q_lo
+        u_prim = p_hi_eff * q_hi
+        if np.array_equal(p_hi_eff, p_det):
+            mc_lo_prim = mc.p_zero_targets_only
+        else:
+            mc_lo_prim = model.zero_detection_probability(
+                xyz,
+                p_hi_eff,
+                rng=np.random.default_rng(np.random.SeedSequence(cfg.seed)),
+                condition_on_earth_unreached=cond,
+                n_mc=cfg.n_mc,
+                p_earth=0.0,
+            ).p_zero_targets_only
+        if np.array_equal(p_lo_mc, p_det):
+            mc_hi_prim = mc.p_zero_targets_only
+        else:
+            mc_hi_prim = model.zero_detection_probability(
+                xyz,
+                p_lo_mc,
+                rng=np.random.default_rng(np.random.SeedSequence(cfg.seed)),
+                condition_on_earth_unreached=cond,
+                n_mc=cfg.n_mc,
+                p_earth=0.0,
+            ).p_zero_targets_only
+
+        prim_interval = radio.null_interval_bounds(l_prim, u_prim)
+        if fp_bg_aux is not None:
+            all_l = np.concatenate([l_prim, fp_bg_aux["l_bg"]])
+            all_u = np.concatenate([u_prim, fp_bg_aux["u_bg"]])
+            all_w = np.concatenate([np.ones(len(l_prim), dtype=float), fp_bg_aux["counts"]])
+            combined_interval = radio.null_interval_bounds(all_l, all_u, all_w)
+            mc_lo_val = mc_lo_prim * fp_bg_aux["p0_fkg_lo"]
+            mc_hi_val = mc_hi_prim * fp_bg_aux["p0_fkg_hi"]
+            point_p0 = math.exp(ln_radio)
+        else:
+            combined_interval = prim_interval
+            mc_lo_val = mc_lo_prim
+            mc_hi_val = mc_hi_prim
+            point_p0 = mc.p_zero_targets_only
+
+        radio_out["radio_mark"] = {
+            "id": ctx.radio_mark.id,
+            "beacon_eirp_w": ctx.radio_mark.beacon_eirp_w,
+            "rest_frequency_mhz": ctx.radio_mark.rest_frequency_mhz,
+            "frequency_frame": ctx.radio_mark.frequency_frame,
+            "intrinsic_drift_hz_s": ctx.radio_mark.intrinsic_drift_hz_s,
+            "polarization": ctx.radio_mark.polarization,
+            "illumination": ctx.radio_mark.illumination,
+            "signal_class_sha256": ctx.radio_mark.signal_class_sha256,
+            "null_interval_bounds": ctx.radio_mark.null_interval_bounds.model_dump(),
+        }
+        radio_out["recovery_models_by_survey"] = {
+            sid: rm.as_dict() for sid, rm in ctx.multi_survey_recovery_models.items()
+        }
+        radio_out["unverified_recovery_survey_ids"] = unverified_recovery_surveys
+        radio_out["n_detectable_primaries"] = n_detectable_prim
+        dr4_sha_summary = (
+            next(iter(ctx.multi_survey_dr4_sha256s.values()))
+            if len(ctx.multi_survey_dr4_sha256s) == 1
+            else (dict(ctx.multi_survey_dr4_sha256s) or None)
+        )
+        radio_out["null_interval"] = {
+            "scope": "merged" if fp_bg_aux is not None else "primary",
+            "distribution_free": {
+                "union_lower": combined_interval.union_lower,
+                "frechet_upper": combined_interval.frechet_upper,
+                "sum_upper": combined_interval.sum_upper,
+                "max_lower": combined_interval.max_lower,
+                "is_vacuous": combined_interval.is_vacuous,
+            },
+            "model_conditional": {
+                "lower": float(min(mc_lo_val, point_p0)),
+                "upper": float(max(mc_hi_val, point_p0)),
+            },
+            "point_mc": {
+                "p_zero": float(point_p0),
+                "p_zero_primary_se": float(mc.p_zero_se),
+            },
+            "primary_only_distribution_free": {
+                "union_lower": prim_interval.union_lower,
+                "frechet_upper": prim_interval.frechet_upper,
+                "sum_upper": prim_interval.sum_upper,
+                "max_lower": prim_interval.max_lower,
+                "is_vacuous": prim_interval.is_vacuous,
+            },
+            "dr4_overlay_sha256": dr4_sha_summary,
+            "n_dr4_interval_widened": n_dr4_widened,
+        }
+
+    radio_claims = [c.model_dump() for c in ctx.evidence_claims if c.channel == "radio"]
+    comp_radio = _component(
+        ln_radio,
+        0.0,
+        "radio",
+        ["radio"],
+        radio_tiers,
+        radio_illustrative,
+        evidence_claims=radio_claims,
+    )
+    comp_radio_ss = (
+        _component(
+            ln_radio_ss,
+            0.0,
+            RADIO_SS,
+            ["radio", "solar_system"],
+            [*radio_tiers, *ss_tiers],
+            [*radio_illustrative, "solar_system_null"],
+            evidence_claims=radio_claims,
+        )
+        if joint_ss
+        else None
+    )
+    return radio_out, comp_radio, comp_radio_ss
 
 
 # ------------------------------------------------------------- per hypothesis
@@ -874,7 +1469,20 @@ def evaluate_hypothesis(hyp: Hypothesis, ctx: RunContext) -> dict:
     p_ss = params.value("solar_system_artifact_detect_prob") if ss_active else 0.0
     ss_tiers = [ctx.surveys["solar_system"].data_tier] if ss_active else []
 
-    if "radio" in active:
+    if "radio" in active and ctx.is_multi_survey_radio:
+        assert model is not None
+        out["radio"], comps["radio"], comp_rss = _evaluate_multi_survey_radio(
+            ctx,
+            model,
+            params,
+            cond=cond,
+            ss_active=ss_active,
+            p_ss=p_ss,
+            ss_tiers=ss_tiers,
+        )
+        if comp_rss is not None:
+            comps[RADIO_SS] = comp_rss
+    elif "radio" in active:
         assert model is not None and ctx.targets is not None
         sv = ctx.surveys["radio"]
         if sv.observed_detections != 0:
@@ -1546,7 +2154,15 @@ def _marginalize_nodes(nodes: Sequence[dict], grid: LookbackGrid, reason: str | 
                 "log10_p_zero_independent_fkg_lower": math.log10(p0) if p0 > 0 else -math.inf,
             }
             out["radio"]["n_targets_merged"] = rd[0]["n_targets_merged"]
-        for key in ("radio_mark", "recovery_model", "n_detectable_primaries"):
+        for key in (
+            "radio_mark",
+            "recovery_model",
+            "n_detectable_primaries",
+            "survey_ids",
+            "multi_survey_provenance",
+            "recovery_models_by_survey",
+            "unverified_recovery_survey_ids",
+        ):
             if key in rd[0]:
                 out["radio"][key] = rd[0][key]
         if "null_interval" in rd[0]:
@@ -1753,6 +2369,13 @@ def compare_pair(a: dict, b: dict) -> dict:
         if ma != mb:
             raise SchemaValidationError(
                 f"cannot compare results evaluated under different radio marks: {ma!r} vs {mb!r}"
+            )
+        if ra.get("survey_id") != rb.get("survey_id") or ra.get("survey_ids") != rb.get(
+            "survey_ids"
+        ):
+            raise SchemaValidationError(
+                "cannot compare results evaluated under different radio survey selections: "
+                f"{ra.get('survey_id')!r} vs {rb.get('survey_id')!r}"
             )
     earth = EARTH in a["components"] and EARTH in b["components"]
     ta = _pair_terms(a, b, set(shared), earth)
@@ -1981,50 +2604,102 @@ def git_state(root: Path, *, allow_env_fallback: bool = False) -> tuple[str, str
 
 def _data_tiers(ctx: RunContext) -> list[str]:
     tiers = set(ctx.catalog_column_tiers)
-    for sv in ctx.surveys.values():
+    all_surveys = (
+        [*ctx.radio_surveys, *(s for c, s in ctx.surveys.items() if c != "radio")]
+        if ctx.is_multi_survey_radio
+        else list(ctx.surveys.values())
+    )
+    for sv in all_surveys:
         tiers.add(sv.data_tier)
         if sv.radio_sensitivity:
             tiers.add(sv.radio_sensitivity.data_tier)
         if sv.infrared:
             tiers |= {sv.infrared.counts_data_tier, sv.infrared.calibration_data_tier}
+    for led in ctx.multi_survey_ledgers.values():
+        tiers.add(led.record.data_tier)
     if "radio" in ctx.surveys and ctx.config.radio_mode == "distance_scaled_eirp":
         tiers.add("illustrative_calibration")  # transmitter luminosity function
     if "radio" in ctx.surveys and ctx.config.radio_mode == "fixed_power_eirp":
-        assert ctx.recovery_model is not None and ctx.radio_mark is not None
-        tiers.add(ctx.recovery_model.data_tier)
-        if (
-            not (
-                ctx.recovery_model.is_verified_eligible
-                and ctx.recovery_model.matches_signal_class(ctx.radio_mark.signal_class_sha256)
-            )
-            and ctx.recovery_model.data_tier not in ILLUSTRATIVE_TIERS
-        ):
-            tiers.add("illustrative_calibration")
+        assert ctx.radio_mark is not None
+        if ctx.is_multi_survey_radio:
+            for rm in ctx.multi_survey_recovery_models.values():
+                tiers.add(rm.data_tier)
+                if (
+                    not (
+                        rm.is_verified_eligible
+                        and rm.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+                    )
+                    and rm.data_tier not in ILLUSTRATIVE_TIERS
+                ):
+                    tiers.add("illustrative_calibration")
+        else:
+            assert ctx.recovery_model is not None
+            tiers.add(ctx.recovery_model.data_tier)
+            if (
+                not (
+                    ctx.recovery_model.is_verified_eligible
+                    and ctx.recovery_model.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+                )
+                and ctx.recovery_model.data_tier not in ILLUSTRATIVE_TIERS
+            ):
+                tiers.add("illustrative_calibration")
     if ctx.background is not None:
         tiers.add(ctx.background.data_tier)
         if "radio" in ctx.surveys and ctx.config.radio_mode == "flat_probability":
             tiers.add("illustrative_calibration")
         elif "radio" in ctx.surveys and ctx.config.radio_mode == "fixed_power_eirp":
-            assert ctx.recovery_model is not None and ctx.radio_mark is not None
+            assert ctx.radio_mark is not None
+            parent_rec = (
+                ctx.multi_survey_recovery_models.get(ctx.radio_surveys[0].id)
+                if ctx.is_multi_survey_radio
+                else ctx.recovery_model
+            )
+            assert parent_rec is not None
             if not (
-                ctx.recovery_model.is_merged_verified_eligible
-                and ctx.recovery_model.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+                parent_rec.is_merged_verified_eligible
+                and parent_rec.matches_signal_class(ctx.radio_mark.signal_class_sha256)
             ):
                 tiers.add("illustrative_calibration")
     return sorted(tiers)
 
 
 def _active_surveys(ctx: RunContext) -> list[dict]:
-    rows = [
-        {
-            "id": s.id,
-            "channel": s.channel,
-            "pointing_group_id": s.pointing_group_id,
-            "data_tier": s.data_tier,
-            "catalog_sha256": s.catalog_sha256,
-        }
-        for s in ctx.surveys.values()
-    ]
+    if ctx.is_multi_survey_radio:
+        rows = []
+        for s in ctx.radio_surveys:
+            row = {
+                "id": s.id,
+                "channel": s.channel,
+                "pointing_group_id": s.pointing_group_id,
+                "data_tier": s.data_tier,
+                "catalog_sha256": s.catalog_sha256,
+            }
+            if s.id in ctx.multi_survey_ledgers:
+                row["sensitivity_ledger_sha256"] = ctx.multi_survey_ledgers[s.id].file_sha256
+            rows.append(row)
+        for c, s in ctx.surveys.items():
+            if c == "radio":
+                continue
+            rows.append(
+                {
+                    "id": s.id,
+                    "channel": s.channel,
+                    "pointing_group_id": s.pointing_group_id,
+                    "data_tier": s.data_tier,
+                    "catalog_sha256": s.catalog_sha256,
+                }
+            )
+    else:
+        rows = [
+            {
+                "id": s.id,
+                "channel": s.channel,
+                "pointing_group_id": s.pointing_group_id,
+                "data_tier": s.data_tier,
+                "catalog_sha256": s.catalog_sha256,
+            }
+            for s in ctx.surveys.values()
+        ]
     if ctx.background is not None:  # merged extension: listed after the surveys it joins
         parent = ctx.surveys["radio"]
         rows.append(
@@ -2040,6 +2715,50 @@ def _active_surveys(ctx: RunContext) -> list[dict]:
             }
         )
     return rows
+
+
+def _multi_survey_results_summary(ctx: RunContext) -> dict:
+    """Structured ``results.multi_survey_radio`` block (emitted ONLY when multi-survey is active)."""
+    assert ctx.multi_survey_union is not None
+    per_survey_tiers: dict[str, list[str]] = {}
+    for sv in ctx.radio_surveys:
+        st = {sv.data_tier}
+        if sv.radio_sensitivity is not None:
+            st.add(sv.radio_sensitivity.data_tier)
+        if sv.id in ctx.multi_survey_ledgers:
+            st.add(ctx.multi_survey_ledgers[sv.id].record.data_tier)
+        if sv.id in ctx.multi_survey_recovery_models:
+            st.add(ctx.multi_survey_recovery_models[sv.id].data_tier)
+        per_survey_tiers[sv.id] = sorted(st)
+    unverified: list[str] = []
+    if ctx.config.radio_mode == "fixed_power_eirp" and ctx.radio_mark is not None:
+        for sv in ctx.radio_surveys:
+            rm = ctx.multi_survey_recovery_models[sv.id]
+            if not (
+                rm.is_verified_eligible
+                and rm.matches_signal_class(ctx.radio_mark.signal_class_sha256)
+            ):
+                unverified.append(sv.id)
+    has_illustrative = bool(
+        unverified
+        or ctx.config.radio_mode == "distance_scaled_eirp"
+        or any(t in ILLUSTRATIVE_TIERS for ts in per_survey_tiers.values() for t in ts)
+    )
+    return {
+        "survey_ids": [sv.id for sv in ctx.radio_surveys],
+        "pointing_group_ids": [sv.pointing_group_id for sv in ctx.radio_surveys],
+        "one_latent_beacon_rule": "p_i = p_radio * [1 - prod_s (1 - eps_{i,s})]",
+        "merge_provenance": ctx.multi_survey_union.provenance.as_dict(),
+        "per_survey_tiers": per_survey_tiers,
+        "effective_radio_tier": "illustrative_calibration" if has_illustrative else "verified",
+        "unverified_recovery_survey_ids": unverified,
+        "sensitivity_ledger_sha256s": {
+            sid: led.file_sha256 for sid, led in ctx.multi_survey_ledgers.items()
+        },
+        "recovery_models_by_survey": {
+            sid: rm.as_dict() for sid, rm in ctx.multi_survey_recovery_models.items()
+        },
+    }
 
 
 def score_hypotheses(
@@ -2089,6 +2808,10 @@ def score_hypotheses(
         results["headline"] = hl
     if cfg.ir_pair and "infrared" in ctx.surveys:
         results["ir_calibration_sweep"] = ir_reversal_sweep(ctx, *cfg.ir_pair)
+    if ctx.is_multi_survey_radio:
+        # v0.5.0a: emitted ONLY when multi-survey or non-default radio is active so all 11
+        # canonical v0.4.2 single-survey results_sha256 digests stay byte-identical.
+        results["multi_survey_radio"] = _multi_survey_results_summary(ctx)
     if grid is not None:  # keys added only when marginalising: single-T results unchanged
         results[LOOKBACK_MARGINALIZATION] = {
             "enabled": True,
@@ -2124,6 +2847,16 @@ def run_comparison(
         cfg_dict.pop("recovery_model_override", None)
     else:
         cfg_dict["recovery_model_override"] = cfg.recovery_model_override.as_dict()
+    if not cfg.recovery_models_by_survey:
+        cfg_dict.pop("recovery_models_by_survey", None)
+    else:
+        cfg_dict["recovery_models_by_survey"] = {
+            sid: rm.as_dict() for sid, rm in cfg.recovery_models_by_survey
+        }
+    if cfg.radio_survey_ids is None:
+        cfg_dict.pop("radio_survey_ids", None)
+    else:
+        cfg_dict["radio_survey_ids"] = list(cfg.radio_survey_ids)
     created = datetime.now(UTC)
     digest = hashlib.sha256(json.dumps(cfg_dict, sort_keys=True).encode()).hexdigest()[:10]
     extra: dict = {}
@@ -2132,6 +2865,12 @@ def run_comparison(
     if cfg.marginalize_lookback:  # prior bounds, grid and weights (also inside results)
         marg = results[LOOKBACK_MARGINALIZATION]
         extra[LOOKBACK_MARGINALIZATION] = {k: marg[k] for k in ("parameter", "prior", "quadrature")}
+    if ctx.is_multi_survey_radio:
+        extra["radio_survey_ids"] = [sv.id for sv in ctx.radio_surveys]
+        if ctx.multi_survey_ledgers:
+            extra["sensitivity_ledgers"] = {
+                sid: led.file_sha256 for sid, led in ctx.multi_survey_ledgers.items()
+            }
     return {
         **extra,
         "receipt_schema_version": RECEIPT_SCHEMA_VERSION,

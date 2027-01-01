@@ -86,7 +86,7 @@ def test_health_reports_provenance(client):
     assert h["validation_checks_passed"] == h["validation_checks_total"] >= 30
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
-    assert h["receipt_schema_version"] == 6 and h["git_sha"]
+    assert h["receipt_schema_version"] == 7 and h["git_sha"]
     assert h["version"] == "0.4.2"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
@@ -686,7 +686,7 @@ def test_compare_default_response_is_intact_and_echoes_new_defaults(client):
         "pointing_merge_policy": "reject_duplicate_pointing_group",
     }
     rec = d["receipt"]
-    assert rec["geometry_mode"] == "thin_disk_2d" and rec["receipt_schema_version"] == 6
+    assert rec["geometry_mode"] == "thin_disk_2d" and rec["receipt_schema_version"] == 7
     assert rec["pointing_merge_policy"] == "reject_duplicate_pointing_group"
     assert rec["merge_provenance"] is None  # the default policy never merges
     assert d["headline_policy"] == "verified_channels_only"
@@ -807,7 +807,7 @@ def test_compare_rejects_invalid_v020_requests(client, body):
 def test_health_and_registry_expose_v020_parameters_offline(client):
     h = _ok(client, "/api/health")
     assert h["status"] == "ok" and h["validation_checks_passed"] == h["validation_checks_total"]
-    assert h["validation_checks_total"] >= 38 and h["receipt_schema_version"] == 6
+    assert h["validation_checks_total"] >= 38 and h["receipt_schema_version"] == 7
     r = _ok(client, "/api/registry")
     params = {p["id"]: p for p in r["parameters"]}
     assert params["galactic_disk_radius_kpc"]["default"] == 15.0
@@ -1893,7 +1893,7 @@ def test_read_only_server_serves_no_interactive_api_docs(client, ro_env):
 def test_health_and_registry_expose_fixed_power_marks_and_recovery_tier(client):
     h = _ok(client, "/api/health")
     assert h["fixed_power_recovery_tier"] == "reproduced_archive"
-    assert h["receipt_schema_version"] == 6
+    assert h["receipt_schema_version"] == 7
     assert h["version"] == "0.4.2"
     fp_sum = h["fixed_power_recovery_summary"]
     assert fp_sum is not None

@@ -36,7 +36,7 @@ import astropy.units as u
 import numpy as np
 from scipy.special import ndtr
 
-from fermi_desk.errors import UnitValidationError
+from fermi_desk.errors import SchemaValidationError, UnitValidationError
 
 RadioMode = Literal["flat_probability", "distance_scaled_eirp", "fixed_power_eirp"]
 RADIO_MODES: tuple[str, ...] = ("flat_probability", "distance_scaled_eirp", "fixed_power_eirp")
@@ -978,3 +978,729 @@ def shell_zero_detection(
         expected_detections=exp_det,
         expected_reached=float(np.sum(n * q)),
     )
+
+
+# ----------------------------- Per-beam ledger & multi-survey star union (v0.5.0a)
+DEFAULT_DOMAIN_QUARANTINE_MAX_PC = 30_000.0
+_EXTRAGALACTIC_CLASSES: frozenset[str] = frozenset(
+    {
+        "qso",
+        "quasar",
+        "extragalactic_quasar",
+        "agn",
+        "galaxy",
+        "extragalactic",
+        "blazar",
+        "seyfert",
+        "radio_galaxy",
+        "qso_candidate",
+    }
+)
+
+
+def _is_extragalactic_class(source_class: str | None) -> bool:
+    if not source_class:
+        return False
+    norm = source_class.strip().lower()
+    return norm in _EXTRAGALACTIC_CLASSES or norm.startswith(("qso", "agn", "extragalactic"))
+
+
+def _angular_separation_arcsec(
+    ra1_deg: float, dec1_deg: float, ra2_deg: float, dec2_deg: float
+) -> float:
+    """Exact great-circle angular separation in arcseconds (Haversine formula)."""
+    r1 = math.radians(ra1_deg)
+    d1 = math.radians(dec1_deg)
+    r2 = math.radians(ra2_deg)
+    d2 = math.radians(dec2_deg)
+    sin_d = math.sin(0.5 * (d2 - d1))
+    sin_r = math.sin(0.5 * (r2 - r1))
+    a = min(1.0, max(0.0, sin_d * sin_d + math.cos(d1) * math.cos(d2) * sin_r * sin_r))
+    return math.degrees(2.0 * math.asin(math.sqrt(a))) * 3600.0
+
+
+@dataclass(frozen=True)
+class BeamSpec:
+    """Pure physical specification of one radio beam / pointing / epoch (v0.5.0-R1)."""
+
+    beam_id: str
+    pointing_id: str
+    session_id: str | None
+    ra_deg: float
+    dec_deg: float
+    beam_model: Literal["gaussian_fwhm", "tabulated"]
+    beam_fwhm: u.Quantity | None
+    freq_min: u.Quantity
+    freq_max: u.Quantity
+    channel_bandwidth: u.Quantity
+    integration_time: u.Quantity
+    snr_threshold: float
+    n_pol: int
+    sefd: u.Quantity | None
+    minimum_flux_limit: u.Quantity | None
+    epoch_utc: str
+    recovery_artifact_id: str | None = None
+    domain_quarantine: Literal["galactic_stellar", "extragalactic_quarantined"] = "galactic_stellar"
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.ra_deg) and 0.0 <= self.ra_deg < 360.0):
+            raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: ra_deg outside [0, 360)")
+        if not (math.isfinite(self.dec_deg) and -90.0 <= self.dec_deg <= 90.0):
+            raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: dec_deg outside [-90, 90]")
+        if self.n_pol not in (1, 2):
+            raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: n_pol must be 1 or 2")
+        if not (math.isfinite(self.snr_threshold) and self.snr_threshold > 0.0):
+            raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: snr_threshold must be > 0")
+        for name, unit in (
+            ("freq_min", u.MHz),
+            ("freq_max", u.MHz),
+            ("channel_bandwidth", u.Hz),
+            ("integration_time", u.s),
+        ):
+            q = getattr(self, name)
+            if not isinstance(q, u.Quantity) or not q.unit.is_equivalent(unit):
+                raise UnitValidationError(f"BeamSpec.{name} must be convertible to {unit}")
+            if not (math.isfinite(float(q.to_value(unit))) and float(q.to_value(unit)) > 0.0):
+                raise SchemaValidationError(f"BeamSpec.{name} must be finite and positive")
+        if self.freq_min.to_value(u.MHz) >= self.freq_max.to_value(u.MHz):
+            raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: freq_min must be < freq_max")
+        if self.beam_model == "gaussian_fwhm":
+            if self.beam_fwhm is None:
+                raise SchemaValidationError(
+                    f"BeamSpec {self.beam_id!r}: beam_fwhm is required for gaussian_fwhm"
+                )
+            _angle(self.beam_fwhm, "beam_fwhm")
+            if not (
+                math.isfinite(float(self.beam_fwhm.to_value(u.arcmin)))
+                and float(self.beam_fwhm.to_value(u.arcmin)) > 0.0
+            ):
+                raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: beam_fwhm must be > 0")
+        elif self.beam_fwhm is not None:
+            _angle(self.beam_fwhm, "beam_fwhm")
+        if self.sefd is None and self.minimum_flux_limit is None:
+            raise SchemaValidationError(
+                f"BeamSpec {self.beam_id!r}: at least one of sefd or minimum_flux_limit is required"
+            )
+        if self.sefd is not None:
+            if not isinstance(self.sefd, u.Quantity) or not self.sefd.unit.is_equivalent(u.Jy):
+                raise UnitValidationError("BeamSpec.sefd must be convertible to Jy")
+            if not (
+                math.isfinite(float(self.sefd.to_value(u.Jy)))
+                and float(self.sefd.to_value(u.Jy)) > 0.0
+            ):
+                raise SchemaValidationError(f"BeamSpec {self.beam_id!r}: sefd must be > 0")
+        if self.minimum_flux_limit is not None:
+            if not isinstance(
+                self.minimum_flux_limit, u.Quantity
+            ) or not self.minimum_flux_limit.unit.is_equivalent(u.Jy):
+                raise UnitValidationError("BeamSpec.minimum_flux_limit must be convertible to Jy")
+            if not (
+                math.isfinite(float(self.minimum_flux_limit.to_value(u.Jy)))
+                and float(self.minimum_flux_limit.to_value(u.Jy)) > 0.0
+            ):
+                raise SchemaValidationError(
+                    f"BeamSpec {self.beam_id!r}: minimum_flux_limit must be > 0"
+                )
+
+    def min_detectable_flux(self) -> u.Quantity:
+        """Minimum detectable narrowband flux F_min in W m^-2 (scales as 1 / sqrt(n_pol))."""
+        if self.sefd is not None:
+            rad = Radiometer(
+                sefd=self.sefd,
+                snr_threshold=self.snr_threshold,
+                channel_bandwidth=self.channel_bandwidth,
+                integration_time=self.integration_time,
+                n_pol=self.n_pol,
+            )
+            return min_detectable_flux(rad)
+        assert self.minimum_flux_limit is not None
+        return (self.minimum_flux_limit * (1.0 * u.Hz)).to(u.W / u.m**2)
+
+    def min_detectable_eirp(
+        self, distance: u.Quantity, theta: u.Quantity | None = None
+    ) -> u.Quantity:
+        """Minimum detectable EIRP (W) at ``distance`` and optional beam offset ``theta``."""
+        f_min = self.min_detectable_flux()
+        if theta is None:
+            return min_detectable_eirp(distance, f_min)
+        _angle(theta, "theta")
+        th_val = np.asarray(theta.to_value(u.arcmin), dtype=float)
+        if np.all(th_val == 0.0):
+            return min_detectable_eirp(distance, f_min)
+        if self.beam_model != "gaussian_fwhm" or self.beam_fwhm is None:
+            raise SchemaValidationError(
+                f"BeamSpec {self.beam_id!r}: off-axis theta > 0 requires gaussian_fwhm beam_fwhm"
+            )
+        return min_detectable_eirp_off_axis(distance, theta, f_min, self.beam_fwhm)
+
+
+@dataclass(frozen=True)
+class TargetObservation:
+    """One (star, survey, beam) observation entering cross-survey deduplication."""
+
+    survey_id: str
+    pointing_group_id: str
+    beam_id: str
+    target_name: str
+    gaia_dr3_source_id: str | None
+    gaia_dr4_source_id: str | None
+    ra_deg: float
+    dec_deg: float
+    distance: u.Quantity
+    xyz: u.Quantity
+    dist_source: str
+    f_min: u.Quantity
+    theta: u.Quantity = 0.0 * u.arcmin
+    beam_fwhm: u.Quantity | None = None
+    session_id: str | None = None
+    epoch_utc: str | None = None
+    domain_status: Literal["galactic_stellar", "extragalactic_quarantined"] = "galactic_stellar"
+    source_class: str = "star"
+    stratum: str | None = None
+    dr4_distance_pc: float | None = None
+    n_pol: int = 2
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.distance, u.Quantity) or not self.distance.unit.is_equivalent(u.pc):
+            raise UnitValidationError("TargetObservation.distance must be convertible to pc")
+        d_pc = float(np.asarray(self.distance.to_value(u.pc), dtype=float).item())
+        if not (math.isfinite(d_pc) and d_pc > 0.0):
+            raise UnitValidationError(
+                f"TargetObservation {self.target_name!r}: distance must be finite and > 0 pc"
+            )
+        if not isinstance(self.xyz, u.Quantity) or not self.xyz.unit.is_equivalent(u.pc):
+            raise UnitValidationError("TargetObservation.xyz must be convertible to pc")
+        xyz_arr = np.asarray(self.xyz.to_value(u.pc), dtype=float).reshape(-1)
+        if xyz_arr.size != 3 or not np.all(np.isfinite(xyz_arr)):
+            raise UnitValidationError("TargetObservation.xyz must be a finite 3-vector in pc")
+        if not isinstance(self.f_min, u.Quantity) or not self.f_min.unit.is_equivalent(
+            u.W / u.m**2
+        ):
+            raise UnitValidationError("TargetObservation.f_min must be convertible to W / m^2")
+        f_val = float(np.asarray(self.f_min.to_value(u.W / u.m**2), dtype=float).item())
+        if not (math.isfinite(f_val) and f_val > 0.0):
+            raise UnitValidationError("TargetObservation.f_min must be finite and > 0")
+        _angle(self.theta, "theta")
+        if self.beam_fwhm is not None:
+            _angle(self.beam_fwhm, "beam_fwhm")
+
+    def eirp_min(self) -> u.Quantity:
+        """Minimum detectable EIRP (W) for this observation (on-axis or off-axis)."""
+        th_val = float(self.theta.to_value(u.arcmin))
+        if th_val == 0.0:
+            return min_detectable_eirp(self.distance, self.f_min)
+        if self.beam_fwhm is None:
+            raise SchemaValidationError(
+                f"TargetObservation {self.target_name!r}: off-axis theta > 0 requires beam_fwhm"
+            )
+        return min_detectable_eirp_off_axis(self.distance, self.theta, self.f_min, self.beam_fwhm)
+
+
+@dataclass(frozen=True)
+class BeamLedger:
+    """Pure per-beam sensitivity ledger and target observations for one radio survey (v0.5.0-R1)."""
+
+    survey_id: str
+    pointing_group_id: str
+    data_tier: str
+    beams: tuple[BeamSpec, ...]
+    observations: tuple[TargetObservation, ...]
+    source_sha256: str | None = None
+    domain_quarantine_max_pc: float = DEFAULT_DOMAIN_QUARANTINE_MAX_PC
+    n_quarantined_extragalactic: int = 0
+
+    def __post_init__(self) -> None:
+        beams = tuple(self.beams)
+        observations = tuple(self.observations)
+        object.__setattr__(self, "beams", beams)
+        object.__setattr__(self, "observations", observations)
+        beam_ids = [b.beam_id for b in beams]
+        if len(beam_ids) != len(set(beam_ids)):
+            raise SchemaValidationError(f"BeamLedger {self.survey_id!r}: duplicate beam_id")
+        known = set(beam_ids)
+        for obs in observations:
+            if obs.beam_id not in known:
+                raise SchemaValidationError(
+                    f"BeamLedger {self.survey_id!r}: observation {obs.target_name!r} references "
+                    f"unknown beam_id {obs.beam_id!r}"
+                )
+
+    def beam_by_id(self, beam_id: str) -> BeamSpec:
+        for b in self.beams:
+            if b.beam_id == beam_id:
+                return b
+        raise KeyError(beam_id)
+
+    def min_detectable_flux_array(self) -> u.Quantity:
+        if not self.observations:
+            return np.zeros(0, dtype=float) * (u.W / u.m**2)
+        return np.array([o.f_min.to_value(u.W / u.m**2) for o in self.observations]) * (
+            u.W / u.m**2
+        )
+
+    def min_detectable_eirp_array(self) -> u.Quantity:
+        if not self.observations:
+            return np.zeros(0, dtype=float) * u.W
+        return np.array([o.eirp_min().to_value(u.W) for o in self.observations]) * u.W
+
+
+def beam_ledger_from_survey(
+    survey: object,
+    targets: object,
+    *,
+    epoch_utc: str = "2017-01-01T00:00:00+00:00",
+    strata: Sequence[str] | None = None,
+    dr4_distances_pc: np.ndarray | None = None,
+) -> BeamLedger:
+    """Wrap a single-beam survey and its target table losslessly as a ``BeamLedger``.
+
+    Produces exact ``F_min`` and ``EIRP_min`` parity with :func:`min_detectable_flux`
+    and :func:`min_detectable_eirp` without modifying the single-survey code path.
+    """
+    rs = getattr(survey, "radio_sensitivity", None)
+    if rs is None:
+        raise SchemaValidationError(
+            f"Survey {getattr(survey, 'id', '<unknown>')!r} lacks radio_sensitivity"
+        )
+    rad = Radiometer(
+        sefd=rs.sefd,
+        snr_threshold=rs.snr_threshold,
+        channel_bandwidth=rs.channel_bandwidth,
+        integration_time=rs.integration_time,
+        n_pol=rs.n_pol,
+    )
+    f_min = min_detectable_flux(rad)
+    freq_ghz = getattr(survey, "frequency_ghz", None) or (1.1, 1.9)
+    freq_min = float(freq_ghz[0]) * 1000.0 * u.MHz
+    freq_max = float(freq_ghz[1]) * 1000.0 * u.MHz
+    beam_fwhm = (
+        rs.beam_fwhm_arcmin * u.arcmin
+        if getattr(rs, "beam_fwhm_arcmin", None) is not None
+        else GBT_LBAND_BEAM_FWHM
+    )
+    s_min_jy = getattr(survey, "minimum_flux_limit_jy", None)
+    s_min_q = None if s_min_jy is None else float(s_min_jy) * u.Jy
+
+    n = len(targets.names)
+    if strata is not None and len(strata) != n:
+        raise ValueError("strata length must match targets length")
+    if dr4_distances_pc is not None and len(dr4_distances_pc) != n:
+        raise ValueError("dr4_distances_pc length must match targets length")
+    ra_arr = getattr(targets, "ra_deg", None)
+    dec_arr = getattr(targets, "dec_deg", None)
+    g3_arr = getattr(targets, "gaia_dr3_source_id", None)
+    g4_arr = getattr(targets, "gaia_dr4_source_id", None)
+    dist_pc = np.asarray(targets.distance.to_value(u.pc), dtype=float)
+    xyz_pc = np.asarray(targets.xyz.to_value(u.pc), dtype=float)
+
+    beams: list[BeamSpec] = []
+    observations: list[TargetObservation] = []
+    survey_id = str(survey.id)
+    pg_id = str(survey.pointing_group_id)
+    max_pc = float(getattr(survey, "domain_quarantine_max_pc", DEFAULT_DOMAIN_QUARANTINE_MAX_PC))
+
+    for i in range(n):
+        ra_i = float(ra_arr[i]) % 360.0 if ra_arr is not None else 0.0
+        dec_i = float(dec_arr[i]) if dec_arr is not None else 0.0
+        bid = f"{survey_id}:p{i}"
+        beams.append(
+            BeamSpec(
+                beam_id=bid,
+                pointing_id=f"{pg_id}:p{i}",
+                session_id=None,
+                ra_deg=ra_i,
+                dec_deg=dec_i,
+                beam_model="gaussian_fwhm",
+                beam_fwhm=beam_fwhm,
+                freq_min=freq_min,
+                freq_max=freq_max,
+                channel_bandwidth=rs.channel_bandwidth,
+                integration_time=rs.integration_time,
+                snr_threshold=rs.snr_threshold,
+                n_pol=rs.n_pol,
+                sefd=rs.sefd,
+                minimum_flux_limit=s_min_q,
+                epoch_utc=epoch_utc,
+                recovery_artifact_id=getattr(survey, "fixed_power_recovery_sha256", None),
+                domain_quarantine="galactic_stellar",
+            )
+        )
+        g3 = None if g3_arr is None or g3_arr[i] is None else str(g3_arr[i])
+        g4 = None if g4_arr is None or g4_arr[i] is None else str(g4_arr[i])
+        dr4_d = (
+            float(dr4_distances_pc[i])
+            if dr4_distances_pc is not None and math.isfinite(float(dr4_distances_pc[i]))
+            else None
+        )
+        observations.append(
+            TargetObservation(
+                survey_id=survey_id,
+                pointing_group_id=pg_id,
+                beam_id=bid,
+                target_name=str(targets.names[i]),
+                gaia_dr3_source_id=g3,
+                gaia_dr4_source_id=g4,
+                ra_deg=ra_i,
+                dec_deg=dec_i,
+                distance=float(dist_pc[i]) * u.pc,
+                xyz=xyz_pc[i] * u.pc,
+                dist_source=str(targets.dist_source[i]),
+                f_min=f_min,
+                theta=0.0 * u.arcmin,
+                beam_fwhm=beam_fwhm,
+                session_id=None,
+                epoch_utc=epoch_utc,
+                domain_status="galactic_stellar",
+                source_class="star",
+                stratum=None if strata is None else str(strata[i]),
+                dr4_distance_pc=dr4_d,
+                n_pol=rs.n_pol,
+            )
+        )
+    return BeamLedger(
+        survey_id=survey_id,
+        pointing_group_id=pg_id,
+        data_tier=str(survey.data_tier),
+        beams=tuple(beams),
+        observations=tuple(observations),
+        source_sha256=getattr(survey, "catalog_sha256", None),
+        domain_quarantine_max_pc=max_pc,
+        n_quarantined_extragalactic=int(getattr(targets, "n_quarantined_extragalactic", 0)),
+    )
+
+
+def combine_star_efficiencies(eps_list: Sequence[float] | np.ndarray) -> float:
+    """Combine per-survey / per-epoch detection efficiencies under one latent beacon per star.
+
+    Evaluates ``1 - prod_s (1 - eps_s)`` in log1p-safe arithmetic (ruling v0.5.0-R2):
+    returns ``0.0`` for an empty sequence, exact ``eps[0]`` for a single observation,
+    and ``1.0`` whenever any ``eps_s == 1.0``.
+    """
+    arr = np.asarray(eps_list, dtype=float).reshape(-1)
+    if arr.size == 0:
+        return 0.0
+    if not np.all(np.isfinite(arr)) or np.any((arr < 0.0) | (arr > 1.0)):
+        raise ValueError("combine_star_efficiencies requires finite probabilities in [0, 1]")
+    if arr.size == 1:
+        return float(arr[0])
+    if np.any(arr >= 1.0):
+        return 1.0
+    return float(np.clip(-np.expm1(np.sum(np.log1p(-arr))), 0.0, 1.0))
+
+
+def combine_star_efficiency_intervals(
+    lo_list: Sequence[float] | np.ndarray,
+    point_list: Sequence[float] | np.ndarray,
+    hi_list: Sequence[float] | np.ndarray,
+) -> tuple[float, float, float]:
+    """Monotonic interval composition ``[lo, point, hi]`` for one star across observations."""
+    lo = np.asarray(lo_list, dtype=float).reshape(-1)
+    pt = np.asarray(point_list, dtype=float).reshape(-1)
+    hi = np.asarray(hi_list, dtype=float).reshape(-1)
+    if not (lo.size == pt.size == hi.size):
+        raise ValueError("efficiency interval arrays must have equal length")
+    if lo.size and np.any((lo > pt + 1e-15) | (pt > hi + 1e-15)):
+        raise ValueError("efficiency intervals require 0 <= lo <= point <= hi <= 1")
+    c_lo = combine_star_efficiencies(lo)
+    c_pt = combine_star_efficiencies(pt)
+    c_hi = combine_star_efficiencies(hi)
+    return min(c_lo, c_pt), float(np.clip(c_pt, c_lo, c_hi)), max(c_hi, c_pt)
+
+
+@dataclass(frozen=True)
+class MultiSurveyMergeProvenance:
+    """Structured provenance summary of cross-survey / multi-epoch star deduplication."""
+
+    survey_ids: tuple[str, ...]
+    pointing_group_ids: tuple[str, ...]
+    n_raw_observations_by_survey: dict[str, int]
+    n_raw_observations_total: int
+    n_unique_physical_stars: int
+    n_cross_survey_overlaps: int
+    n_multi_epoch_collapses: int
+    n_shared_session_collapses: int
+    n_dedup_gaia_id: int
+    n_dedup_angular_fallback: int
+    n_quarantined_extragalactic: int
+    angular_fallback_arcsec: float
+
+    def as_dict(self) -> dict:
+        return {
+            "survey_ids": list(self.survey_ids),
+            "pointing_group_ids": list(self.pointing_group_ids),
+            "n_raw_observations_by_survey": dict(self.n_raw_observations_by_survey),
+            "n_raw_observations_total": self.n_raw_observations_total,
+            "n_unique_physical_stars": self.n_unique_physical_stars,
+            "n_cross_survey_overlaps": self.n_cross_survey_overlaps,
+            "n_multi_epoch_collapses": self.n_multi_epoch_collapses,
+            "n_shared_session_collapses": self.n_shared_session_collapses,
+            "n_dedup_gaia_id": self.n_dedup_gaia_id,
+            "n_dedup_angular_fallback": self.n_dedup_angular_fallback,
+            "n_quarantined_extragalactic": self.n_quarantined_extragalactic,
+            "angular_fallback_arcsec": self.angular_fallback_arcsec,
+        }
+
+
+@dataclass(frozen=True)
+class DeduplicatedStar:
+    """One unique physical Galactic star with all its distinct survey/epoch observations."""
+
+    canonical_id: str
+    target_name: str
+    gaia_dr3_source_id: str | None
+    gaia_dr4_source_id: str | None
+    ra_deg: float
+    dec_deg: float
+    distance: u.Quantity
+    xyz: u.Quantity
+    dist_source: str
+    observations: tuple[TargetObservation, ...]
+    survey_ids: tuple[str, ...]
+    n_shared_session_collapsed: int = 0
+
+
+@dataclass(frozen=True)
+class DeduplicatedRadioUnion:
+    """Physical-star union across one or more ``BeamLedger`` instances (v0.5.0-R2, R3)."""
+
+    stars: tuple[DeduplicatedStar, ...]
+    provenance: MultiSurveyMergeProvenance
+
+    def __len__(self) -> int:
+        return len(self.stars)
+
+    @property
+    def names(self) -> np.ndarray:
+        return np.asarray([s.target_name for s in self.stars], dtype=object)
+
+    @property
+    def distance(self) -> u.Quantity:
+        if not self.stars:
+            return np.zeros(0, dtype=float) * u.pc
+        return np.array([s.distance.to_value(u.pc) for s in self.stars], dtype=float) * u.pc
+
+    @property
+    def xyz(self) -> u.Quantity:
+        if not self.stars:
+            return np.zeros((0, 3), dtype=float) * u.pc
+        return np.vstack([s.xyz.to_value(u.pc) for s in self.stars]) * u.pc
+
+    @property
+    def dist_source(self) -> np.ndarray:
+        return np.asarray([s.dist_source for s in self.stars], dtype=object)
+
+
+def _gaia_conflict(a: TargetObservation, b: TargetObservation) -> bool:
+    if (
+        a.gaia_dr3_source_id is not None
+        and b.gaia_dr3_source_id is not None
+        and a.gaia_dr3_source_id != b.gaia_dr3_source_id
+    ):
+        return True
+    return (
+        a.gaia_dr4_source_id is not None
+        and b.gaia_dr4_source_id is not None
+        and a.gaia_dr4_source_id != b.gaia_dr4_source_id
+    )
+
+
+def deduplicate_multi_survey_targets(
+    ledgers: Sequence[BeamLedger],
+    *,
+    angular_fallback_arcsec: float = 3.0,
+    domain_quarantine_max_pc: float = DEFAULT_DOMAIN_QUARANTINE_MAX_PC,
+) -> DeduplicatedRadioUnion:
+    """Deduplicate physical stars across surveys, epochs, and shared sessions (v0.5.0-R2, R3).
+
+    * Enforces Galactic-domain quarantine: rows tagged ``extragalactic_quarantined`` are
+      excluded from the stellar union and counted; untagged rows with extragalactic
+      ``source_class`` or ``distance > domain_quarantine_max_pc`` fail closed.
+    * Unifies observations of the same physical star across distinct ``pointing_group_id``s
+      and distinct epochs by exact ``gaia_dr3_source_id`` / ``gaia_dr4_source_id`` (with
+      ``< angular_fallback_arcsec`` coordinate fallback only when a Gaia ID is absent,
+      never collapsing distinct physical stars).
+    * Collapses duplicate target labels that share the same ``(survey_id, beam_id)`` or
+      ``(survey_id, session_id)`` (e.g. multi-planet labels on one host star in one session)
+      to a single observation so one observing session is never counted twice.
+    """
+    if not ledgers:
+        raise SchemaValidationError(
+            "deduplicate_multi_survey_targets requires at least one BeamLedger"
+        )
+    if not (math.isfinite(angular_fallback_arcsec) and angular_fallback_arcsec > 0.0):
+        raise ValueError("angular_fallback_arcsec must be finite and positive")
+
+    raw_by_survey: dict[str, int] = {}
+    galactic_obs: list[TargetObservation] = []
+    n_quarantined = 0
+
+    for led in ledgers:
+        ceiling = min(float(domain_quarantine_max_pc), float(led.domain_quarantine_max_pc))
+        n_quarantined += int(led.n_quarantined_extragalactic)
+        raw_by_survey[led.survey_id] = raw_by_survey.get(led.survey_id, 0) + len(led.observations)
+        for obs in led.observations:
+            d_pc = float(obs.distance.to_value(u.pc))
+            if obs.domain_status == "extragalactic_quarantined":
+                n_quarantined += 1
+                continue
+            if d_pc > ceiling or _is_extragalactic_class(obs.source_class):
+                raise SchemaValidationError(
+                    f"{obs.survey_id}:{obs.target_name} (distance={d_pc:.2f} pc, "
+                    f"source_class={obs.source_class!r}) violates Galactic domain quarantine "
+                    f"(ceiling {ceiling:.1f} pc; v0.5.0-R3)"
+                )
+            galactic_obs.append(obs)
+
+    n = len(galactic_obs)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> bool:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return False
+        if ra < rb:
+            parent[rb] = ra
+        else:
+            parent[ra] = rb
+        return True
+
+    n_dedup_gaia = 0
+    n_dedup_angular = 0
+
+    # Pass 1: exact canonical Gaia DR3 / DR4 string ID matches.
+    seen_g3: dict[str, int] = {}
+    seen_g4: dict[str, int] = {}
+    for idx, obs in enumerate(galactic_obs):
+        if obs.gaia_dr3_source_id is not None:
+            prev = seen_g3.get(obs.gaia_dr3_source_id)
+            if prev is None:
+                seen_g3[obs.gaia_dr3_source_id] = idx
+            elif union(prev, idx):
+                n_dedup_gaia += 1
+        if obs.gaia_dr4_source_id is not None:
+            prev = seen_g4.get(obs.gaia_dr4_source_id)
+            if prev is None:
+                seen_g4[obs.gaia_dr4_source_id] = idx
+            elif union(prev, idx):
+                n_dedup_gaia += 1
+
+    # Pass 2: angular fallback (< angular_fallback_arcsec) only when at least one side lacks a
+    # Gaia ID and neither has conflicting Gaia IDs. Never collapses two ID-less single-epoch
+    # catalog primaries (session_id=None) within the same survey.
+    missing_id_indices = [
+        i
+        for i, o in enumerate(galactic_obs)
+        if o.gaia_dr3_source_id is None and o.gaia_dr4_source_id is None
+    ]
+    for i in missing_id_indices:
+        oi = galactic_obs[i]
+        for j in range(n):
+            if i == j or find(i) == find(j):
+                continue
+            oj = galactic_obs[j]
+            if _gaia_conflict(oi, oj):
+                continue
+            same_survey = oi.survey_id == oj.survey_id
+            if same_survey and (oi.session_id is None or oj.session_id is None):
+                continue
+            sep = _angular_separation_arcsec(oi.ra_deg, oi.dec_deg, oj.ra_deg, oj.dec_deg)
+            if sep < angular_fallback_arcsec:
+                # Verify no Gaia ID conflict across entire clusters before merging.
+                ri, rj = find(i), find(j)
+                ci = [galactic_obs[k] for k in range(n) if find(k) == ri]
+                cj = [galactic_obs[k] for k in range(n) if find(k) == rj]
+                if any(_gaia_conflict(a, b) for a in ci for b in cj):
+                    continue
+                if union(i, j):
+                    n_dedup_angular += 1
+
+    # Group clusters in deterministic first-seen order.
+    clusters: dict[int, list[TargetObservation]] = {}
+    for idx, obs in enumerate(galactic_obs):
+        clusters.setdefault(find(idx), []).append(obs)
+
+    stars: list[DeduplicatedStar] = []
+    n_cross_survey_overlaps = 0
+    n_multi_epoch_collapses = 0
+    n_shared_session_collapses = 0
+
+    for members in clusters.values():
+        # Collapse duplicate target labels sharing the exact same (survey_id, beam_id)
+        # or (survey_id, session_id) when session_id is present (multi-planet host labels).
+        by_session_key: dict[tuple[str, str, str], list[TargetObservation]] = {}
+        for obs in members:
+            skey = (
+                (obs.survey_id, "session", obs.session_id)
+                if obs.session_id is not None
+                else (obs.survey_id, "beam", obs.beam_id)
+            )
+            by_session_key.setdefault(skey, []).append(obs)
+
+        effective_obs: list[TargetObservation] = []
+        star_shared_collapsed = 0
+        for group in by_session_key.values():
+            # Keep the most sensitive (lowest EIRP_min / f_min) sighting, tie-breaking by order.
+            best = min(group, key=lambda o: float(o.eirp_min().to_value(u.W)))
+            effective_obs.append(best)
+            if len(group) > 1:
+                star_shared_collapsed += len(group) - 1
+        n_shared_session_collapses += star_shared_collapsed
+
+        # Count distinct-epoch observations collapsed onto the same physical star within a survey.
+        by_survey_counts: dict[str, int] = {}
+        for obs in effective_obs:
+            by_survey_counts[obs.survey_id] = by_survey_counts.get(obs.survey_id, 0) + 1
+        for cnt in by_survey_counts.values():
+            if cnt > 1:
+                n_multi_epoch_collapses += cnt - 1
+
+        unique_surveys = tuple(dict.fromkeys(o.survey_id for o in effective_obs))
+        if len(unique_surveys) > 1:
+            n_cross_survey_overlaps += 1
+
+        rep = members[0]
+        g3 = next((o.gaia_dr3_source_id for o in members if o.gaia_dr3_source_id is not None), None)
+        g4 = next((o.gaia_dr4_source_id for o in members if o.gaia_dr4_source_id is not None), None)
+        canonical_id = (
+            f"gaia_dr4:{g4}"
+            if g4 is not None
+            else (f"gaia_dr3:{g3}" if g3 is not None else f"{rep.survey_id}:{rep.target_name}")
+        )
+        stars.append(
+            DeduplicatedStar(
+                canonical_id=canonical_id,
+                target_name=rep.target_name,
+                gaia_dr3_source_id=g3,
+                gaia_dr4_source_id=g4,
+                ra_deg=rep.ra_deg,
+                dec_deg=rep.dec_deg,
+                distance=rep.distance,
+                xyz=rep.xyz,
+                dist_source=rep.dist_source,
+                observations=tuple(effective_obs),
+                survey_ids=unique_surveys,
+                n_shared_session_collapsed=star_shared_collapsed,
+            )
+        )
+
+    prov = MultiSurveyMergeProvenance(
+        survey_ids=tuple(led.survey_id for led in ledgers),
+        pointing_group_ids=tuple(led.pointing_group_id for led in ledgers),
+        n_raw_observations_by_survey=raw_by_survey,
+        n_raw_observations_total=sum(raw_by_survey.values()),
+        n_unique_physical_stars=len(stars),
+        n_cross_survey_overlaps=n_cross_survey_overlaps,
+        n_multi_epoch_collapses=n_multi_epoch_collapses,
+        n_shared_session_collapses=n_shared_session_collapses,
+        n_dedup_gaia_id=n_dedup_gaia,
+        n_dedup_angular_fallback=n_dedup_angular,
+        n_quarantined_extragalactic=n_quarantined,
+        angular_fallback_arcsec=float(angular_fallback_arcsec),
+    )
+    return DeduplicatedRadioUnion(stars=tuple(stars), provenance=prov)

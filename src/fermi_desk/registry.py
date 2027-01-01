@@ -45,6 +45,7 @@ from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
     BACKGROUND_SUMMARY_PATH,
     COSMIC_TABLE3_CLAIM_PATH,
+    DEFAULT_DOMAIN_QUARANTINE_MAX_PC,
     FIXED_POWER_RECOVERY_MAX_BYTES,
     FIXED_POWER_RECOVERY_MIN_OBSERVED,
     FIXED_POWER_RECOVERY_PATH,
@@ -54,6 +55,7 @@ from fermi_desk.schemas import (
     GAIA_DR4_OVERLAY_PATH,
     POINTING_MERGE_POLICIES,
     REJECT_DUPLICATE_POINTING_GROUP,
+    SENSITIVITY_LEDGER_MAX_BYTES,
     UNION_TARGETS_BY_POINTING,
     UNWISE_GATE_MAX_BYTES,
     UNWISE_GATE_MIN_ABS_B_DEG,
@@ -75,11 +77,13 @@ from fermi_desk.schemas import (
     ParameterRegistry,
     PointingCorrectionsFile,
     RadioSignalMark,
+    SensitivityLedgerFile,
     SigmaSysCalibrationFile,
     Survey,
     UnwiseGateWithheldFile,
     WiseFitsGate2File,
     WiseLargeNFalseAlarmFile,
+    is_extragalactic_source_class,
     validate_pointing_merge_policy,
 )
 
@@ -187,7 +191,11 @@ def _check_radio_mark(
             )
 
 
-def check_mark_survey_eligibility(mark: RadioSignalMark, survey: Survey) -> None:
+def check_mark_survey_eligibility(
+    mark: RadioSignalMark,
+    survey: Survey,
+    ledger: SensitivityLedgerFile | LoadedSensitivityLedger | None = None,
+) -> None:
     """Verify a ``RadioSignalMark`` lies inside a radio survey's frequency band and drift range."""
     if survey.channel != "radio":
         raise SchemaValidationError(
@@ -212,6 +220,24 @@ def check_mark_survey_eligibility(mark: RadioSignalMark, survey: Survey) -> None
                 f"{mark.id}: intrinsic_drift_hz_s={mark.intrinsic_drift_hz_s} outside "
                 f"{survey.id} searched drift range [{d_lo}, {d_hi}] Hz/s"
             )
+    if ledger is not None:
+        rec = ledger.record if isinstance(ledger, LoadedSensitivityLedger) else ledger
+        galactic_beams = [r for r in rec.rows if r.domain_quarantine == "galactic_stellar"]
+        if galactic_beams and not any(
+            r.freq_min_mhz <= mark.rest_frequency_mhz <= r.freq_max_mhz for r in galactic_beams
+        ):
+            raise SchemaValidationError(
+                f"{mark.id}: rest_frequency_mhz={mark.rest_frequency_mhz} outside every "
+                f"galactic beam band in {survey.id} sensitivity ledger"
+            )
+        for r in galactic_beams:
+            if r.drift_rate_range_hz_s is not None:
+                d_lo, d_hi = r.drift_rate_range_hz_s
+                if not (d_lo <= mark.intrinsic_drift_hz_s <= d_hi):
+                    raise SchemaValidationError(
+                        f"{mark.id}: intrinsic_drift_hz_s={mark.intrinsic_drift_hz_s} outside "
+                        f"{survey.id} beam {r.beam_id!r} drift range [{d_lo}, {d_hi}] Hz/s"
+                    )
 
 
 def load_factor_graph(root: Path | None = None) -> FactorGraph:
@@ -722,6 +748,9 @@ class TargetTable:
     catalog_sha256: str
     ra_deg: np.ndarray | None = None
     dec_deg: np.ndarray | None = None
+    gaia_dr3_source_id: np.ndarray | None = None
+    gaia_dr4_source_id: np.ndarray | None = None
+    n_quarantined_extragalactic: int = 0
 
     def __len__(self) -> int:
         return len(self.names)
@@ -780,9 +809,32 @@ def verify_catalog_checksum(survey: Survey, root: Path) -> Path:
     return path
 
 
+_GAIA_STR_RE = re.compile(r"^[1-9][0-9]{0,18}$")
+
+
+def _parse_optional_gaia_column(df: pd.DataFrame, col: str, path: Path) -> np.ndarray | None:
+    if col not in df.columns:
+        return None
+    out: list[str | None] = []
+    for raw in df[col]:
+        if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+            out.append(None)
+            continue
+        s = str(raw).strip()
+        if not s or s.lower() == "nan":
+            out.append(None)
+            continue
+        if not _GAIA_STR_RE.match(s):
+            raise SchemaValidationError(
+                f"{path}: invalid {col} value {s!r} (expected decimal Gaia id)"
+            )
+        out.append(s)
+    return np.asarray(out, dtype=object)
+
+
 def load_targets(survey: Survey, root: Path) -> TargetTable:
     path = verify_catalog_checksum(survey, root)
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, dtype={"gaia_dr3_source_id": str, "gaia_dr4_source_id": str})
     missing = [c for c in CATALOG_REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise SchemaValidationError(f"{path}: missing columns {missing}")
@@ -799,6 +851,64 @@ def load_targets(survey: Survey, root: Path) -> TargetTable:
     dist = pd.to_numeric(df["dist_pc"], errors="coerce").to_numpy(dtype=float)
     if not np.all(np.isfinite(dist) & (dist > 0)):
         raise SchemaValidationError(f"{path}: dist_pc must be finite and positive for all rows")
+
+    # v0.5.0-R3: Extragalactic distance & source-class quarantine before expansion kernels.
+    ceiling = float(survey.domain_quarantine_max_pc)
+    status_col = (
+        "domain_status"
+        if "domain_status" in df.columns
+        else ("domain_quarantine" if "domain_quarantine" in df.columns else None)
+    )
+    has_class = "source_class" in df.columns
+    keep_mask = np.ones(len(df), dtype=bool)
+    n_quarantined = 0
+    for idx in range(len(df)):
+        row_status = (
+            str(df.iloc[idx][status_col]).strip()
+            if status_col is not None and pd.notna(df.iloc[idx][status_col])
+            else "galactic_stellar"
+        )
+        if row_status not in ("galactic_stellar", "extragalactic_quarantined"):
+            raise SchemaValidationError(
+                f"{path}: row {df.iloc[idx]['target_name']!r} has invalid domain_status "
+                f"{row_status!r}"
+            )
+        src_cls = (
+            str(df.iloc[idx]["source_class"]).strip()
+            if has_class and pd.notna(df.iloc[idx]["source_class"])
+            else "star"
+        )
+        is_extra = dist[idx] > ceiling or is_extragalactic_source_class(src_cls)
+        if row_status == "extragalactic_quarantined":
+            keep_mask[idx] = False
+            n_quarantined += 1
+        elif is_extra:
+            raise SchemaValidationError(
+                f"{path}: target {df.iloc[idx]['target_name']!r} (dist_pc={dist[idx]:.2f} pc, "
+                f"source_class={src_cls!r}) violates Galactic domain ceiling {ceiling:.1f} pc; "
+                "extragalactic targets must be quarantined before entering inference (v0.5.0-R3)"
+            )
+    if n_quarantined > 0:
+        df = df.loc[keep_mask].reset_index(drop=True)
+        dist = dist[keep_mask]
+
+    gaia_dr3 = _parse_optional_gaia_column(df, "gaia_dr3_source_id", path)
+    gaia_dr4 = _parse_optional_gaia_column(df, "gaia_dr4_source_id", path)
+    if len(df) == 0:
+        return TargetTable(
+            names=np.zeros(0, dtype=object),
+            distance=np.zeros(0, dtype=float) * u.pc,
+            xyz=np.zeros((0, 3), dtype=float) * u.pc,
+            dist_source=np.zeros(0, dtype=object),
+            pointing_group_id=survey.pointing_group_id,
+            data_tier=survey.data_tier,
+            catalog_sha256=survey.catalog_sha256 or "",
+            ra_deg=np.zeros(0, dtype=float),
+            dec_deg=np.zeros(0, dtype=float),
+            gaia_dr3_source_id=gaia_dr3,
+            gaia_dr4_source_id=gaia_dr4,
+            n_quarantined_extragalactic=n_quarantined,
+        )
 
     coord = SkyCoord(
         ra=df["ra_deg"].to_numpy(dtype=float) * u.deg,
@@ -818,6 +928,9 @@ def load_targets(survey: Survey, root: Path) -> TargetTable:
         catalog_sha256=survey.catalog_sha256 or "",
         ra_deg=df["ra_deg"].to_numpy(dtype=float),
         dec_deg=df["dec_deg"].to_numpy(dtype=float),
+        gaia_dr3_source_id=gaia_dr3,
+        gaia_dr4_source_id=gaia_dr4,
+        n_quarantined_extragalactic=n_quarantined,
     )
 
 
@@ -3618,6 +3731,34 @@ def run_validation(root: Path | None = None, only: set[str] | None = None) -> li
                 )
 
             record(f"fits_gate2:{s.infrared.fits_gate2_path}", _gate2)
+        if s.sensitivity_ledger_path is not None:
+
+            def _ledger(s: Survey = s) -> str:
+                loaded = load_sensitivity_ledger(s, graph.root)
+                assert loaded is not None
+                return (
+                    f"sha256 {loaded.file_sha256[:16]}..., {loaded.record.data_tier}, "
+                    f"{len(loaded.record.rows)} beams, {len(loaded.record.target_beam_links)} links, "
+                    f"{loaded.beam_ledger.n_quarantined_extragalactic} quarantined"
+                )
+
+            record(f"sensitivity_ledger:{s.sensitivity_ledger_path}", _ledger)
+        if s.commensal_gate_claim_id is not None:
+
+            def _commensal(s: Survey = s) -> str:
+                claim = load_cosmic_table3_claim(graph.root)
+                ledger = (
+                    load_sensitivity_ledger(s, graph.root)
+                    if s.sensitivity_ledger_path is not None
+                    else None
+                )
+                rep = check_commensal_ingest_unlock(s, ledger, claim, fail_closed=True)
+                return (
+                    f"unlocked ({rep.n_galactic_links} galactic links, "
+                    f"{rep.n_quarantined_extragalactic} quarantined)"
+                )
+
+            record(f"commensal_unlock:{s.id}", _commensal)
     # v0.4.1: VLA COSMIC Table 3 catalog-integrity and commensal ingest-gate claim.
     record(
         f"adversary_claim:{COSMIC_TABLE3_CLAIM_PATH}",
@@ -3632,6 +3773,429 @@ def run_validation(root: Path | None = None, only: set[str] | None = None) -> li
     for name, check in validation_checks(graph):
         record(name, check)
     return results
+
+
+# ---------------------------- Per-beam sensitivity ledger & COSMIC unlock (v0.5.0a)
+def seal_sensitivity_ledger(doc: Mapping) -> dict:
+    """Return ``doc`` with ``content_sha256`` recomputed over every other field."""
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    return {**body, "content_sha256": _canonical_sha256(body)}
+
+
+def sensitivity_ledger_bytes(doc: Mapping) -> bytes:
+    """Canonical compact UTF-8 JSON bytes of a ``SensitivityLedgerFile`` artifact."""
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class LoadedSensitivityLedger:
+    """SHA-256-verified ``SensitivityLedgerFile`` and its pure ``radio.BeamLedger``."""
+
+    survey_id: str
+    path: str
+    file_sha256: str
+    n_bytes: int
+    record: SensitivityLedgerFile
+    beam_ledger: radio.BeamLedger
+
+
+def beam_ledger_from_file(
+    rec: SensitivityLedgerFile,
+    *,
+    pointing_group_id: str,
+    file_sha256: str | None = None,
+    domain_quarantine_max_pc: float = DEFAULT_DOMAIN_QUARANTINE_MAX_PC,
+) -> radio.BeamLedger:
+    """Convert a validated ``SensitivityLedgerFile`` into a pure ``radio.BeamLedger``.
+
+    Extragalactic rows tagged ``extragalactic_quarantined`` are excluded from Galactic
+    stellar observations and counted in ``n_quarantined_extragalactic``; untagged rows
+    exceeding the domain ceiling or carrying an extragalactic ``source_class`` fail closed.
+    """
+    ceiling = min(float(rec.domain_quarantine_max_pc), float(domain_quarantine_max_pc))
+    beam_specs: dict[str, radio.BeamSpec] = {}
+    beams_list: list[radio.BeamSpec] = []
+    for r in rec.rows:
+        spec = radio.BeamSpec(
+            beam_id=r.beam_id,
+            pointing_id=r.pointing_id,
+            session_id=r.session_id,
+            ra_deg=r.ra_deg,
+            dec_deg=r.dec_deg,
+            beam_model=r.beam_model,
+            beam_fwhm=r.beam_fwhm,
+            freq_min=r.freq_min,
+            freq_max=r.freq_max,
+            channel_bandwidth=r.channel_bandwidth,
+            integration_time=r.integration_time,
+            snr_threshold=r.snr_threshold,
+            n_pol=r.n_pol,
+            sefd=r.sefd,
+            minimum_flux_limit=r.minimum_flux_limit,
+            epoch_utc=r.epoch_utc,
+            recovery_artifact_id=r.recovery_artifact_id,
+            domain_quarantine=r.domain_quarantine,
+        )
+        beam_specs[r.beam_id] = spec
+        beams_list.append(spec)
+
+    observations: list[radio.TargetObservation] = []
+    n_quarantined = 0
+    for link in rec.target_beam_links:
+        beam = beam_specs[link.beam_id]
+        is_extra = (
+            link.distance_pc > ceiling
+            or is_extragalactic_source_class(link.source_class)
+            or beam.domain_quarantine == "extragalactic_quarantined"
+        )
+        if link.domain_status == "extragalactic_quarantined":
+            n_quarantined += 1
+            continue
+        if is_extra:
+            raise SchemaValidationError(
+                f"{rec.survey_id}:{link.target_name} (distance_pc={link.distance_pc:.2f} pc, "
+                f"source_class={link.source_class!r}) violates Galactic domain ceiling "
+                f"{ceiling:.1f} pc and must be quarantined (v0.5.0-R3)"
+            )
+        ra = beam.ra_deg if link.ra_deg is None else link.ra_deg
+        dec = beam.dec_deg if link.dec_deg is None else link.dec_deg
+        coord = SkyCoord(
+            ra=ra * u.deg,
+            dec=dec * u.deg,
+            distance=link.distance_pc * u.pc,
+            frame="icrs",
+        ).galactic
+        cart = coord.cartesian
+        xyz = (
+            np.array(
+                [cart.x.to_value(u.pc), cart.y.to_value(u.pc), cart.z.to_value(u.pc)], dtype=float
+            )
+            * u.pc
+        )
+        observations.append(
+            radio.TargetObservation(
+                survey_id=rec.survey_id,
+                pointing_group_id=pointing_group_id,
+                beam_id=beam.beam_id,
+                target_name=link.target_name,
+                gaia_dr3_source_id=link.gaia_dr3_source_id,
+                gaia_dr4_source_id=link.gaia_dr4_source_id,
+                ra_deg=ra,
+                dec_deg=dec,
+                distance=link.distance_pc * u.pc,
+                xyz=xyz,
+                dist_source=link.dist_source,
+                f_min=beam.min_detectable_flux(),
+                theta=link.theta_arcmin * u.arcmin,
+                beam_fwhm=beam.beam_fwhm,
+                session_id=link.session_id if link.session_id is not None else beam.session_id,
+                epoch_utc=beam.epoch_utc,
+                domain_status=link.domain_status,
+                source_class=link.source_class,
+                n_pol=beam.n_pol,
+            )
+        )
+    return radio.BeamLedger(
+        survey_id=rec.survey_id,
+        pointing_group_id=pointing_group_id,
+        data_tier=rec.data_tier,
+        beams=tuple(beams_list),
+        observations=tuple(observations),
+        source_sha256=file_sha256,
+        domain_quarantine_max_pc=ceiling,
+        n_quarantined_extragalactic=n_quarantined,
+    )
+
+
+def load_sensitivity_ledger_file(
+    path: Path,
+    *,
+    pointing_group_id: str,
+    expected_sha256: str | None = None,
+    survey_id: str | None = None,
+    domain_quarantine_max_pc: float = DEFAULT_DOMAIN_QUARANTINE_MAX_PC,
+    max_bytes: int = SENSITIVITY_LEDGER_MAX_BYTES,
+) -> LoadedSensitivityLedger:
+    """Load, verify SHA-256/size/seal/quarantine, and build a ``radio.BeamLedger`` from disk."""
+    if not path.is_file():
+        raise ProvenanceError(f"Sensitivity ledger {path} missing")
+    raw = path.read_bytes()
+    if len(raw) >= max_bytes:
+        raise ProvenanceError(
+            f"Sensitivity ledger {path} is {len(raw)} bytes (must be strictly < {max_bytes})"
+        )
+    file_sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and file_sha != expected_sha256:
+        raise ProvenanceError(
+            f"Sensitivity ledger checksum mismatch for {path}: pinned {expected_sha256}, "
+            f"file {file_sha}"
+        )
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise SchemaValidationError(f"{path}: expected a JSON object")
+    rec = SensitivityLedgerFile.model_validate(doc)
+    body = {k: v for k, v in doc.items() if k != "content_sha256"}
+    if _canonical_sha256(body) != rec.content_sha256:
+        raise ProvenanceError(f"{path}: sensitivity ledger content_sha256 mismatch")
+    if survey_id is not None and rec.survey_id != survey_id:
+        raise ProvenanceError(
+            f"{path}: sensitivity ledger survey_id {rec.survey_id!r} != expected {survey_id!r}"
+        )
+    beam_ledger = beam_ledger_from_file(
+        rec,
+        pointing_group_id=pointing_group_id,
+        file_sha256=file_sha,
+        domain_quarantine_max_pc=domain_quarantine_max_pc,
+    )
+    return LoadedSensitivityLedger(
+        survey_id=rec.survey_id,
+        path=path.as_posix(),
+        file_sha256=file_sha,
+        n_bytes=len(raw),
+        record=rec,
+        beam_ledger=beam_ledger,
+    )
+
+
+def load_sensitivity_ledger(
+    survey: Survey,
+    root: Path,
+    *,
+    max_bytes: int = SENSITIVITY_LEDGER_MAX_BYTES,
+) -> LoadedSensitivityLedger | None:
+    """Load the SHA-256-pinned ``SensitivityLedgerFile`` for ``survey``, or None if unpinned."""
+    if survey.sensitivity_ledger_path is None:
+        return None
+    path = root / survey.sensitivity_ledger_path
+    loaded = load_sensitivity_ledger_file(
+        path,
+        pointing_group_id=survey.pointing_group_id,
+        expected_sha256=survey.sensitivity_ledger_sha256,
+        survey_id=survey.id,
+        domain_quarantine_max_pc=survey.domain_quarantine_max_pc,
+        max_bytes=max_bytes,
+    )
+    return replace(loaded, path=survey.sensitivity_ledger_path)
+
+
+@dataclass(frozen=True)
+class CommensalUnlockReport:
+    """Mechanical verification result for the COSMIC Phase-0 unlock contract (v0.5.0-R4)."""
+
+    survey_id: str
+    claim_id: str
+    ingest_gate_status: str
+    unlocked: bool
+    checks: dict[str, bool]
+    blocking_reasons: tuple[str, ...]
+    n_galactic_links: int
+    n_quarantined_extragalactic: int
+
+
+def check_commensal_ingest_unlock(
+    survey: Survey,
+    ledger: SensitivityLedgerFile | LoadedSensitivityLedger | None,
+    claim: CosmicTable3ClaimFile | LoadedCosmicTable3Claim,
+    *,
+    fail_closed: bool = True,
+) -> CommensalUnlockReport:
+    """Enforce the 3 COSMIC Phase-0 commensal multi-beam unlock invariants (v0.5.0-R4).
+
+    Blocks fail-closed (raising ``ProvenanceError`` when ``fail_closed=True``) whenever:
+    0. ``claim.ingest_gate_status == 'hold_physical_eirp_ingest'`` is still active;
+    1. ``multi_beam_pointing_accounting`` fails (non-keep_first policy, string Gaia IDs on
+       Galactic links, unique ``(star, beam)`` sightings);
+    2. ``sensitivity_ledger_provenance`` fails (valid per-beam ledger matching ``survey.id``,
+       reconciling every printed ``EIRP_min`` and multi-band flux-vs-EIRP ratio within
+       ``ratio_mismatch_tolerance``);
+    3. ``coordinate_and_distance_boundary_gates`` fails (degree-domain RA/Dec, strictly
+       positive distances, extragalactic distance/class quarantine below ``<= 30,000 pc``).
+    """
+    claim_rec = claim.record if isinstance(claim, LoadedCosmicTable3Claim) else claim
+    led_rec = ledger.record if isinstance(ledger, LoadedSensitivityLedger) else ledger
+    reasons: list[str] = []
+
+    gate_cleared = claim_rec.ingest_gate_status == "cleared_for_ingest"
+    if not gate_cleared:
+        reasons.append(
+            f"ingest_gate_status is {claim_rec.ingest_gate_status!r} on claim "
+            f"{claim_rec.id!r}; upstream Table 3 hold must be cleared before physical EIRP ingest"
+        )
+
+    # --- Check 1: multi_beam_pointing_accounting (beam/star deduplication + string Gaia IDs)
+    inv1_ok = True
+    try:
+        validate_pointing_merge_policy(survey.pointing_merge_policy)
+    except MergePolicyError as exc:
+        inv1_ok = False
+        reasons.append(f"multi_beam_pointing_accounting: {exc}")
+
+    if led_rec is None:
+        inv1_ok = False
+        reasons.append("multi_beam_pointing_accounting: missing per-beam sensitivity ledger")
+    elif not led_rec.target_beam_links:
+        inv1_ok = False
+        reasons.append(
+            "multi_beam_pointing_accounting: sensitivity ledger carries no target_beam_links"
+        )
+    else:
+        seen_star_beam: set[tuple[str, str]] = set()
+        for link in led_rec.target_beam_links:
+            if link.domain_status == "extragalactic_quarantined":
+                continue
+            gid = link.gaia_dr4_source_id or link.gaia_dr3_source_id
+            if claim_rec.commensal_ingest_invariants.require_string_gaia_source_ids and gid is None:
+                inv1_ok = False
+                reasons.append(
+                    f"multi_beam_pointing_accounting: target {link.target_name!r} lacks a "
+                    "canonical decimal-string Gaia source_id"
+                )
+            star_key = gid if gid is not None else link.target_name
+            sb = (star_key, link.beam_id)
+            if sb in seen_star_beam:
+                inv1_ok = False
+                reasons.append(
+                    f"multi_beam_pointing_accounting: duplicate (star={star_key!r}, "
+                    f"beam_id={link.beam_id!r}) sighting"
+                )
+            seen_star_beam.add(sb)
+
+    # --- Check 2: sensitivity_ledger_provenance (per-beam ledger + flux-vs-EIRP reconciliation)
+    inv2_ok = True
+    anchor = claim_rec.flux_eirp_consistency_anchor
+    tol = float(anchor.ratio_mismatch_tolerance)
+    if led_rec is None:
+        inv2_ok = False
+        reasons.append("sensitivity_ledger_provenance: missing per-beam sensitivity ledger")
+    else:
+        if led_rec.survey_id != survey.id:
+            inv2_ok = False
+            reasons.append(
+                f"sensitivity_ledger_provenance: ledger survey_id {led_rec.survey_id!r} != "
+                f"survey {survey.id!r}"
+            )
+        if (
+            isinstance(ledger, LoadedSensitivityLedger)
+            and survey.sensitivity_ledger_sha256 is not None
+            and ledger.file_sha256 != survey.sensitivity_ledger_sha256
+        ):
+            inv2_ok = False
+            reasons.append("sensitivity_ledger_provenance: ledger SHA-256 pin mismatch")
+
+        beam_map = {r.beam_id: r for r in led_rec.rows}
+        # Group galactic links by star to check per-link EIRP and multi-band flux-vs-EIRP ratios.
+        by_star: dict[str, list[tuple[float, float, str]]] = {}
+        for link in led_rec.target_beam_links:
+            if link.domain_status == "extragalactic_quarantined":
+                continue
+            beam = beam_map[link.beam_id]
+            f_min = beam.min_detectable_flux
+            d_q = link.distance_pc * u.pc
+            if link.theta_arcmin > 0.0 and beam.beam_fwhm is not None:
+                computed_eirp_w = float(
+                    radio.min_detectable_eirp_off_axis(
+                        d_q, link.theta_arcmin * u.arcmin, f_min, beam.beam_fwhm
+                    ).to_value(u.W)
+                )
+            else:
+                computed_eirp_w = float(radio.min_detectable_eirp(d_q, f_min).to_value(u.W))
+            if link.printed_eirp_min_w is not None:
+                if not math.isclose(link.printed_eirp_min_w, computed_eirp_w, rel_tol=tol):
+                    inv2_ok = False
+                    reasons.append(
+                        f"sensitivity_ledger_provenance: {link.target_name} ({link.beam_id}) "
+                        f"printed_eirp_min_w={link.printed_eirp_min_w:.4g} W disagrees with "
+                        f"4*pi*d^2*F_min={computed_eirp_w:.4g} W (rel_tol={tol})"
+                    )
+                star_key = link.gaia_dr3_source_id or link.gaia_dr4_source_id or link.target_name
+                by_star.setdefault(star_key, []).append(
+                    (computed_eirp_w, link.printed_eirp_min_w, link.beam_id)
+                )
+        for star_key, entries in by_star.items():
+            if len(entries) < 2:
+                continue
+            base_comp, base_printed, base_bid = entries[0]
+            for comp_i, printed_i, bid_i in entries[1:]:
+                implied_ratio = comp_i / base_comp
+                printed_ratio = printed_i / base_printed
+                if not math.isclose(printed_ratio, implied_ratio, rel_tol=tol):
+                    inv2_ok = False
+                    reasons.append(
+                        f"sensitivity_ledger_provenance: star {star_key!r} multi-band EIRP ratio "
+                        f"({bid_i}/{base_bid}) printed={printed_ratio:.3f} vs "
+                        f"flux-implied={implied_ratio:.3f} (rel_tol={tol})"
+                    )
+
+    # --- Check 3: coordinate_and_distance_boundary_gates (RA/Dec, d > 0, extragalactic quarantine)
+    inv3_ok = True
+    n_galactic = 0
+    n_quarantined = 0
+    ceiling = min(
+        float(survey.domain_quarantine_max_pc),
+        float(claim_rec.extragalactic_distance_anomaly.max_galactic_disk_distance_pc),
+    )
+    if led_rec is None:
+        inv3_ok = False
+        reasons.append(
+            "coordinate_and_distance_boundary_gates: missing per-beam sensitivity ledger"
+        )
+    else:
+        for r in led_rec.rows:
+            if not (0.0 <= r.ra_deg < 360.0 and -90.0 <= r.dec_deg <= 90.0):
+                inv3_ok = False
+                reasons.append(
+                    f"coordinate_and_distance_boundary_gates: beam {r.beam_id!r} invalid "
+                    f"coordinates ({r.ra_deg}, {r.dec_deg})"
+                )
+        for link in led_rec.target_beam_links:
+            if link.distance_pc <= 0.0 or not math.isfinite(link.distance_pc):
+                inv3_ok = False
+                reasons.append(
+                    f"coordinate_and_distance_boundary_gates: {link.target_name!r} non-positive "
+                    f"distance {link.distance_pc}"
+                )
+            if link.domain_status == "extragalactic_quarantined":
+                n_quarantined += 1
+                continue
+            if link.distance_pc > ceiling or is_extragalactic_source_class(link.source_class):
+                inv3_ok = False
+                reasons.append(
+                    f"coordinate_and_distance_boundary_gates: {link.target_name!r} "
+                    f"(d={link.distance_pc:.2f} pc, class={link.source_class!r}) exceeds Galactic "
+                    f"ceiling {ceiling:.1f} pc without extragalactic_quarantined status"
+                )
+            else:
+                n_galactic += 1
+        if n_galactic == 0:
+            inv3_ok = False
+            reasons.append(
+                "coordinate_and_distance_boundary_gates: no valid galactic_stellar links remain "
+                "after extragalactic quarantine"
+            )
+
+    checks = {
+        "ingest_gate_cleared": gate_cleared,
+        "multi_beam_pointing_accounting": inv1_ok,
+        "sensitivity_ledger_provenance": inv2_ok,
+        "coordinate_and_distance_boundary_gates": inv3_ok,
+    }
+    unlocked = all(checks.values())
+    report = CommensalUnlockReport(
+        survey_id=survey.id,
+        claim_id=claim_rec.id,
+        ingest_gate_status=claim_rec.ingest_gate_status,
+        unlocked=unlocked,
+        checks=checks,
+        blocking_reasons=tuple(reasons),
+        n_galactic_links=n_galactic,
+        n_quarantined_extragalactic=n_quarantined,
+    )
+    if fail_closed and not unlocked:
+        raise ProvenanceError(
+            f"Commensal ingest unlock blocked for {survey.id!r} (claim {claim_rec.id!r}): "
+            + "; ".join(reasons)
+        )
+    return report
 
 
 def _check_cosmic_table3_claim(graph: FactorGraph, rel_path: str = COSMIC_TABLE3_CLAIM_PATH) -> str:

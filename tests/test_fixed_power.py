@@ -579,7 +579,7 @@ def test_fixed_power_tier_gating_replay_marginalization_and_cli(graph, tmp_path)
     )
     rec_a = run_comparison(graph, cfg, list(PAIR))
     rec_b = run_comparison(graph, cfg, list(PAIR))
-    assert rec_a["receipt_schema_version"] == RECEIPT_SCHEMA_VERSION == 6
+    assert rec_a["receipt_schema_version"] == RECEIPT_SCHEMA_VERSION == 7
     assert rec_a["radio_mark_id"] == "beacon_1e15_w"
     assert results_digest(rec_a) == results_digest(rec_b)
     assert len(rec_a["evidence_claims"]) == 3  # radio, infrared, solar_system

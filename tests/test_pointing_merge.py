@@ -469,7 +469,7 @@ def test_union_policy_merges_the_extension_and_records_merge_provenance(merged_g
     rec = run_comparison(
         merged_graph, _cfg(pointing_merge_policy=UNION_TARGETS_BY_POINTING), list(PAIR)
     )
-    assert rec["receipt_schema_version"] == RECEIPT_SCHEMA_VERSION == 6
+    assert rec["receipt_schema_version"] == RECEIPT_SCHEMA_VERSION == 7
     assert rec["pointing_merge_policy"] == UNION_TARGETS_BY_POINTING
     assert rec["config"]["pointing_merge_policy"] == UNION_TARGETS_BY_POINTING
     mp = MergeProvenance.model_validate(rec["merge_provenance"])
@@ -635,7 +635,7 @@ def test_shell_zero_detection_bounds_and_exact_unit_likelihood():
 def test_single_survey_receipt_is_schema_v5_with_default_merge_fields(plain_graph):
     cfg = RunConfig(geometry="thin_disk_2d", radio_mode="flat_probability", seed=42, n_mc=200)
     rec = run_comparison(plain_graph, cfg, list(PAIR))
-    assert rec["receipt_schema_version"] == 6
+    assert rec["receipt_schema_version"] == 7
     assert rec["pointing_merge_policy"] == REJECT_DUPLICATE_POINTING_GROUP
     assert rec["merge_provenance"] is None and rec["held_out_extension_surveys"] == []
     assert rec["config"]["pointing_merge_policy"] == REJECT_DUPLICATE_POINTING_GROUP

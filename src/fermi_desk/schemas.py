@@ -45,6 +45,37 @@ GeometryMode = Literal["thin_disk_2d", "thick_disk_3d", "finite_disk_3d"]
 # single documented alias. Every other unit string must parse via u.Unit().
 _UNIT_ALIASES: dict[str, u.UnitBase] = {"dimensionless": u.dimensionless_unscaled}
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Receipt schema v7 (v0.5.0a): advances v6 -> v7 to record multi-survey radio selection and
+# per-beam sensitivity-ledger metadata beside `results`. `results_sha256` hashes `results`
+# only, so all 11 canonical v0.4.2 digests stay byte-identical.
+RECEIPT_SCHEMA_VERSION = 7
+SENSITIVITY_LEDGER_MAX_BYTES = 5_000_000
+DEFAULT_DOMAIN_QUARANTINE_MAX_PC = 30_000.0
+DomainQuarantineStatus = Literal["galactic_stellar", "extragalactic_quarantined"]
+BeamModel = Literal["gaussian_fwhm", "tabulated"]
+EXTRAGALACTIC_SOURCE_CLASSES: frozenset[str] = frozenset(
+    {
+        "qso",
+        "quasar",
+        "extragalactic_quasar",
+        "agn",
+        "galaxy",
+        "extragalactic",
+        "blazar",
+        "seyfert",
+        "radio_galaxy",
+        "qso_candidate",
+    }
+)
+
+
+def is_extragalactic_source_class(source_class: str | None) -> bool:
+    """True when ``source_class`` names an extragalactic object class (v0.5.0-R3)."""
+    if not source_class:
+        return False
+    norm = source_class.strip().lower()
+    return norm in EXTRAGALACTIC_SOURCE_CLASSES or norm.startswith(("qso", "agn", "extragalactic"))
+
 
 # ------------------------------------------------- pointing merge policy (v0.2.1)
 # How two surveys sharing a `pointing_group_id` are combined in one run. There are
@@ -538,6 +569,14 @@ class Survey(_Frozen):
     # fixed_power_eirp falls back to ideal_radiometer [illustrative_calibration].
     fixed_power_recovery_path: str | None = None
     fixed_power_recovery_sha256: str | None = None
+    # v0.5.0a: per-beam sensitivity ledger (SensitivityLedgerFile), pinned by SHA-256,
+    # Galactic-domain distance quarantine ceiling (v0.5.0-R3), optional commensal unlock
+    # claim id (v0.5.0-R4), and opt-in selection flag so default runs stay on BL-692.
+    sensitivity_ledger_path: str | None = None
+    sensitivity_ledger_sha256: str | None = None
+    domain_quarantine_max_pc: float = Field(default=DEFAULT_DOMAIN_QUARANTINE_MAX_PC, gt=0.0)
+    commensal_gate_claim_id: str | None = None
+    opt_in_only: bool = False
 
     @field_validator("pointing_merge_policy", mode="before")
     @classmethod
@@ -550,6 +589,8 @@ class Survey(_Frozen):
 
     @model_validator(mode="after")
     def _channel_contract(self) -> Survey:
+        if not math.isfinite(self.domain_quarantine_max_pc):
+            raise SchemaValidationError(f"{self.id}: domain_quarantine_max_pc must be finite")
         if (self.pointing_merge_policy == UNION_TARGETS_BY_POINTING) != self.is_pointing_extension:
             raise SchemaValidationError(
                 f"{self.id}: pointing_merge_policy {UNION_TARGETS_BY_POINTING!r} and "
@@ -620,12 +661,30 @@ class Survey(_Frozen):
                 f"{self.id}: fixed_power_recovery_path is only valid on a radio survey that "
                 "pins catalog_path"
             )
+        if (self.sensitivity_ledger_path is None) != (self.sensitivity_ledger_sha256 is None):
+            raise ProvenanceError(
+                f"{self.id}: sensitivity_ledger_path and sensitivity_ledger_sha256 must be "
+                "given together"
+            )
+        if self.sensitivity_ledger_sha256 is not None and not _SHA256_RE.match(
+            self.sensitivity_ledger_sha256
+        ):
+            raise ProvenanceError(f"{self.id}: sensitivity_ledger_sha256 must be a 64-hex SHA-256")
+        if self.sensitivity_ledger_path is not None and self.channel != "radio":
+            raise SchemaValidationError(
+                f"{self.id}: sensitivity_ledger_path is only valid on a radio survey"
+            )
         if self.channel == "radio" and (
-            self.radio_sensitivity is None
-            or (self.catalog_path is None and self.background_summary_path is None)
+            (self.radio_sensitivity is None and self.sensitivity_ledger_path is None)
+            or (
+                self.catalog_path is None
+                and self.background_summary_path is None
+                and self.sensitivity_ledger_path is None
+            )
         ):
             raise SchemaValidationError(
-                f"Radio survey {self.id!r} needs radio_sensitivity and catalog_path"
+                f"Radio survey {self.id!r} needs radio_sensitivity (or sensitivity_ledger_path) "
+                "and catalog_path (or background_summary_path / sensitivity_ledger_path)"
             )
         if (
             self.sefd_jy is not None
@@ -646,6 +705,10 @@ class Survey(_Frozen):
         if self.data_tier == "published_catalog" and not self.citations:
             raise ProvenanceError(f"published_catalog survey {self.id!r} must carry citations")
         return self
+
+
+# Alias matching SPEC / v0.5.0 blueprint terminology.
+SurveyRecord = Survey
 
 
 # ------------------------------------------------- reproduced_archive calibrations
@@ -3444,3 +3507,281 @@ class CosmicTable3ClaimFile(_Open):
     extragalactic_distance_anomaly: CosmicExtragalacticDistanceAnomaly
     commensal_ingest_invariants: CosmicCommensalInvariants
     citations: list[str] = Field(min_length=1)
+
+
+# ----------------------------- Per-beam sensitivity ledger (v0.5.0a; v0.5.0-R1, R3)
+class BeamSensitivityRow(_Frozen):
+    """One beam/pointing/epoch sensitivity row in a ``SensitivityLedgerFile`` (v0.5.0-R1).
+
+    Replaces the single-scalar radiometer assumption for multi-beam, multi-epoch, and
+    multi-polarization radio surveys. Every physical quantity carries explicit
+    ``astropy.units`` properties and validates units via :func:`parse_unit`.
+    """
+
+    beam_id: str = Field(min_length=1)
+    pointing_id: str = Field(min_length=1)
+    session_id: str | None = None
+    ra_deg: float
+    dec_deg: float
+    beam_model: BeamModel = "gaussian_fwhm"
+    beam_fwhm_arcmin: float | None = Field(default=None, gt=0.0)
+    freq_min_mhz: float = Field(gt=0.0)
+    freq_max_mhz: float = Field(gt=0.0)
+    channel_bandwidth_hz: float = Field(gt=0.0)
+    integration_time_s: float = Field(gt=0.0)
+    snr_threshold: float = Field(gt=0.0)
+    n_pol: Literal[1, 2]
+    sefd_jy: float | None = Field(default=None, gt=0.0)
+    minimum_flux_limit_jy: float | None = Field(default=None, gt=0.0)
+    epoch_utc: str = Field(min_length=1)
+    recovery_artifact_id: str | None = None
+    domain_quarantine: DomainQuarantineStatus = "galactic_stellar"
+    drift_rate_range_hz_s: tuple[float, float] | None = None
+    flux_unit: str = "Jy"
+    frequency_unit: str = "MHz"
+
+    @field_validator("flux_unit")
+    @classmethod
+    def _check_flux_unit(cls, v: str) -> str:
+        unit = parse_unit(v)
+        if not unit.is_equivalent(u.Jy):
+            raise UnitValidationError(
+                f"BeamSensitivityRow.flux_unit {v!r} must be equivalent to Jy"
+            )
+        return v
+
+    @field_validator("frequency_unit")
+    @classmethod
+    def _check_frequency_unit(cls, v: str) -> str:
+        unit = parse_unit(v)
+        if not unit.is_equivalent(u.MHz):
+            raise UnitValidationError(
+                f"BeamSensitivityRow.frequency_unit {v!r} must be equivalent to MHz"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _validate_beam_row(self) -> BeamSensitivityRow:
+        for fname in (
+            "ra_deg",
+            "dec_deg",
+            "freq_min_mhz",
+            "freq_max_mhz",
+            "channel_bandwidth_hz",
+            "integration_time_s",
+            "snr_threshold",
+        ):
+            val = getattr(self, fname)
+            if not math.isfinite(val):
+                raise SchemaValidationError(f"{self.beam_id}: {fname} must be finite, got {val!r}")
+        if not (0.0 <= self.ra_deg < 360.0):
+            raise SchemaValidationError(
+                f"{self.beam_id}: ra_deg={self.ra_deg} must lie in [0, 360)"
+            )
+        if not (-90.0 <= self.dec_deg <= 90.0):
+            raise SchemaValidationError(
+                f"{self.beam_id}: dec_deg={self.dec_deg} must lie in [-90, 90]"
+            )
+        if self.beam_model == "gaussian_fwhm":
+            if self.beam_fwhm_arcmin is None or not math.isfinite(self.beam_fwhm_arcmin):
+                raise SchemaValidationError(
+                    f"{self.beam_id}: beam_fwhm_arcmin is required for beam_model='gaussian_fwhm'"
+                )
+        elif self.beam_fwhm_arcmin is not None and not math.isfinite(self.beam_fwhm_arcmin):
+            raise SchemaValidationError(f"{self.beam_id}: beam_fwhm_arcmin must be finite")
+        if not (self.freq_min_mhz < self.freq_max_mhz):
+            raise SchemaValidationError(
+                f"{self.beam_id}: freq_min_mhz ({self.freq_min_mhz}) must be < "
+                f"freq_max_mhz ({self.freq_max_mhz})"
+            )
+        if self.sefd_jy is None and self.minimum_flux_limit_jy is None:
+            raise SchemaValidationError(
+                f"{self.beam_id}: at least one of sefd_jy or minimum_flux_limit_jy is required"
+            )
+        if self.sefd_jy is not None and not math.isfinite(self.sefd_jy):
+            raise SchemaValidationError(f"{self.beam_id}: sefd_jy must be finite")
+        if self.minimum_flux_limit_jy is not None and not math.isfinite(self.minimum_flux_limit_jy):
+            raise SchemaValidationError(f"{self.beam_id}: minimum_flux_limit_jy must be finite")
+        if self.sefd_jy is not None and self.minimum_flux_limit_jy is not None:
+            # Radiometer cross-check for a 1 Hz narrowband transmitter (matching _check_flux_limit).
+            s_min_jy = float(
+                (
+                    self.snr_threshold
+                    * (self.sefd_jy * u.Jy)
+                    * math.sqrt(self.channel_bandwidth_hz / (self.n_pol * self.integration_time_s))
+                ).to_value(u.Jy)
+            )
+            if not math.isclose(s_min_jy, self.minimum_flux_limit_jy, rel_tol=0.05):
+                raise SchemaValidationError(
+                    f"{self.beam_id}: minimum_flux_limit_jy={self.minimum_flux_limit_jy} "
+                    f"disagrees with radiometer equation {s_min_jy:.4g} Jy "
+                    f"(sefd={self.sefd_jy} Jy, snr={self.snr_threshold}, "
+                    f"bw={self.channel_bandwidth_hz} Hz, t={self.integration_time_s} s, "
+                    f"n_pol={self.n_pol}; tolerance 5%)"
+                )
+        if self.drift_rate_range_hz_s is not None:
+            d_lo, d_hi = self.drift_rate_range_hz_s
+            if not (math.isfinite(d_lo) and math.isfinite(d_hi) and d_lo <= d_hi):
+                raise SchemaValidationError(
+                    f"{self.beam_id}: drift_rate_range_hz_s must be finite and ordered, "
+                    f"got {self.drift_rate_range_hz_s}"
+                )
+        _utc(self.epoch_utc, f"{self.beam_id}.epoch_utc")
+        return self
+
+    @property
+    def sefd(self) -> u.Quantity | None:
+        return None if self.sefd_jy is None else self.sefd_jy * u.Jy
+
+    @property
+    def minimum_flux_limit(self) -> u.Quantity | None:
+        return None if self.minimum_flux_limit_jy is None else self.minimum_flux_limit_jy * u.Jy
+
+    @property
+    def channel_bandwidth(self) -> u.Quantity:
+        return self.channel_bandwidth_hz * u.Hz
+
+    @property
+    def integration_time(self) -> u.Quantity:
+        return self.integration_time_s * u.s
+
+    @property
+    def beam_fwhm(self) -> u.Quantity | None:
+        return None if self.beam_fwhm_arcmin is None else self.beam_fwhm_arcmin * u.arcmin
+
+    @property
+    def freq_min(self) -> u.Quantity:
+        return self.freq_min_mhz * u.MHz
+
+    @property
+    def freq_max(self) -> u.Quantity:
+        return self.freq_max_mhz * u.MHz
+
+    @property
+    def min_detectable_flux(self) -> u.Quantity:
+        """Minimum detectable narrowband flux F_min in W m^-2."""
+        if self.sefd_jy is not None:
+            root = math.sqrt(self.channel_bandwidth_hz / (self.n_pol * self.integration_time_s))
+            return (self.snr_threshold * (self.sefd_jy * u.Jy) * (root * u.Hz)).to(u.W / u.m**2)
+        assert self.minimum_flux_limit_jy is not None
+        return ((self.minimum_flux_limit_jy * u.Jy) * (1.0 * u.Hz)).to(u.W / u.m**2)
+
+
+class TargetBeamLink(_Frozen):
+    """Many-to-many link binding a target sighting to a ``BeamSensitivityRow`` (v0.5.0-R1, R3).
+
+    Supports multi-epoch / multi-polarization observations of one star (multiple links
+    referencing distinct ``beam_id`` rows) and shared-session multi-planet labels
+    (multiple labels referencing the same ``beam_id`` / ``session_id`` on one host star).
+    """
+
+    target_name: str = Field(min_length=1)
+    beam_id: str = Field(min_length=1)
+    gaia_dr3_source_id: GaiaSourceIdStr | None = None
+    gaia_dr4_source_id: GaiaSourceIdStr | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    distance_pc: float
+    dist_source: str = Field(default="gaia_dr3_inverse_parallax", min_length=1)
+    theta_arcmin: float = Field(default=0.0, ge=0.0)
+    domain_status: DomainQuarantineStatus = "galactic_stellar"
+    source_class: str = Field(default="star", min_length=1)
+    session_id: str | None = None
+    printed_eirp_min_w: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_link(self) -> TargetBeamLink:
+        if not math.isfinite(self.distance_pc) or self.distance_pc <= 0.0:
+            raise SchemaValidationError(
+                f"{self.target_name}: distance_pc must be finite and strictly positive (> 0 pc), "
+                f"got {self.distance_pc!r}"
+            )
+        if not math.isfinite(self.theta_arcmin) or self.theta_arcmin < 0.0:
+            raise SchemaValidationError(f"{self.target_name}: theta_arcmin must be finite and >= 0")
+        if self.ra_deg is not None and not (
+            math.isfinite(self.ra_deg) and 0.0 <= self.ra_deg < 360.0
+        ):
+            raise SchemaValidationError(
+                f"{self.target_name}: ra_deg={self.ra_deg} must lie in [0, 360)"
+            )
+        if self.dec_deg is not None and not (
+            math.isfinite(self.dec_deg) and -90.0 <= self.dec_deg <= 90.0
+        ):
+            raise SchemaValidationError(
+                f"{self.target_name}: dec_deg={self.dec_deg} must lie in [-90, 90]"
+            )
+        if self.printed_eirp_min_w is not None and not math.isfinite(self.printed_eirp_min_w):
+            raise SchemaValidationError(f"{self.target_name}: printed_eirp_min_w must be finite")
+        if is_extragalactic_source_class(self.source_class) and (
+            self.domain_status != "extragalactic_quarantined"
+        ):
+            raise SchemaValidationError(
+                f"{self.target_name}: extragalactic source_class={self.source_class!r} must carry "
+                "domain_status='extragalactic_quarantined' (v0.5.0-R3)"
+            )
+        return self
+
+
+class SensitivityLedgerFile(_Frozen):
+    """Per-beam sensitivity ledger artifact (``< 5 MB``, sealed with ``content_sha256``)."""
+
+    schema_version: Literal[1] = 1
+    survey_id: str = Field(min_length=1)
+    data_tier: DataTier
+    content_sha256: str
+    source_citation: str = Field(min_length=1)
+    domain_quarantine_max_pc: float = Field(default=DEFAULT_DOMAIN_QUARANTINE_MAX_PC, gt=0.0)
+    rows: list[BeamSensitivityRow] = Field(min_length=1)
+    target_beam_links: list[TargetBeamLink] = Field(default_factory=list)
+    code_git_sha: str | None = None
+    created_at_utc: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_ledger(self) -> SensitivityLedgerFile:
+        if not _SHA256_RE.match(self.content_sha256):
+            raise ProvenanceError("SensitivityLedgerFile.content_sha256 must be a 64-hex SHA-256")
+        if not math.isfinite(self.domain_quarantine_max_pc):
+            raise SchemaValidationError("domain_quarantine_max_pc must be finite")
+        if self.created_at_utc is not None:
+            _utc(self.created_at_utc, "created_at_utc")
+        if (
+            self.data_tier == "reproduced_archive"
+            and self.code_git_sha is not None
+            and not _GIT_SHA_RE.match(self.code_git_sha)
+        ):
+            raise ProvenanceError(
+                f"SensitivityLedgerFile.code_git_sha {self.code_git_sha!r} is not a clean "
+                "40-hex commit (dirty run?)"
+            )
+        beam_map: dict[str, BeamSensitivityRow] = {}
+        for r in self.rows:
+            if r.beam_id in beam_map:
+                raise SchemaValidationError(
+                    f"Duplicate beam_id {r.beam_id!r} in sensitivity ledger"
+                )
+            beam_map[r.beam_id] = r
+        for link in self.target_beam_links:
+            beam = beam_map.get(link.beam_id)
+            if beam is None:
+                raise SchemaValidationError(
+                    f"target_beam_links entry {link.target_name!r} references unknown beam_id "
+                    f"{link.beam_id!r}"
+                )
+            if (
+                link.distance_pc > self.domain_quarantine_max_pc
+                and link.domain_status != "extragalactic_quarantined"
+            ):
+                raise SchemaValidationError(
+                    f"{link.target_name}: distance_pc={link.distance_pc} pc exceeds Galactic "
+                    f"domain ceiling {self.domain_quarantine_max_pc} pc and must carry "
+                    "domain_status='extragalactic_quarantined' (v0.5.0-R3)"
+                )
+            if (
+                beam.domain_quarantine == "extragalactic_quarantined"
+                and link.domain_status != "extragalactic_quarantined"
+            ):
+                raise SchemaValidationError(
+                    f"{link.target_name}: linked to extragalactic_quarantined beam "
+                    f"{beam.beam_id!r} without domain_status='extragalactic_quarantined'"
+                )
+        return self

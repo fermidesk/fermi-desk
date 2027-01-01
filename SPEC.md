@@ -1413,6 +1413,61 @@ in Part B.
   frozen Stage B tolerance is 4 mag). `/api/compare`, `/api/infrared/drilldown` and
   `/api/radio/drilldown` payloads are unchanged.
 
+### 4.7 `v0.5.0` Multi-Survey Radio, Per-Beam Sensitivity Ledger & Commensal Unlock Contract (`v0.5.0a`; proposed for planning ratification)
+Implements the shared multi-survey radio core specified in
+`docs/V0_5_MULTI_SURVEY_RADIO_BLUEPRINT.md` and `docs/PLANNING_LEDGER.md` §6 while preserving
+`bl_enriquez_2017_692` as the default primary radio survey and keeping every canonical `v0.4.2`
+`results_sha256` digest byte-identical. Rulings `v0.5.0-R1` through `v0.5.0-R4` below are
+**proposed for planning ratification** until `v0.5.0` release closeout.
+
+- **`v0.5.0-R1` (Per-Beam Sensitivity Ledger — proposed for planning ratification).**
+  Multi-beam, multi-epoch, and multi-polarization radio surveys pin a strict, SHA-256-sealed
+  `SensitivityLedgerFile` (`< 5 MB`, `content_sha256`, `extra="forbid"`, `astropy.units`
+  validation via `parse_unit`) containing `BeamSensitivityRow` records (`beam_id`,
+  `pointing_id`, optional `session_id`, degree-domain `ra_deg` / `dec_deg`, `beam_model` in
+  `gaussian_fwhm | tabulated`, band, channel width, integration time, S/N threshold, `n_pol`
+  in `{1, 2}`, `sefd_jy` and/or `minimum_flux_limit_jy` cross-checked to 5% when both are
+  present, `epoch_utc`, optional `recovery_artifact_id`, and `domain_quarantine`) plus optional
+  many-to-many `target_beam_links` (decimal-string Gaia IDs per `v0.2.1-R4`, strictly positive
+  `distance_pc`, and `domain_status`). Single-beam surveys (`bl_enriquez_2017_692`) wrap
+  losslessly via `models/radio.py:beam_ledger_from_survey` without altering the default
+  single-survey code path.
+- **`v0.5.0-R2` (Cross-Survey Star Union & One-Latent-Beacon Rule — proposed for planning ratification).**
+  Multi-survey radio runs (`RunConfig.radio_survey_ids` / CLI `--radio-surveys`) deduplicate
+  physical stars across distinct `pointing_group_id`s by canonical decimal-string
+  `gaia_dr3_source_id` / `gaia_dr4_source_id` (falling back to `< 3 arcsec` angular
+  separation only when a Gaia ID is absent, never collapsing distinct physical stars or
+  unauthorized duplicate pointing groups). Within one survey, duplicate target labels sharing
+  the same observing session/beam collapse to one host-star observation, while distinct epochs
+  and distinct surveys observing the same star combine under **one latent beacon per star**:
+  `p_i = p_radio * [1 - prod_s (1 - eps_{i,s})]` in log1p-safe arithmetic, with monotonic
+  interval composition `[lo, point, hi]` under `fixed_power_eirp` (`null_interval_bounds`).
+  Distinct observations of the same star never multiply independent `(1 - p_radio * eps)`
+  factors. Zero-Emission Invariance (`p_radio == 0 => LR == 1.0`) holds identically.
+- **`v0.5.0-R3` (Extragalactic Distance Quarantine — proposed for planning ratification).**
+  Every radio target and beam-ledger link carries explicit Galactic-domain validation
+  (`domain_quarantine` / `domain_status`: `"galactic_stellar" | "extragalactic_quarantined"`).
+  Sources with non-positive distances (`d <= 0 pc`), distances exceeding the survey's Galactic
+  disk domain ceiling (`domain_quarantine_max_pc`, default `30,000 pc = 2 * R_gal`), or
+  extragalactic `source_class` values (`QSO`, `quasar`, `extragalactic_quasar`, `AGN`,
+  `galaxy`, etc.) fail closed when declared Galactic and are quarantined before reaching
+  expansion or radio likelihood kernels.
+- **`v0.5.0-R4` (COSMIC Phase-0 Unlock Contract & Multi-Survey Tiering — proposed for planning ratification).**
+  `hold_physical_eirp_ingest` in `data/adversary_claims/cosmic_table3.yaml` fails closed until
+  the upstream hold is lifted and a candidate commensal survey passes all three mechanical
+  checks in `registry.check_commensal_ingest_unlock`: (1) beam/star deduplication with
+  non-`keep_first` policy and string Gaia IDs, (2) a per-beam sensitivity ledger reconciling
+  published flux-vs-EIRP ratios within `ratio_mismatch_tolerance`, and (3) coordinate-domain
+  and extragalactic-distance quarantine. Multi-survey radio tiering obeys weakest-link
+  provenance: under `fixed_power_eirp`, if any selected survey lacks a blinded,
+  signal-class-matched `reproduced_archive` recovery artifact (including Parkes UWL), the
+  combined radio term enters strictly as `illustrative_calibration` and is held out of
+  `verified_channels_only` headlines with a structured `headline_exclusion_note` (`v0.2.3-R7`).
+- **Receipt Schema `v7`:** `RECEIPT_SCHEMA_VERSION = 7`. `results_sha256` continues to hash
+  `receipt["results"]` only, and multi-survey keys (`results.multi_survey_radio`) are emitted
+  exclusively when multi-survey or non-default radio selection is requested, preserving all
+  11 canonical `v0.4.2` digests byte-for-byte.
+
 ---
 
 ## 5. Three-Vertical Roadmap & Launch Gate

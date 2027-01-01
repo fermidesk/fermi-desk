@@ -381,12 +381,31 @@ def compare(
             )
         ),
     ] = None,
+    radio_surveys: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--radio-surveys",
+            help=(
+                "Optional radio survey ids to combine under the one-latent-beacon star union "
+                "(comma-separated or repeatable). Default: single default radio survey "
+                "(bl_enriquez_2017_692)."
+            ),
+        ),
+    ] = None,
     out_dir: Annotated[Path | None, typer.Option(help="Receipt directory (default runs/).")] = None,
     root: Root = None,
 ) -> None:
     """Headline hypothesis comparison; writes a JSON RunReceipt to runs/."""
     try:
         graph = load_factor_graph(root)
+        parsed_radio_surveys: tuple[str, ...] | None = None
+        if radio_surveys:
+            tokens = [
+                tok.strip() for item in radio_surveys for tok in item.split(",") if tok.strip()
+            ]
+            if not tokens:
+                _fail(SchemaValidationError("--radio-surveys requires at least one survey id"))
+            parsed_radio_surveys = tuple(tokens)
         if radio_mode == "fixed_power_eirp" and radio_mark == "all":
             mark_ids: list[str | None] = sorted(graph.radio_marks)
             if not mark_ids:
@@ -411,6 +430,7 @@ def compare(
                 n_importance=n_importance,
                 pointing_merge_policy=pointing_merge_policy,
                 radio_mark_id=mid,
+                radio_survey_ids=parsed_radio_surveys,
             )
             receipts.append(run_comparison(graph, cfg))
     except (DoubleCountingError, SchemaValidationError) as exc:
@@ -445,10 +465,12 @@ def _render_compare_receipt(
     finite = geometry == FINITE_DISK
     marg = res.get(LOOKBACK_MARGINALIZATION)
     mark_id = receipt.get("radio_mark_id")
+    ms_radio = res.get("multi_survey_radio")
 
     console.rule(
         f"fermi-desk compare | geometry={geometry} radio_mode={radio_mode}"
         + (f" radio_mark={mark_id}" if mark_id else "")
+        + (f" radio_surveys={','.join(ms_radio['survey_ids'])}" if ms_radio else "")
         + f" seed={seed} "
         f"earth_unreached={'on' if condition_on_earth_unreached else 'off'} | "
         f"headline={receipt['headline_policy']}"

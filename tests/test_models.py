@@ -360,8 +360,8 @@ def test_canonical_v01x_baselines_are_byte_identical(graph, geometry):
     assert abs(rec["headline_log10_bf"] - ref_head) <= 1e-12
     assert abs(bf_terms["earth_unreached"] - ref_earth) <= 1e-12
     assert abs(bf_terms["radio"] - ref_radio) <= 1e-12
-    # Receipt schema v6 (v0.4.0a): new metadata lives beside `results`, never inside it.
-    assert rec["receipt_schema_version"] == 6
+    # Receipt schema v7 (v0.5.0a): new metadata lives beside `results`, never inside it.
+    assert rec["receipt_schema_version"] == 7
     assert rec["pointing_merge_policy"] == "reject_duplicate_pointing_group"
     # The default policy never merges: a declared extension is held out and listed.
     assert rec["merge_provenance"] is None
