@@ -87,7 +87,7 @@ def test_health_reports_provenance(client):
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
     assert h["receipt_schema_version"] == 6 and h["git_sha"]
-    assert h["version"] == "0.4.0"  # v0.2.0-R6: one version string everywhere
+    assert h["version"] == "0.4.1"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
     # v0.2.3a: the promoted large-N campaign at the frozen Gate #1 floor, read from the file.
@@ -321,6 +321,22 @@ def test_adversary_receipt(client):
     assert {c["target_name"] for c in d["northern_controls"]} == {"HIP 59608", "HIP 92283"}
     (sec,) = d["secondary_discrepancies"]
     assert len(sec["records"]) == 3 and sec["inherited_by_locked_catalog"] is False
+    # v0.4.1: BL-692 GBT pointing-header audit & VLA COSMIC Table 3 integrity gate.
+    hdr = checks["bl692_pointing_headers"]
+    assert (hdr["status"], hdr["severity"]) == ("finding", "warning")
+    assert hdr["citations"] and hdr["details"]["n_total_audited"] == 17
+    assert hdr["details"]["isaacson_minus_10"]["n_confirmed_south"] == 13
+    assert [a["target_name"] for a in hdr["details"]["isaacson_minus_10"]["anomalies"]] == [
+        "HIP 76219"
+    ]
+    cosmic = checks["cosmic_table3_integrity"]
+    assert (cosmic["status"], cosmic["severity"]) == ("finding", "warning")
+    assert any("Myburgh et al. 2026" in c for c in cosmic["citations"])
+    assert cosmic["details"]["ingest_gate_status"] == "hold_physical_eirp_ingest"
+    assert (
+        cosmic["details"]["flux_eirp_consistency"]["target_gaia_dr3_source_id"]
+        == "3073619025268414208"
+    )
 
 
 def test_runs_feed_lists_receipts_newest_first(env):
@@ -846,7 +862,7 @@ def test_version_is_synchronised_across_pyproject_package_and_api(client, env):
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     declared = pyproject["project"]["version"]
-    assert declared == "0.4.0"
+    assert declared == "0.4.1"
     assert fermi_desk.__version__ == declared
     assert installed_version("fermi-desk") == declared, "stale install: run `uv sync`"
     assert client.app.version == declared
@@ -1878,7 +1894,12 @@ def test_health_and_registry_expose_fixed_power_marks_and_recovery_tier(client):
     h = _ok(client, "/api/health")
     assert h["fixed_power_recovery_tier"] == "reproduced_archive"
     assert h["receipt_schema_version"] == 6
-    assert h["version"] == "0.4.0"
+    assert h["version"] == "0.4.1"
+    fp_sum = h["fixed_power_recovery_summary"]
+    assert fp_sum is not None
+    assert (fp_sum["n_recovered"], fp_sum["n_injected"]) == (309, 900)
+    assert (fp_sum["n_decoy_false_positives"], fp_sum["n_decoys"]) == (2, 90)
+    assert (fp_sum["n_observed"], fp_sum["n_targets"]) == (649, 692)
 
     reg = _ok(client, "/api/registry")
     marks = {m["id"]: m for m in reg["radio_marks"]}

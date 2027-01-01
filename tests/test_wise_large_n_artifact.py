@@ -255,7 +255,8 @@ def test_validate_enforces_the_promotion_end_to_end(campaign):
     # pilot missions and ledger. v0.3.0e-prep: + gaia_dr4_overlay_promotion and
     # mission:gaia_dr4_bl692_astrometric_audit. v0.4.0a: + unit:beacon_eirp_w and 3 radio_mark:* checks.
     # v0.4.0b-prep: + fixed_power_recovery_promotion and mission:bl692_fixed_power_recovery_audit.
-    assert len(res) == 56
+    # v0.4.1: + adversary_claim:data/adversary_claims/cosmic_table3.yaml.
+    assert len(res) == 57
 
 
 # ------------------------------------------------------------------- tamper rejection

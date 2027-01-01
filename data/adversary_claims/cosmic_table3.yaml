@@ -1,0 +1,88 @@
+# VLA COSMIC Table 3 catalog-integrity and commensal ingest-gate claim (v0.4.1;
+# docs/PLANNING_LEDGER.md Sec. 6 Priority #4).
+#
+# Records the published boundary anomalies and commensal multi-beam accounting invariants
+# that gate any future v0.5.0 VLA COSMIC physical EIRP ingest. Values are data, not code
+# branches: audit_cosmic_table3_integrity and fermi-desk validate recompute the flux-to-EIRP
+# scaling ratio and boundary conditions offline with astropy.units and verify that no survey
+# enters inference while the physical EIRP ingest gate is held.
+id: cosmic_table3_integrity
+data_tier: published_catalog
+survey_reference: "Myburgh et al. 2026, arXiv:2608.18275, VLA COSMIC Table 3"
+pointing_group_id: vla_cosmic_commensal_table3
+ingest_gate_status: hold_physical_eirp_ingest
+target_milestone: "v0.5.0"
+claim: >-
+  Published VLA COSMIC commensal survey Table 3 (Myburgh et al. 2026, arXiv:2608.18275)
+  carries three catalog-integrity and boundary anomalies that block direct physical EIRP
+  ingestion prior to upstream reconciliation: (1) for Gaia DR3 3073619025268414208, the
+  printed 50/25 GHz EIRP ratio (0.683) disagrees by ~3.81x with the ratio (2.60) implied
+  by the published minimum flux densities (193.02 Jy / 74.24 Jy) under Eq. 3; (2) the RA
+  column header declares decimal hours [0, 24) while storing values > 24; and (3) the
+  extragalactic quasar QSO J0854+2006 is tabulated at 90,090.09 pc. In addition, commensal
+  multi-beam tables require strict star-level deduplication and per-beam sensitivity-ledger
+  provenance before entering Bayesian inference.
+flux_eirp_consistency_anchor:
+  target_gaia_dr3_source_id: "3073619025268414208"
+  band_a_ghz: 25.0
+  band_b_ghz: 50.0
+  flux_limit_band_a_jy: 74.24
+  flux_limit_band_b_jy: 193.02
+  printed_eirp_ratio_b_over_a: 0.683
+  implied_eirp_ratio_b_over_a: 2.60
+  ratio_mismatch_tolerance: 0.05
+  equation_reference: "Myburgh et al. 2026, Eq. 3 (EIRP_min = 4 pi d^2 F_min)"
+  note: >-
+    For a single star at fixed distance, EIRP_min scales linearly with the flux limit.
+    The published flux ratio (193.02 Jy / 74.24 Jy = 2.600) conflicts with the printed
+    50/25 GHz EIRP ratio (0.683), so the printed EIRP column cannot be ingested without
+    reconciling the upstream calibration and bandwidth factors.
+ra_header_unit_anomaly:
+  declared_column_unit: "hourangle"
+  valid_hourangle_bounds: [0.0, 24.0]
+  observed_values_exceed_24: true
+  note: >-
+    Table 3 labels the Right Ascension column in decimal hours [0, 24) while storing
+    degree-scale values > 24. Commensal ingest parsers must fail closed on unit-domain
+    violations rather than silently reinterpreting column units.
+extragalactic_distance_anomaly:
+  target_name: "QSO J0854+2006"
+  printed_distance_pc: 90090.09
+  max_galactic_disk_distance_pc: 30000.0
+  source_class: "extragalactic_quasar"
+  note: >-
+    QSO J0854+2006 is an extragalactic quasar tabulated at 90,090.09 pc (> 2 R_gal = 30 kpc).
+    Extragalactic objects must be screened out of Galactic stellar shells before likelihood
+    evaluation.
+commensal_ingest_invariants:
+  require_pointing_group_deduplication: true
+  forbid_keep_first_merge: true
+  require_string_gaia_source_ids: true
+  require_per_beam_sensitivity_ledger: true
+  require_validated_recovery_for_verified_tier: true
+  invariants:
+    - id: multi_beam_pointing_accounting
+      description: >-
+        Commensal VLA phased-array observations form multiple simultaneous beams inside
+        primary fields of view and revisit overlapping sky footprints across epochs and
+        frequency bands. Every star must be deduplicated by exact decimal-string Gaia
+        source_id (with < 3 arcsec angular fallback only when an ID is absent), keeping
+        the minimum beam-offset sighting under union_targets_by_pointing; keep_first is
+        permanently forbidden (SPEC.md Sec. 2 invariant 4; ruling v0.2.1-R1).
+    - id: sensitivity_ledger_provenance
+      description: >-
+        Commensal multi-beam surveys cannot enter inference from a single nominal SEFD or
+        unreconciled printed EIRP column. Each beam requires a SHA-256-pinned sensitivity
+        ledger (per-beam flux limit, frequency band, drift-rate range, integration time,
+        and beam response) plus blinded end-to-end injection-recovery before entering
+        verified_channels_only (rulings v0.2.3-R7 and v0.4.0b-R1).
+    - id: coordinate_and_distance_boundary_gates
+      description: >-
+        Catalog ingestion must enforce strict physical boundary checks prior to likelihood
+        evaluation: strictly positive distances (d > 0 pc), Galactic-disk bounds separating
+        extragalactic quasars from stellar shells, coordinate unit-domain validation
+        (RA in [0, 24) when declared hourangle), and flux-to-EIRP self-consistency.
+citations:
+  - "Myburgh et al. 2026, arXiv:2608.18275 (VLA COSMIC Table 3)"
+  - "SPEC.md Sec. 2 invariants 4 & 6 (strict non-double-counting and provenance tagging)"
+  - "docs/PLANNING_LEDGER.md Sec. 6 Priority #4 (Adversary Integrity Bundle)"

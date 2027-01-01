@@ -44,12 +44,15 @@ from fermi_desk.registry import (
     MergedTargets,
     check_pointing_groups,
     load_background_summary,
+    load_cosmic_table3_claim,
+    load_fixed_power_recovery,
     load_pointing_overlay,
     load_targets,
     resolve_pointing_groups,
     verify_catalog_checksum,
 )
 from fermi_desk.schemas import (
+    COSMIC_TABLE3_CLAIM_PATH,
     POINTING_MERGE_POLICIES,
     REJECT_DUPLICATE_POINTING_GROUP,
     validate_pointing_merge_policy,
@@ -58,6 +61,7 @@ from fermi_desk.schemas import (
 HIP1692_CLAIM = "data/adversary_claims/hip_1692.yaml"
 HEPHAISTOS_DE_CLAIM = "data/adversary_claims/hephaistos_candidates_d_e.yaml"
 DEC_SIGN_FLIP_CLAIM = "data/adversary_claims/isaacson_2017_dec_sign_flip.yaml"
+COSMIC_TABLE3_CLAIM = COSMIC_TABLE3_CLAIM_PATH
 LOCAL_VALIDITY_KPC = 8.0
 
 
@@ -794,6 +798,336 @@ def audit_illustrative_tiers(graph: FactorGraph) -> Finding:
     )
 
 
+# ----------------------------------------- BL-692 GBT pointing-header audit (v0.4.1)
+def audit_bl692_pointing_headers(graph: FactorGraph) -> Finding:
+    """Audit archived GBT filterbank ``src_dej`` headers from the promoted v0.4.0 recovery artifact.
+
+    100% offline: reads the SHA-256-verified ``pointing_header_audit`` rows inside
+    ``data/calibrations/bl692_fixed_power_recovery.json``, recomputes each angular
+    separation from ``(header_ra_deg, header_src_dej_deg)`` against both the true J2000
+    and published catalog positions using ``astropy.coordinates.SkyCoord``, and reports
+    data-driven summary counts and archival header anomalies without hardcoding target names.
+    """
+    check = "bl692_pointing_headers"
+    sv = _radio_survey(graph)
+    try:
+        loaded = load_fixed_power_recovery(sv, graph.root)
+    except (FermiDeskError, ValueError, OSError) as exc:
+        return Finding(
+            check,
+            "fail",
+            "critical",
+            f"fixed-power recovery artifact unreadable: {type(exc).__name__}: {exc}",
+            {
+                "artifact_path": sv.fixed_power_recovery_path,
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+        )
+    if loaded is None:
+        return Finding(
+            check,
+            "fail",
+            "critical",
+            "primary radio survey pins no fixed-power recovery artifact with pointing_header_audit",
+            {"survey_id": sv.id},
+        )
+    raw_rows = loaded.record.pointing_header_audit
+    if not raw_rows:
+        return Finding(
+            check,
+            "fail",
+            "critical",
+            "pinned fixed-power recovery artifact carries no pointing_header_audit rows",
+            {"artifact_path": loaded.path, "artifact_sha256": loaded.file_sha256},
+        )
+
+    problems: list[str] = []
+    isaacson_rows: list[dict] = []
+    enriquez_rows: list[dict] = []
+    other_rows: list[dict] = []
+    sep_tol_arcsec = 0.05
+
+    for r in sorted(
+        raw_rows, key=lambda x: (str(x.get("audit_group", "")), str(x.get("target_name", "")))
+    ):
+        name = str(r.get("target_name", ""))
+        group = str(r.get("audit_group", ""))
+        try:
+            cat_ra = float(r["catalog_ra_deg"])
+            cat_dec = float(r["catalog_dec_deg"])
+            true_ra = float(r["true_ra_deg"])
+            true_dec = float(r["true_dec_deg"])
+            hdr_ra = float(r["header_ra_deg"])
+            hdr_dec = float(r["header_src_dej_deg"])
+            stored_sep_true = float(r["sep_from_true_arcsec"])
+            stored_sep_cat = float(r["sep_from_catalog_arcsec"])
+        except (KeyError, TypeError, ValueError) as exc:
+            problems.append(f"{name or '<unnamed>'}: malformed header row ({exc})")
+            continue
+
+        hdr_sky = SkyCoord(hdr_ra * u.deg, hdr_dec * u.deg)
+        true_sky = SkyCoord(true_ra * u.deg, true_dec * u.deg)
+        cat_sky = SkyCoord(cat_ra * u.deg, cat_dec * u.deg)
+        recomp_sep_true = float(hdr_sky.separation(true_sky).to_value(u.arcsec))
+        recomp_sep_cat = float(hdr_sky.separation(cat_sky).to_value(u.arcsec))
+        if abs(recomp_sep_true - stored_sep_true) > sep_tol_arcsec:
+            problems.append(
+                f'{name}: sep_from_true_arcsec mismatch (stored {stored_sep_true:.2f}" vs '
+                f'recomputed {recomp_sep_true:.2f}")'
+            )
+        if abs(recomp_sep_cat - stored_sep_cat) > sep_tol_arcsec:
+            problems.append(
+                f'{name}: sep_from_catalog_arcsec mismatch (stored {stored_sep_cat:.2f}" vs '
+                f'recomputed {recomp_sep_cat:.2f}")'
+            )
+
+        is_anomaly = (group == "isaacson_minus_10" and hdr_dec >= 0.0) or (
+            group == "enriquez_minus_00" and hdr_dec > 0.0
+        )
+        entry = {
+            "target_name": name,
+            "audit_group": group,
+            "catalog_ra_deg": cat_ra,
+            "catalog_dec_deg": cat_dec,
+            "true_ra_deg": true_ra,
+            "true_dec_deg": true_dec,
+            "header_ra_deg": hdr_ra,
+            "header_src_dej_deg": hdr_dec,
+            "sep_from_true_arcsec": recomp_sep_true,
+            "sep_from_catalog_arcsec": recomp_sep_cat,
+            "source_url": str(r.get("source_url", "")),
+            "header_hemisphere": "north" if hdr_dec >= 0.0 else "south",
+            "is_header_anomaly": is_anomaly,
+        }
+        if group == "isaacson_minus_10":
+            isaacson_rows.append(entry)
+        elif group == "enriquez_minus_00":
+            enriquez_rows.append(entry)
+        else:
+            other_rows.append(entry)
+
+    isaacson_south = [r for r in isaacson_rows if r["header_src_dej_deg"] < 0.0]
+    isaacson_anomalies = [
+        {
+            **r,
+            "anomaly_reason": (
+                f"GBT filterbank header src_dej is {r['header_src_dej_deg']:+.3f} deg "
+                f"(north) vs true_dec {r['true_dec_deg']:+.3f} deg "
+                f"(sep_from_true = {r['sep_from_true_arcsec']:,.1f} arcsec)"
+            ),
+        }
+        for r in isaacson_rows
+        if r["header_src_dej_deg"] >= 0.0
+    ]
+    enriquez_positive = [r for r in enriquez_rows if r["header_src_dej_deg"] > 0.0]
+    enriquez_negative = [r for r in enriquez_rows if r["header_src_dej_deg"] <= 0.0]
+
+    south_decs = [r["header_src_dej_deg"] for r in isaacson_south]
+    south_range = [min(south_decs), max(south_decs)] if south_decs else []
+
+    if problems:
+        status, severity = "fail", "critical"
+        summary = "; ".join(problems)
+    else:
+        has_findings = bool(isaacson_anomalies or enriquez_positive)
+        status = "finding" if has_findings else "pass"
+        severity = "warning" if has_findings else "info"
+        anom_desc = (
+            ", ".join(
+                f"{a['target_name']} (src_dej {a['header_src_dej_deg']:+.3f} deg vs "
+                f'{a["true_dec_deg"]:+.3f} deg, sep {a["sep_from_true_arcsec"]:,.1f}")'
+                for a in isaacson_anomalies
+            )
+            or "none"
+        )
+        enr_desc = (
+            ", ".join(
+                f"{e['target_name']} ({e['header_src_dej_deg']:+.3f} deg)"
+                for e in enriquez_positive
+            )
+            or "none"
+        )
+        summary = (
+            f"{len(raw_rows)} GBT filterbank pointing headers audited offline "
+            f"({loaded.record.data_tier}, sha256 {loaded.file_sha256[:12]}...): "
+            f"{len(isaacson_south)}/{len(isaacson_rows)} isaacson_minus_10 stars have negative "
+            f"GBT src_dej (confirming southern pointing despite Isaacson +10 deg print error); "
+            f"{len(isaacson_anomalies)} archival header anomaly flagged: {anom_desc}; "
+            f"{len(enriquez_positive)}/{len(enriquez_rows)} enriquez_minus_00 stars carry "
+            f"positive GBT src_dej headers: {enr_desc}"
+        )
+
+    return Finding(
+        check,
+        status,
+        severity,
+        summary,
+        {
+            "artifact_path": loaded.path,
+            "artifact_sha256": loaded.file_sha256,
+            "artifact_data_tier": loaded.record.data_tier,
+            "artifact_code_git_sha": loaded.record.code_git_sha,
+            "n_total_audited": len(raw_rows),
+            "isaacson_minus_10": {
+                "n_total": len(isaacson_rows),
+                "n_confirmed_south": len(isaacson_south),
+                "n_anomalies": len(isaacson_anomalies),
+                "confirmed_south_dec_range_deg": south_range,
+                "anomalies": isaacson_anomalies,
+                "rows": isaacson_rows,
+            },
+            "enriquez_minus_00": {
+                "n_total": len(enriquez_rows),
+                "n_positive_header_dec": len(enriquez_positive),
+                "n_negative_header_dec": len(enriquez_negative),
+                "rows": enriquez_rows,
+            },
+            "other_rows": other_rows,
+            "recomputation_problems": problems,
+            "note": (
+                "Measured directly from the archived GBT HDF5 filterbank headers recorded in the "
+                "promoted v0.4.0 recovery artifact. Negative src_dej on 13/14 isaacson_minus_10 "
+                "targets confirms the telescope pointed south despite Isaacson et al. (2017) "
+                "Table 1's +10 deg sign drop; the flagged anomaly and the 3 positive "
+                "enriquez_minus_00 headers are reported strictly as measured in the archive."
+            ),
+        },
+    )
+
+
+# ------------------------------------ VLA COSMIC Table 3 integrity claim (v0.4.1)
+def audit_cosmic_table3_integrity(
+    graph: FactorGraph, claim_path: str = COSMIC_TABLE3_CLAIM
+) -> Finding:
+    """Audit the VLA COSMIC Table 3 catalog-integrity and commensal ingest gate offline (v0.4.1).
+
+    Recomputes the published flux-to-EIRP ratio with ``astropy.units``, verifies the RA
+    unit-domain and extragalactic-distance boundary conditions, checks that all mandatory
+    commensal multi-beam deduplication and sensitivity-ledger invariants are enforced, and
+    confirms that no active survey bypasses the ``hold_physical_eirp_ingest`` gate.
+    """
+    check = "cosmic_table3_integrity"
+    try:
+        loaded = load_cosmic_table3_claim(graph.root, claim_path)
+    except (FermiDeskError, ValueError, OSError) as exc:
+        return Finding(
+            check,
+            "fail",
+            "critical",
+            f"COSMIC Table 3 claim unreadable or invalid: {type(exc).__name__}: {exc}",
+            {"claim_path": claim_path, "error": f"{type(exc).__name__}: {exc}"},
+        )
+    rec = loaded.record
+    anchor = rec.flux_eirp_consistency_anchor
+    ra_anom = rec.ra_header_unit_anomaly
+    extra = rec.extragalactic_distance_anomaly
+    inv = rec.commensal_ingest_invariants
+
+    problems: list[str] = []
+    flux_a = anchor.flux_limit_band_a_jy * u.Jy
+    flux_b = anchor.flux_limit_band_b_jy * u.Jy
+    computed_ratio = float((flux_b / flux_a).to_value(u.dimensionless_unscaled))
+    discrepancy_factor = computed_ratio / anchor.printed_eirp_ratio_b_over_a
+
+    if abs(computed_ratio - anchor.implied_eirp_ratio_b_over_a) > anchor.ratio_mismatch_tolerance:
+        problems.append(
+            f"recomputed flux ratio {computed_ratio:.3f} disagrees with claimed implied ratio "
+            f"{anchor.implied_eirp_ratio_b_over_a:.3f}"
+        )
+    if abs(computed_ratio - anchor.printed_eirp_ratio_b_over_a) <= anchor.ratio_mismatch_tolerance:
+        problems.append(
+            f"printed EIRP ratio {anchor.printed_eirp_ratio_b_over_a:.3f} agrees with flux ratio "
+            f"{computed_ratio:.3f}; inconsistency not reproduced"
+        )
+    if not ra_anom.observed_values_exceed_24:
+        problems.append("ra_header_unit_anomaly.observed_values_exceed_24 is false")
+    if not (extra.printed_distance_pc * u.pc > extra.max_galactic_disk_distance_pc * u.pc):
+        problems.append(
+            f"{extra.target_name} distance {extra.printed_distance_pc} pc does not exceed "
+            f"Galactic disk bound {extra.max_galactic_disk_distance_pc} pc"
+        )
+    required_flags = {
+        "require_pointing_group_deduplication": inv.require_pointing_group_deduplication,
+        "forbid_keep_first_merge": inv.forbid_keep_first_merge,
+        "require_string_gaia_source_ids": inv.require_string_gaia_source_ids,
+        "require_per_beam_sensitivity_ledger": inv.require_per_beam_sensitivity_ledger,
+        "require_validated_recovery_for_verified_tier": (
+            inv.require_validated_recovery_for_verified_tier
+        ),
+    }
+    missing_flags = sorted(k for k, v in required_flags.items() if not v)
+    if missing_flags:
+        problems.append(f"commensal ingest gate missing required flags: {missing_flags}")
+
+    active_surveys = sorted(
+        s.id for s in graph.surveys.values() if s.pointing_group_id == rec.pointing_group_id
+    )
+    if rec.ingest_gate_status == "hold_physical_eirp_ingest" and active_surveys:
+        problems.append(
+            f"held pointing_group_id {rec.pointing_group_id!r} entered active surveys: "
+            f"{active_surveys}"
+        )
+
+    status = "fail" if problems else "finding"
+    severity = "critical" if problems else "warning"
+    summary = (
+        "; ".join(problems)
+        if problems
+        else (
+            f"VLA COSMIC Table 3 ({rec.survey_reference}) gated ({rec.ingest_gate_status}, "
+            f"target {rec.target_milestone}): flux ratio {anchor.flux_limit_band_b_jy:.2f}/"
+            f"{anchor.flux_limit_band_a_jy:.2f} Jy = {computed_ratio:.3f} conflicts with printed "
+            f"{anchor.band_b_ghz:g}/{anchor.band_a_ghz:g} GHz EIRP ratio "
+            f"{anchor.printed_eirp_ratio_b_over_a:.3f} ({discrepancy_factor:.2f}x mismatch, "
+            f"Gaia DR3 {anchor.target_gaia_dr3_source_id}); RA header unit "
+            f"{ra_anom.declared_column_unit} exceeded 24; {extra.target_name} at "
+            f"{extra.printed_distance_pc:,.2f} pc (> {extra.max_galactic_disk_distance_pc:,.0f} "
+            f"pc); {len(inv.invariants)} commensal invariants active, 0 active surveys ingesting"
+        )
+    )
+    return Finding(
+        check,
+        status,
+        severity,
+        summary,
+        {
+            "claim_path": claim_path,
+            "claim_id": rec.id,
+            "claim_sha256": loaded.sha256,
+            "data_tier": rec.data_tier,
+            "survey_reference": rec.survey_reference,
+            "pointing_group_id": rec.pointing_group_id,
+            "ingest_gate_status": rec.ingest_gate_status,
+            "target_milestone": rec.target_milestone,
+            "active_surveys_ingesting": active_surveys,
+            "flux_eirp_consistency": {
+                "target_gaia_dr3_source_id": anchor.target_gaia_dr3_source_id,
+                "band_a_ghz": anchor.band_a_ghz,
+                "band_b_ghz": anchor.band_b_ghz,
+                "flux_limit_band_a_jy": anchor.flux_limit_band_a_jy,
+                "flux_limit_band_b_jy": anchor.flux_limit_band_b_jy,
+                "printed_eirp_ratio_b_over_a": anchor.printed_eirp_ratio_b_over_a,
+                "implied_eirp_ratio_b_over_a": anchor.implied_eirp_ratio_b_over_a,
+                "recomputed_flux_ratio_b_over_a": computed_ratio,
+                "discrepancy_factor": discrepancy_factor,
+                "equation_reference": anchor.equation_reference,
+            },
+            "ra_header_unit_anomaly": ra_anom.model_dump(),
+            "extragalactic_distance_anomaly": {
+                **extra.model_dump(),
+                "exceeds_galactic_disk_bound": bool(
+                    extra.printed_distance_pc * u.pc > extra.max_galactic_disk_distance_pc * u.pc
+                ),
+            },
+            "commensal_ingest_invariants": {
+                "required_flags": required_flags,
+                "invariants": [i.model_dump() for i in inv.invariants],
+            },
+            "problems": problems,
+        },
+    )
+
+
 # ------------------------------------------------------------------- runner
 def run_adversary(
     graph: FactorGraph,
@@ -806,6 +1140,8 @@ def run_adversary(
     findings = [
         audit_hip1692_distance_revision(graph, pair, seed=seed, n_mc=n_mc),
         audit_catalog_dec_sign_flip(graph),
+        audit_bl692_pointing_headers(graph),
+        audit_cosmic_table3_integrity(graph),
         audit_duplicate_pointings(graph),
         audit_pointing_overlap(graph),
         audit_hephaistos_blend_anchors(graph, spec),

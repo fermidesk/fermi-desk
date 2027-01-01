@@ -8,6 +8,10 @@ export interface AdversaryFacts {
   hipMultiplier: number | null;
   hipThreshold: number | null;
   beamPairs: number | null;
+  /** Number of Isaacson 2017 -10 deg sign-flipped targets reported by catalog_dec_sign_audit. */
+  decSignAffected: number | null;
+  /** Target names flagged as GBT header anomalies by bl692_pointing_headers (e.g. ["HIP 76219"]). */
+  pointingHeaderAnomalies: string[];
   /** Shortest local-disk validity time among hypotheses whose approximation is violated. */
   tValidKyr: number | null;
   tValidHypothesis: string | null;
@@ -30,6 +34,16 @@ export function adversaryFacts(adv: Adversary | null | undefined): AdversaryFact
   const pairsList = dup?.["beam_sharing_pairs"];
   const beamPairs = num(dup?.["n_beam_sharing_pairs"]) ?? (Array.isArray(pairsList) ? pairsList.length : null);
 
+  const decSign = by("catalog_dec_sign_audit");
+  const decSignAffected = num(decSign?.["n_affected_targets"]);
+
+  const hdr = by("bl692_pointing_headers");
+  const isa = (hdr?.["isaacson_minus_10"] ?? {}) as Details;
+  const rawAnoms = Array.isArray(isa["anomalies"]) ? (isa["anomalies"] as Details[]) : [];
+  const pointingHeaderAnomalies = rawAnoms
+    .map((a) => (typeof a["target_name"] === "string" ? a["target_name"] : null))
+    .filter((x): x is string => x !== null);
+
   const rows = (by("local_approximation")?.["rows"] ?? []) as Details[];
   let tValidKyr: number | null = null;
   let tValidHypothesis: string | null = null;
@@ -45,6 +59,8 @@ export function adversaryFacts(adv: Adversary | null | undefined): AdversaryFact
     hipMultiplier,
     hipThreshold: num(hip?.["threshold"]),
     beamPairs,
+    decSignAffected,
+    pointingHeaderAnomalies,
     tValidKyr,
     tValidHypothesis,
     nFindings: findings.length,

@@ -44,6 +44,7 @@ from fermi_desk.models.expansion import DISK_PROFILES, FINITE_DISK, ExpansionMod
 from fermi_desk.schemas import (
     BACKGROUND_SUMMARY_MAX_BYTES,
     BACKGROUND_SUMMARY_PATH,
+    COSMIC_TABLE3_CLAIM_PATH,
     FIXED_POWER_RECOVERY_MAX_BYTES,
     FIXED_POWER_RECOVERY_MIN_OBSERVED,
     FIXED_POWER_RECOVERY_PATH,
@@ -65,6 +66,7 @@ from fermi_desk.schemas import (
     WISE_LARGE_N_MIN_WITHHELD,
     WISE_LARGE_N_PATH,
     BackgroundSummaryFile,
+    CosmicTable3ClaimFile,
     FixedPowerRecoveryFile,
     GaiaDr4Bl692OverlayFile,
     GaiaDr4Bl692RehearsalFile,
@@ -978,6 +980,30 @@ def survey_pointing_overlay(survey: Survey, root: Path) -> PointingOverlay | Non
     return load_pointing_overlay(
         root, survey.pointing_corrections_path, survey.pointing_corrections_sha256
     )
+
+
+@dataclass(frozen=True)
+class LoadedCosmicTable3Claim:
+    """Verified VLA COSMIC Table 3 catalog-integrity adversary claim (v0.4.1)."""
+
+    rel_path: str
+    sha256: str
+    record: CosmicTable3ClaimFile
+
+
+def load_cosmic_table3_claim(
+    root: Path, rel_path: str = COSMIC_TABLE3_CLAIM_PATH
+) -> LoadedCosmicTable3Claim:
+    """Load and schema-validate the VLA COSMIC Table 3 adversary claim offline."""
+    path = root / rel_path
+    if not path.is_file():
+        raise ProvenanceError(f"adversary claim {rel_path} missing")
+    raw = path.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest()
+    doc = yaml.safe_load(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise SchemaValidationError(f"{rel_path}: expected a YAML mapping")
+    return LoadedCosmicTable3Claim(rel_path, sha, CosmicTable3ClaimFile.model_validate(doc))
 
 
 def pointing_unit_vectors(ra_deg: np.ndarray, dec_deg: np.ndarray) -> np.ndarray:
@@ -3592,6 +3618,11 @@ def run_validation(root: Path | None = None, only: set[str] | None = None) -> li
                 )
 
             record(f"fits_gate2:{s.infrared.fits_gate2_path}", _gate2)
+    # v0.4.1: VLA COSMIC Table 3 catalog-integrity and commensal ingest-gate claim.
+    record(
+        f"adversary_claim:{COSMIC_TABLE3_CLAIM_PATH}",
+        lambda: _check_cosmic_table3_claim(graph),
+    )
     # v0.3.0c: citation metadata, then the mission registry and the append-only ledger.
     record("citation:CITATION.cff", lambda: _check_citation(graph.root))
     # Imported here: the strict intake schemas are needed by these rows only, so importing
@@ -3601,6 +3632,62 @@ def run_validation(root: Path | None = None, only: set[str] | None = None) -> li
     for name, check in validation_checks(graph):
         record(name, check)
     return results
+
+
+def _check_cosmic_table3_claim(graph: FactorGraph, rel_path: str = COSMIC_TABLE3_CLAIM_PATH) -> str:
+    """Validate the VLA COSMIC Table 3 adversary claim and commensal ingest gate (v0.4.1)."""
+    loaded = load_cosmic_table3_claim(graph.root, rel_path)
+    rec = loaded.record
+    anchor = rec.flux_eirp_consistency_anchor
+    flux_a = anchor.flux_limit_band_a_jy * u.Jy
+    flux_b = anchor.flux_limit_band_b_jy * u.Jy
+    computed_ratio = float((flux_b / flux_a).to_value(u.dimensionless_unscaled))
+    if abs(computed_ratio - anchor.implied_eirp_ratio_b_over_a) > anchor.ratio_mismatch_tolerance:
+        raise SchemaValidationError(
+            f"{rel_path}: flux ratio {computed_ratio:.3f} disagrees with claimed implied ratio "
+            f"{anchor.implied_eirp_ratio_b_over_a:.3f}"
+        )
+    if abs(computed_ratio - anchor.printed_eirp_ratio_b_over_a) <= anchor.ratio_mismatch_tolerance:
+        raise SchemaValidationError(
+            f"{rel_path}: printed EIRP ratio {anchor.printed_eirp_ratio_b_over_a:.3f} matches "
+            f"flux-implied ratio {computed_ratio:.3f}; no inconsistency to gate"
+        )
+    extra = rec.extragalactic_distance_anomaly
+    if not (extra.printed_distance_pc * u.pc > extra.max_galactic_disk_distance_pc * u.pc):
+        raise SchemaValidationError(
+            f"{rel_path}: {extra.target_name} distance {extra.printed_distance_pc} pc does not "
+            f"exceed Galactic disk bound {extra.max_galactic_disk_distance_pc} pc"
+        )
+    inv = rec.commensal_ingest_invariants
+    required_flags = (
+        "require_pointing_group_deduplication",
+        "forbid_keep_first_merge",
+        "require_string_gaia_source_ids",
+        "require_per_beam_sensitivity_ledger",
+        "require_validated_recovery_for_verified_tier",
+    )
+    missing_flags = [f for f in required_flags if not getattr(inv, f)]
+    if missing_flags:
+        raise ProvenanceError(
+            f"{rel_path}: commensal ingest gate missing mandatory invariants {missing_flags}"
+        )
+    if rec.ingest_gate_status == "hold_physical_eirp_ingest":
+        active_cosmic = [
+            s.id for s in graph.surveys.values() if s.pointing_group_id == rec.pointing_group_id
+        ]
+        if active_cosmic:
+            raise ProvenanceError(
+                f"{rel_path}: survey(s) {active_cosmic} use held pointing_group_id "
+                f"{rec.pointing_group_id!r} while ingest_gate_status is hold_physical_eirp_ingest"
+            )
+    factor = computed_ratio / anchor.printed_eirp_ratio_b_over_a
+    return (
+        f"sha256 {loaded.sha256[:16]}..., {rec.data_tier}, gate {rec.ingest_gate_status} "
+        f"({rec.target_milestone}); flux ratio {computed_ratio:.3f} vs printed "
+        f"{anchor.printed_eirp_ratio_b_over_a:.3f} ({factor:.2f}x mismatch), "
+        f"{extra.target_name} at {extra.printed_distance_pc:.2f} pc, "
+        f"{len(inv.invariants)} commensal invariants active"
+    )
 
 
 CITATION_FILE = "CITATION.cff"

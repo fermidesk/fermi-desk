@@ -3348,3 +3348,99 @@ class FixedPowerRecoveryFile(_Frozen):
                 "(theta > 0) recovery stratum"
             )
         return self
+
+
+# ------------------------------------ VLA COSMIC Table 3 integrity claim (v0.4.1)
+COSMIC_TABLE3_CLAIM_PATH = "data/adversary_claims/cosmic_table3.yaml"
+
+
+class CosmicFluxEirpAnchor(_Frozen):
+    """Published flux-vs-EIRP consistency anchor for a single COSMIC Table 3 star."""
+
+    target_gaia_dr3_source_id: GaiaSourceIdStr
+    band_a_ghz: float = Field(gt=0)
+    band_b_ghz: float = Field(gt=0)
+    flux_limit_band_a_jy: float = Field(gt=0)
+    flux_limit_band_b_jy: float = Field(gt=0)
+    printed_eirp_ratio_b_over_a: float = Field(gt=0)
+    implied_eirp_ratio_b_over_a: float = Field(gt=0)
+    ratio_mismatch_tolerance: float = Field(gt=0)
+    equation_reference: str = Field(min_length=1)
+    note: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_bands(self) -> CosmicFluxEirpAnchor:
+        if math.isclose(self.band_a_ghz, self.band_b_ghz, rel_tol=1e-9):
+            raise SchemaValidationError("band_a_ghz and band_b_ghz must be distinct bands")
+        return self
+
+
+class CosmicRaHeaderAnomaly(_Frozen):
+    """Published Right Ascension header unit/domain anomaly."""
+
+    declared_column_unit: str = Field(min_length=1)
+    valid_hourangle_bounds: tuple[float, float]
+    observed_values_exceed_24: bool
+    note: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_unit_and_bounds(self) -> CosmicRaHeaderAnomaly:
+        parse_unit(self.declared_column_unit)
+        lo, hi = self.valid_hourangle_bounds
+        if not (lo == 0.0 and hi == 24.0):
+            raise SchemaValidationError(
+                f"valid_hourangle_bounds must be [0.0, 24.0], got {self.valid_hourangle_bounds}"
+            )
+        return self
+
+
+class CosmicExtragalacticDistanceAnomaly(_Frozen):
+    """Extragalactic source tabulated inside a Galactic stellar survey table."""
+
+    target_name: str = Field(min_length=1)
+    printed_distance_pc: float = Field(gt=0)
+    max_galactic_disk_distance_pc: float = Field(gt=0)
+    source_class: str = Field(min_length=1)
+    note: str = Field(min_length=1)
+
+
+class CommensalIngestInvariant(_Frozen):
+    """One named sky/pointing/beam/provenance invariant gating commensal ingests."""
+
+    id: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+
+
+class CosmicCommensalInvariants(_Frozen):
+    """Mandatory gating requirements before commensal multi-beam tables enter inference."""
+
+    require_pointing_group_deduplication: bool
+    forbid_keep_first_merge: bool
+    require_string_gaia_source_ids: bool
+    require_per_beam_sensitivity_ledger: bool
+    require_validated_recovery_for_verified_tier: bool
+    invariants: list[CommensalIngestInvariant] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _unique_ids(self) -> CosmicCommensalInvariants:
+        ids = [inv.id for inv in self.invariants]
+        if len(set(ids)) != len(ids):
+            raise SchemaValidationError("commensal_ingest_invariants ids must be unique")
+        return self
+
+
+class CosmicTable3ClaimFile(_Open):
+    """``data/adversary_claims/cosmic_table3.yaml`` (v0.4.1 Adversary Integrity Bundle)."""
+
+    id: str = Field(min_length=1)
+    data_tier: Literal["published_catalog"]
+    survey_reference: str = Field(min_length=1)
+    pointing_group_id: str = Field(min_length=1)
+    ingest_gate_status: Literal["hold_physical_eirp_ingest", "cleared_for_ingest"]
+    target_milestone: str = Field(min_length=1)
+    claim: str = Field(min_length=1)
+    flux_eirp_consistency_anchor: CosmicFluxEirpAnchor
+    ra_header_unit_anomaly: CosmicRaHeaderAnomaly
+    extragalactic_distance_anomaly: CosmicExtragalacticDistanceAnomaly
+    commensal_ingest_invariants: CosmicCommensalInvariants
+    citations: list[str] = Field(min_length=1)

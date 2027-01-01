@@ -13,7 +13,7 @@ abstract: >-
 type: software
 authors:
   - name: "fermi-desk Maintainers"
-version: "0.4.0"
+version: "0.4.1"
 doi: "10.5281/zenodo.25074921"
 date-released: "2027-01-01"
 license: MIT

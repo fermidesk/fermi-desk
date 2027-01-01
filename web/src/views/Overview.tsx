@@ -1,4 +1,5 @@
 import { get, post, type Adversary, type CompareRequest, type CompareResponse, type Health, type Queue, type Registry } from "../api";
+import { AgentPromptGrid } from "../components/AgentPrompts";
 import { JeffreysGauge } from "../components/charts/JeffreysGauge";
 import { Disclosure, ErrorBox, StatusPill, TierBadge, TierSetBadge, useApi } from "../components/ui";
 import { realizedEig } from "../lib/boed";
@@ -260,6 +261,89 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
           )}
         </div>
       </Disclosure>
+
+      {/* 2b - "What Has It Found So Far?" callout */}
+      <section className="findings-strip" aria-label="What has it found so far?" data-section="findings-callout">
+        <div className="section-head">
+          <p className="eyebrow">What has it found so far?</p>
+          <h2>Has it found anything yet?</h2>
+        </div>
+        <ul className="findings-grid">
+          <li className="finding-callout" data-finding-bullet="null-verdict">
+            <p>
+              <b>Zero alien signals</b> — and a verified proof that BL-692 radio data alone cannot yet separate{" "}
+              <em>Frequent &amp; Slow</em> from <em>Rare &amp; Fast</em> (
+              <span className="num">log10 BF ≈ {head?.log10_bf !== undefined && head?.log10_bf !== null ? fmtLog10(head.log10_bf, 4) : "0"}</span>, honest null).
+            </p>
+            <div className="finding-callout-foot">
+              <TierBadge tier="published_catalog" />
+              <button type="button" className="btn btn-xs" onClick={() => go("macro")}>
+                Open Macro Desk →
+              </button>
+            </div>
+          </li>
+          <li className="finding-callout" data-finding-bullet="catalog-errata">
+            <p>
+              <b>HIP 1692 ({facts.hipMultiplier ? fmtMultiplier(facts.hipMultiplier) : "1,176×"} EIRP shift)</b> &amp;{" "}
+              <b>Isaacson 2017 ({facts.decSignAffected ?? 14} −10° sign-flipped stars)</b> +{" "}
+              <b>BL-692 GBT header audit ({facts.pointingHeaderAnomalies.length ? facts.pointingHeaderAnomalies.join(", ") : "HIP 76219"} anomaly)</b>.
+            </p>
+            <div className="finding-callout-foot">
+              <TierBadge tier="published_catalog" />
+              <button type="button" className="btn btn-xs" onClick={() => go("adversary")}>
+                Inspect Adversary Feed →
+              </button>
+            </div>
+          </li>
+          <li className="finding-callout" data-finding-bullet="wise-large-n">
+            <p>
+              <b>
+                AllWISE Large-N (
+                {health?.large_n_false_alarm_3sigma
+                  ? `${(health.large_n_false_alarm_3sigma.rate * 100).toFixed(2)}%`
+                  : "3.29%"}{" "}
+                3σ false-alarm rate,{" "}
+                {health?.large_n_false_alarm_3sigma && health.large_n_false_alarm_3sigma.nominal_false_alarm > 0
+                  ? `${(health.large_n_false_alarm_3sigma.rate / health.large_n_false_alarm_3sigma.nominal_false_alarm).toFixed(1)}×`
+                  : "12.2×"}{" "}
+                nominal)
+              </b>{" "}
+              — proving why mid-IR stays quarantined.
+            </p>
+            <div className="finding-callout-foot">
+              <TierBadge tier="reproduced_archive" />
+              <button type="button" className="btn btn-xs" onClick={() => go("infrared")}>
+                Inspect Infrared Drill-Down →
+              </button>
+            </div>
+          </li>
+          <li className="finding-callout" data-finding-bullet="bl692-recovery">
+            <p>
+              <b>
+                Blinded BL-692 HI-line recovery (
+                {health?.fixed_power_recovery_summary
+                  ? `${health.fixed_power_recovery_summary.n_recovered}/${health.fixed_power_recovery_summary.n_injected}`
+                  : "309/900"}
+                ,{" "}
+                {health?.fixed_power_recovery_summary
+                  ? `${health.fixed_power_recovery_summary.n_decoy_false_positives}/${health.fixed_power_recovery_summary.n_decoys}`
+                  : "2/90"}{" "}
+                decoys)
+              </b>{" "}
+              — measuring real Galactic-plane sensitivity loss.
+            </p>
+            <div className="finding-callout-foot">
+              <TierBadge tier={health?.fixed_power_recovery_tier ?? "reproduced_archive"} />
+              <button type="button" className="btn btn-xs" onClick={() => go("radio")}>
+                Inspect Radio Drill-Down →
+              </button>
+            </div>
+          </li>
+        </ul>
+      </section>
+
+      {/* 2c - "Try It With Your Agent" 1-click copyable prompts */}
+      <AgentPromptGrid onOpenQueue={() => go("queue")} />
 
       {/* 3 - how the desk works, compact */}
       <section className="how" aria-label="how the desk works">

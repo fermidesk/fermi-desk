@@ -83,6 +83,16 @@ export interface Health {
   gaia_dr4_mirror_status?: string | null;
   /** v0.4.0b-prep: active recovery tier for fixed_power_eirp (illustrative_calibration while unpinned). */
   fixed_power_recovery_tier?: string;
+  /** v0.4.1: summary counts from the promoted blinded BL-692 HI-line recovery artifact. */
+  fixed_power_recovery_summary?: {
+    n_recovered: number;
+    n_injected: number;
+    n_decoy_false_positives: number;
+    n_decoys: number;
+    n_observed: number;
+    n_targets: number;
+    artifact_sha256: string;
+  } | null;
   receipt_schema_version: number;
   read_only: boolean;
   /** v0.2.3 public-host contract: seeds this server answers (null = any valid seed). */
@@ -1350,6 +1360,93 @@ export interface DecSignAuditDetails {
     telescope_pointing_claim: string;
     records: { target_name: string; catalog_dec_deg: number; raw_isaacson_dec: string; raw_692stars_dec: string }[];
   }[];
+}
+
+/** One row of the archived GBT filterbank pointing-header audit (v0.4.1). */
+export interface Bl692PointingHeaderRow {
+  target_name: string;
+  audit_group: string;
+  catalog_ra_deg: number;
+  catalog_dec_deg: number;
+  true_ra_deg: number;
+  true_dec_deg: number;
+  header_ra_deg: number;
+  header_src_dej_deg: number;
+  sep_from_true_arcsec: number;
+  sep_from_catalog_arcsec: number;
+  source_url: string;
+  header_hemisphere: "north" | "south";
+  is_header_anomaly: boolean;
+  anomaly_reason?: string;
+}
+
+/** `details` of the `bl692_pointing_headers` finding (v0.4.1). */
+export interface Bl692PointingHeadersDetails {
+  artifact_path: string;
+  artifact_sha256: string;
+  artifact_data_tier: string;
+  artifact_code_git_sha: string;
+  n_total_audited: number;
+  isaacson_minus_10: {
+    n_total: number;
+    n_confirmed_south: number;
+    n_anomalies: number;
+    confirmed_south_dec_range_deg: number[];
+    anomalies: Bl692PointingHeaderRow[];
+    rows: Bl692PointingHeaderRow[];
+  };
+  enriquez_minus_00: {
+    n_total: number;
+    n_positive_header_dec: number;
+    n_negative_header_dec: number;
+    rows: Bl692PointingHeaderRow[];
+  };
+  recomputation_problems: string[];
+  note: string;
+}
+
+/** `details` of the `cosmic_table3_integrity` finding (v0.4.1). */
+export interface CosmicTable3Details {
+  claim_path: string;
+  claim_id: string;
+  claim_sha256: string;
+  data_tier: string;
+  survey_reference: string;
+  pointing_group_id: string;
+  ingest_gate_status: string;
+  target_milestone: string;
+  active_surveys_ingesting: string[];
+  flux_eirp_consistency: {
+    target_gaia_dr3_source_id: string;
+    band_a_ghz: number;
+    band_b_ghz: number;
+    flux_limit_band_a_jy: number;
+    flux_limit_band_b_jy: number;
+    printed_eirp_ratio_b_over_a: number;
+    implied_eirp_ratio_b_over_a: number;
+    recomputed_flux_ratio_b_over_a: number;
+    discrepancy_factor: number;
+    equation_reference: string;
+  };
+  ra_header_unit_anomaly: {
+    declared_column_unit: string;
+    valid_hourangle_bounds: [number, number];
+    observed_values_exceed_24: boolean;
+    note: string;
+  };
+  extragalactic_distance_anomaly: {
+    target_name: string;
+    printed_distance_pc: number;
+    max_galactic_disk_distance_pc: number;
+    source_class: string;
+    exceeds_galactic_disk_bound: boolean;
+    note: string;
+  };
+  commensal_ingest_invariants: {
+    required_flags: Record<string, boolean>;
+    invariants: { id: string; description: string }[];
+  };
+  problems: string[];
 }
 
 export interface Adversary {

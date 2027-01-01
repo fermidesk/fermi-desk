@@ -1,5 +1,5 @@
 // Pure helpers for the Adversary view (unit-tested in adversary.test.ts). No I/O, no DOM.
-import type { DecSignAuditDetails, Finding } from "../api";
+import type { Bl692PointingHeadersDetails, CosmicTable3Details, DecSignAuditDetails, Finding } from "../api";
 import { fmtCount } from "./background";
 
 /**
@@ -13,6 +13,32 @@ export function decSignAudit(f: Finding): DecSignAuditDetails | null {
     return null;
   }
   return d as DecSignAuditDetails;
+}
+
+/**
+ * The typed details of the `bl692_pointing_headers` finding (v0.4.1), or null for any other
+ * finding or incomplete payload.
+ */
+export function bl692PointingHeadersAudit(f: Finding): Bl692PointingHeadersDetails | null {
+  if (f.check !== "bl692_pointing_headers") return null;
+  const d = f.details as Partial<Bl692PointingHeadersDetails>;
+  if (!d.isaacson_minus_10 || !d.enriquez_minus_00 || !Array.isArray(d.isaacson_minus_10.rows) || !Array.isArray(d.enriquez_minus_00.rows)) {
+    return null;
+  }
+  return d as Bl692PointingHeadersDetails;
+}
+
+/**
+ * The typed details of the `cosmic_table3_integrity` finding (v0.4.1), or null for any other
+ * finding or incomplete payload.
+ */
+export function cosmicTable3Audit(f: Finding): CosmicTable3Details | null {
+  if (f.check !== "cosmic_table3_integrity") return null;
+  const d = f.details as Partial<CosmicTable3Details>;
+  if (!d.flux_eirp_consistency || !d.ra_header_unit_anomaly || !d.extragalactic_distance_anomaly || !d.commensal_ingest_invariants) {
+    return null;
+  }
+  return d as CosmicTable3Details;
 }
 
 export interface HipRevision {
@@ -53,6 +79,29 @@ export function decSignHeadline(d: DecSignAuditDetails): string {
     `${fmtCount(d.n_affected_targets)} of ${fmtCount(d.n_catalog_targets)} targets are catalogued at Dec ${band(c.flipped_band_deg)} ` +
     `but lie at ${band(c.mirror_band_deg)} (${range}); the catalog has ${fmtCount(c.n_targets_in_mirror_band)} targets in the ` +
     `${band(c.mirror_band_deg)} band and ${fmtCount(c.n_targets_in_flipped_band)} in the ${band(c.flipped_band_deg)} band.`
+  );
+}
+
+/** Plain-English summary of the BL-692 GBT filterbank pointing-header audit. */
+export function pointingHeadersHeadline(d: Bl692PointingHeadersDetails): string {
+  const isa = d.isaacson_minus_10;
+  const enr = d.enriquez_minus_00;
+  return (
+    `${fmtCount(isa.n_confirmed_south)} of ${fmtCount(isa.n_total)} isaacson_minus_10 stars have negative GBT src_dej (~−10°), ` +
+    `confirming southern pointing despite Isaacson's +10° table print error; ${fmtCount(isa.n_anomalies)} archival header anomaly flagged, ` +
+    `and ${fmtCount(enr.n_positive_header_dec)} of ${fmtCount(enr.n_total)} enriquez_minus_00 stars carry positive GBT src_dej headers.`
+  );
+}
+
+/** Plain-English summary of the VLA COSMIC Table 3 integrity claim and ingest gate. */
+export function cosmicTable3Headline(d: CosmicTable3Details): string {
+  const fe = d.flux_eirp_consistency;
+  const ex = d.extragalactic_distance_anomaly;
+  return (
+    `${d.survey_reference}: flux-implied ${fe.band_b_ghz}/${fe.band_a_ghz} GHz ratio ${fe.recomputed_flux_ratio_b_over_a.toFixed(2)} ` +
+    `(${fe.flux_limit_band_b_jy.toFixed(2)}/${fe.flux_limit_band_a_jy.toFixed(2)} Jy) conflicts with printed EIRP ratio ` +
+    `${fe.printed_eirp_ratio_b_over_a.toFixed(3)} (${fe.discrepancy_factor.toFixed(2)}× mismatch); RA ${d.ra_header_unit_anomaly.declared_column_unit} > 24; ` +
+    `${ex.target_name} at ${ex.printed_distance_pc.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} pc.`
   );
 }
 

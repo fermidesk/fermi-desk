@@ -1,7 +1,16 @@
 import { get, type Adversary, type Finding, type Registry } from "../api";
 import { HipWink, ZooPeek, useZooAlien } from "../components/eggs";
 import { Command, ErrorBox, Hash, Loading, Panel, StatusPill, TierBadge, useApi } from "../components/ui";
-import { decSignAudit, decSignHeadline, hipRevision, secondaryNote } from "../lib/adversary";
+import {
+  bl692PointingHeadersAudit,
+  cosmicTable3Audit,
+  cosmicTable3Headline,
+  decSignAudit,
+  decSignHeadline,
+  hipRevision,
+  pointingHeadersHeadline,
+  secondaryNote,
+} from "../lib/adversary";
 import { findZooId } from "../lib/eggs";
 import { fmtCount, fmtDec, gaiaIdOrNone } from "../lib/background";
 
@@ -67,6 +76,128 @@ function DecSignDetail({ finding }: { finding: Finding }) {
   );
 }
 
+/**
+ * v0.4.1: readable body of the `bl692_pointing_headers` finding. Surfacing archival GBT
+ * filterbank `src_dej` header verification (reproduced_archive) with explicit anomaly
+ * callouts kept outside any fold (DESIGN.md Sec. 1.1).
+ */
+export function Bl692PointingHeadersDetail({ finding }: { finding: Finding }) {
+  const d = bl692PointingHeadersAudit(finding);
+  if (!d) return null;
+  const allRows = [...d.isaacson_minus_10.rows, ...d.enriquez_minus_00.rows];
+  return (
+    <div className="finding-detail" data-detail="bl692-pointing-headers">
+      <p className="small">{pointingHeadersHeadline(d)}</p>
+      <p className="small">
+        Recovery artifact <TierBadge tier={d.artifact_data_tier} /> <Hash sha={d.artifact_sha256} n={16} /> ·{" "}
+        <span className="num">{fmtCount(d.n_total_audited)}</span> audited headers
+      </p>
+      {d.isaacson_minus_10.anomalies.length > 0 ? (
+        <div className="audit-block audit-bad" role="note" data-anomaly="pointing-header">
+          {d.isaacson_minus_10.anomalies.map((a) => (
+            <p key={a.target_name} className="small num">
+              <b>Archival header anomaly — {a.target_name}:</b> GBT <code>src_dej</code>{" "}
+              <b>{a.header_src_dej_deg >= 0 ? `+${a.header_src_dej_deg.toFixed(3)}°` : `${a.header_src_dej_deg.toFixed(3)}°`}</b> vs. true Dec{" "}
+              {a.true_dec_deg.toFixed(3)}° (sep from true{" "}
+              <b>{a.sep_from_true_arcsec.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}″</b>).
+            </p>
+          ))}
+        </div>
+      ) : null}
+      {d.enriquez_minus_00.rows.length > 0 ? (
+        <p className="small num">
+          <code>enriquez_minus_00</code> positive GBT <code>src_dej</code> headers ({fmtCount(d.enriquez_minus_00.n_positive_header_dec)}/
+          {fmtCount(d.enriquez_minus_00.n_total)}):{" "}
+          {d.enriquez_minus_00.rows
+            .map((r) => `${r.target_name} (${r.header_src_dej_deg >= 0 ? "+" : ""}${r.header_src_dej_deg.toFixed(3)}°)`)
+            .join(", ")}
+          .
+        </p>
+      ) : null}
+      <details>
+        <summary>inspect all {fmtCount(allRows.length)} audited GBT pointing headers</summary>
+        <div className="scroll-x">
+          <table className="tbl tbl-compact">
+            <thead>
+              <tr>
+                <th>target</th>
+                <th>group</th>
+                <th className="r">catalog Dec</th>
+                <th className="r">true Dec</th>
+                <th className="r">
+                  GBT header src_dej <TierBadge tier={d.artifact_data_tier} />
+                </th>
+                <th className="r">sep from true [″]</th>
+              </tr>
+            </thead>
+            <tbody>
+              {allRows.map((r) => (
+                <tr key={r.target_name} className={r.is_header_anomaly ? "row-flag" : undefined}>
+                  <td>{r.target_name}</td>
+                  <td className="num">{r.audit_group}</td>
+                  <td className="r num">{fmtDec(r.catalog_dec_deg)}</td>
+                  <td className="r num">{fmtDec(r.true_dec_deg)}</td>
+                  <td className="r num">{fmtDec(r.header_src_dej_deg)}</td>
+                  <td className="r num">{r.sep_from_true_arcsec.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  );
+}
+
+/**
+ * v0.4.1: readable body of the `cosmic_table3_integrity` finding. Documents VLA COSMIC
+ * Table 3 boundary anomalies and the commensal multi-beam ingest gate for v0.5.0.
+ */
+export function CosmicTable3Detail({ finding }: { finding: Finding }) {
+  const d = cosmicTable3Audit(finding);
+  if (!d) return null;
+  const fe = d.flux_eirp_consistency;
+  const ex = d.extragalactic_distance_anomaly;
+  return (
+    <div className="finding-detail" data-detail="cosmic-table3">
+      <p className="small">{cosmicTable3Headline(d)}</p>
+      <p className="small">
+        Claim tier <TierBadge tier={d.data_tier} /> · file <Hash sha={d.claim_sha256} n={16} /> ·{" "}
+        <span className="chip chip-attention">
+          <span className="chip-key">gate</span>
+          <span className="chip-val">{d.ingest_gate_status}</span>
+        </span>{" "}
+        · target <span className="num">{d.target_milestone}</span>
+      </p>
+      <ul className="notes">
+        <li className="small num">
+          <b>Flux vs. EIRP mismatch:</b> Gaia DR3 <code>{fe.target_gaia_dr3_source_id}</code> — flux ratio {fe.flux_limit_band_b_jy.toFixed(2)}/
+          {fe.flux_limit_band_a_jy.toFixed(2)} Jy = <b>{fe.recomputed_flux_ratio_b_over_a.toFixed(3)}</b> vs. printed{" "}
+          <b>{fe.printed_eirp_ratio_b_over_a.toFixed(3)}</b> ({fe.discrepancy_factor.toFixed(2)}× discrepancy).
+        </li>
+        <li className="small">
+          <b>RA unit-domain anomaly:</b> header declares <code>{d.ra_header_unit_anomaly.declared_column_unit}</code> [0, 24) while tabulated values exceed 24.
+        </li>
+        <li className="small num">
+          <b>Extragalactic outlier:</b> {ex.target_name} ({ex.source_class}) listed at{" "}
+          <b>{ex.printed_distance_pc.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} pc</b> (&gt;{" "}
+          {ex.max_galactic_disk_distance_pc.toLocaleString("en-US")} pc Galactic disk bound).
+        </li>
+      </ul>
+      <details>
+        <summary>inspect {fmtCount(d.commensal_ingest_invariants.invariants.length)} commensal multi-beam ingest invariants</summary>
+        <ul className="notes">
+          {d.commensal_ingest_invariants.invariants.map((inv) => (
+            <li key={inv.id} className="small">
+              <code>{inv.id}</code>: {inv.description}
+            </li>
+          ))}
+        </ul>
+      </details>
+    </div>
+  );
+}
+
 /** The headline number of the HIP 1692 finding (its multiplier), read from the payload. */
 function HipDetail({ finding }: { finding: Finding }) {
   const r = hipRevision(finding);
@@ -109,6 +240,8 @@ export function AdversaryShelf({ seed }: { seed: number }) {
                 <p>{f.summary}</p>
                 <HipDetail finding={f} />
                 <DecSignDetail finding={f} />
+                <Bl692PointingHeadersDetail finding={f} />
+                <CosmicTable3Detail finding={f} />
                 {f.citations.length ? <p className="muted small">{f.citations.join(" · ")}</p> : null}
                 <Command text={f.repro_command} />
               </article>

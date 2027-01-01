@@ -139,3 +139,13 @@ describe("hip1692_distance_revision finding (v0.2.3b: E4 footnote inputs)", () =
     expect(hipRevision(hip({ canonical_label: "missing", distances: DISTANCES }))).toBeNull();
   });
 });
+
+describe("v0.4.1 adversary helpers (bl692_pointing_headers & cosmic_table3_integrity)", () => {
+  it("recognises each finding strictly by its check name and required shape", async () => {
+    const { bl692PointingHeadersAudit, cosmicTable3Audit } = await import("./adversary");
+    expect(bl692PointingHeadersAudit(finding("catalog_dec_sign_audit", {}))).toBeNull();
+    expect(bl692PointingHeadersAudit(finding("bl692_pointing_headers", {}))).toBeNull();
+    expect(cosmicTable3Audit(finding("bl692_pointing_headers", {}))).toBeNull();
+    expect(cosmicTable3Audit(finding("cosmic_table3_integrity", {}))).toBeNull();
+  });
+});

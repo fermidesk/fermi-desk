@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { ApiError, get, post, type GaiaDr4LinkedEvidence, type LargeNQueueEvidence, type Queue, type ReplayResult, type RunResult, type RunSummary, type Tier0Job } from "../api";
+import { AgentPromptCard } from "../components/AgentPrompts";
 import { evidenceLine, fmtRatio, isGaiaDr4Evidence, parity } from "../lib/gaiaDr4";
+import { PROMPT_FIRST_PR } from "../lib/agentPrompts";
 import { BoedScatter } from "../components/charts/BoedScatter";
 import { ContractStrip, HashCopy, hasTypedSteps } from "../components/contract";
 import { LookbackSweep } from "../components/charts/LookbackSweep";
@@ -375,6 +377,7 @@ export function OnboardingCallout({ estCpuSeconds }: { estCpuSeconds: number }) 
         no API key, no archive query, no cost. The replay is the mission's recovery control, so one pass is a run plus a replay
         {Number.isFinite(minutes) && minutes > 0 ? <span className="num"> (registered estimate 2 × {estCpuSeconds.toFixed(0)} s ≈ {minutes} min)</span> : null}.
       </p>
+      <AgentPromptCard prompt={PROMPT_FIRST_PR} compact />
     </div>
   );
 }

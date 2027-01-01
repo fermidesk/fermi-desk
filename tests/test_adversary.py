@@ -11,9 +11,12 @@ import pytest
 import yaml
 
 from fermi_desk.adversary.checks import (
+    COSMIC_TABLE3_CLAIM,
     DEC_SIGN_FLIP_CLAIM,
     HIP1692_CLAIM,
+    audit_bl692_pointing_headers,
     audit_catalog_dec_sign_flip,
+    audit_cosmic_table3_integrity,
     audit_distance_revision,
     audit_duplicate_pointings,
     audit_hip1692_distance_revision,
@@ -29,7 +32,7 @@ from fermi_desk.inference.engine import (
     expansion_model,
     resolve_parameters,
 )
-from fermi_desk.registry import load_factor_graph
+from fermi_desk.registry import load_factor_graph, run_validation
 
 PAIR = ("frequent_slow_expanders", "rare_fast_expanders")
 
@@ -371,3 +374,196 @@ def test_beam_sharing_pairs_are_structured_receipt_records(graph):
     assert len({p["pair_id"] for p in pairs}) == 16
     assert ("GJ 702A", "GJ 702B") in {(p["a"], p["b"]) for p in pairs}
     assert all(p["separation_over_beam_fwhm"] < 1.0 and p["counted_once_each"] for p in pairs)
+
+
+# ------------------------------------ VLA COSMIC Table 3 integrity claim (v0.4.1)
+def test_cosmic_table3_integrity_audit_and_validation(graph):
+    f = audit_cosmic_table3_integrity(graph)
+    assert (f.check, f.status, f.severity) == ("cosmic_table3_integrity", "finding", "warning")
+    d = f.details
+    assert d["data_tier"] == "published_catalog"
+    assert d["ingest_gate_status"] == "hold_physical_eirp_ingest"
+    assert d["target_milestone"] == "v0.5.0"
+    assert d["active_surveys_ingesting"] == []
+    assert d["problems"] == []
+
+    fe = d["flux_eirp_consistency"]
+    assert fe["target_gaia_dr3_source_id"] == "3073619025268414208"
+    assert isinstance(fe["target_gaia_dr3_source_id"], str)
+    assert fe["recomputed_flux_ratio_b_over_a"] == pytest.approx(193.02 / 74.24, rel=1e-9)
+    assert fe["recomputed_flux_ratio_b_over_a"] == pytest.approx(2.60, abs=0.01)
+    assert fe["printed_eirp_ratio_b_over_a"] == pytest.approx(0.683)
+    assert fe["discrepancy_factor"] == pytest.approx((193.02 / 74.24) / 0.683, rel=1e-6)
+
+    ra = d["ra_header_unit_anomaly"]
+    assert ra["declared_column_unit"] == "hourangle"
+    assert ra["valid_hourangle_bounds"] == (0.0, 24.0) or ra["valid_hourangle_bounds"] == [
+        0.0,
+        24.0,
+    ]
+    assert ra["observed_values_exceed_24"] is True
+
+    extra = d["extragalactic_distance_anomaly"]
+    assert extra["target_name"] == "QSO J0854+2006"
+    assert extra["printed_distance_pc"] == pytest.approx(90090.09)
+    assert extra["exceeds_galactic_disk_bound"] is True
+
+    inv = d["commensal_ingest_invariants"]
+    assert all(inv["required_flags"].values())
+    assert len(inv["invariants"]) == 3
+    json.dumps(d)
+
+    # Also registered and checked in fermi-desk validate.
+    rows = {
+        r.name: r
+        for r in run_validation(graph.root, only={f"adversary_claim:{COSMIC_TABLE3_CLAIM}"})
+    }
+    row = rows[f"adversary_claim:{COSMIC_TABLE3_CLAIM}"]
+    assert row.ok, row.detail
+    assert "published_catalog" in row.detail and "hold_physical_eirp_ingest" in row.detail
+
+
+def _edit_cosmic_claim(root, edit) -> None:
+    path = root / COSMIC_TABLE3_CLAIM
+    doc = yaml.safe_load(path.read_text("utf-8"))
+    edit(doc)
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), "utf-8")
+
+
+@pytest.mark.parametrize(
+    ("label", "edit", "needle"),
+    [
+        (
+            "numeric_gaia_id",
+            lambda d: d["flux_eirp_consistency_anchor"].update(
+                target_gaia_dr3_source_id=3073619025268414208
+            ),
+            "target_gaia_dr3_source_id",
+        ),
+        (
+            "flux_ratio_tampered",
+            lambda d: d["flux_eirp_consistency_anchor"].update(implied_eirp_ratio_b_over_a=1.1),
+            "disagrees with claimed implied ratio",
+        ),
+        (
+            "inconsistency_erased",
+            lambda d: d["flux_eirp_consistency_anchor"].update(printed_eirp_ratio_b_over_a=2.60),
+            "inconsistency not reproduced",
+        ),
+        (
+            "missing_commensal_flag",
+            lambda d: d["commensal_ingest_invariants"].update(
+                require_per_beam_sensitivity_ledger=False
+            ),
+            "missing required flags",
+        ),
+        (
+            "bad_distance_bound",
+            lambda d: d["extragalactic_distance_anomaly"].update(printed_distance_pc=100.0),
+            "does not exceed Galactic disk bound",
+        ),
+    ],
+)
+def test_cosmic_table3_audit_detects_tampered_claim(data_copy, label, edit, needle):
+    _edit_cosmic_claim(data_copy, edit)
+    f = audit_cosmic_table3_integrity(load_factor_graph(data_copy))
+    assert (f.status, f.severity) == ("fail", "critical"), label
+    assert needle in f.summary, (label, f.summary)
+
+
+def test_cosmic_table3_gate_rejects_active_survey_while_held(data_copy):
+    """If a survey declares the held COSMIC pointing group, both validate and adversary fail."""
+    src = data_copy / "data/surveys/bl_enriquez_2017_692.yaml"
+    doc = yaml.safe_load(src.read_text("utf-8"))
+    doc["id"] = "vla_cosmic_premature"
+    doc["pointing_group_id"] = "vla_cosmic_commensal_table3"
+    (src.parent / "vla_cosmic_premature.yaml").write_text(yaml.safe_dump(doc), "utf-8")
+    g = load_factor_graph(data_copy)
+    f = audit_cosmic_table3_integrity(g)
+    assert (f.status, f.severity) == ("fail", "critical")
+    assert "vla_cosmic_premature" in f.summary
+    rows = {
+        r.name: r
+        for r in run_validation(data_copy, only={f"adversary_claim:{COSMIC_TABLE3_CLAIM}"})
+    }
+    assert not rows[f"adversary_claim:{COSMIC_TABLE3_CLAIM}"].ok
+
+
+# --------------------------------- BL-692 GBT pointing-header audit (v0.4.1)
+RECOVERY_ARTIFACT_PATH = "data/calibrations/bl692_fixed_power_recovery.json"
+RECOVERY_ARTIFACT_SHA256 = "60dc302d0afa0a25af24dbf2288e1f2cc5168f3397952aeef4db2e6dd891a0cd"
+
+
+def test_bl692_pointing_headers_audit_confirms_south_and_flags_hip76219(graph):
+    f = audit_bl692_pointing_headers(graph)
+    assert (f.check, f.status, f.severity) == ("bl692_pointing_headers", "finding", "warning")
+    d = f.details
+    assert d["artifact_sha256"] == RECOVERY_ARTIFACT_SHA256
+    assert d["artifact_data_tier"] == "reproduced_archive"
+    assert d["n_total_audited"] == 17
+    assert d["recomputation_problems"] == []
+
+    # 13 of 14 isaacson_minus_10 stars have negative GBT src_dej (~-10 deg) confirming southern pointing.
+    isa = d["isaacson_minus_10"]
+    assert isa["n_total"] == 14
+    assert isa["n_confirmed_south"] == 13
+    assert isa["n_anomalies"] == 1
+    assert isa["confirmed_south_dec_range_deg"][0] < -10.0
+    assert isa["confirmed_south_dec_range_deg"][1] < -9.5
+
+    # HIP 76219 explicitly flagged as an as-measured archival header anomaly.
+    (anom,) = isa["anomalies"]
+    assert anom["target_name"] == "HIP 76219"
+    assert anom["header_src_dej_deg"] == pytest.approx(16.100, abs=1e-3)
+    assert anom["true_dec_deg"] == pytest.approx(-10.065, abs=1e-3)
+    assert anom["sep_from_true_arcsec"] == pytest.approx(100609.3, abs=0.5)
+    assert anom["is_header_anomaly"] is True
+    assert "HIP 76219" in f.summary
+
+    # 3 enriquez_minus_00 stars have positive GBT src_dej headers.
+    enr = d["enriquez_minus_00"]
+    assert enr["n_total"] == 3
+    assert enr["n_positive_header_dec"] == 3
+    assert enr["n_negative_header_dec"] == 0
+    by_name = {r["target_name"]: r for r in enr["rows"]}
+    assert set(by_name) == {"HIP 12530", "HIP 82588", "HIP 99711"}
+    assert by_name["HIP 12530"]["header_src_dej_deg"] == pytest.approx(0.696, abs=1e-3)
+    assert by_name["HIP 82588"]["header_src_dej_deg"] == pytest.approx(0.033, abs=1e-3)
+    assert by_name["HIP 99711"]["header_src_dej_deg"] == pytest.approx(0.866, abs=1e-3)
+    json.dumps(d)
+
+
+def test_bl692_pointing_headers_detects_tampered_artifact_and_separation(data_copy):
+    """Unpinned edit breaks checksum; re-sealed separation tamper fails SkyCoord recomputation."""
+    art_path = data_copy / RECOVERY_ARTIFACT_PATH
+    doc = json.loads(art_path.read_text("utf-8"))
+    # 1. Tamper without updating survey SHA-256 -> fails checksum verification.
+    doc["pointing_header_audit"][0]["sep_from_true_arcsec"] += 50.0
+    art_path.write_text(json.dumps(doc), "utf-8")
+    f_bad_sha = audit_bl692_pointing_headers(load_factor_graph(data_copy))
+    assert (f_bad_sha.status, f_bad_sha.severity) == ("fail", "critical")
+    assert "sha256" in f_bad_sha.summary.lower() or "checksum" in f_bad_sha.summary.lower()
+
+    # 2. Re-seal content_sha256 and re-pin survey SHA-256 -> SkyCoord recomputation catches tamper.
+    from fermi_desk.inference.engine import canonical_sha256
+
+    payload_no_digest = {k: v for k, v in doc.items() if k != "content_sha256"}
+    doc["content_sha256"] = canonical_sha256(payload_no_digest)
+    raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    art_path.write_bytes(raw)
+    new_sha = hashlib.sha256(raw).hexdigest()
+    sv_path = data_copy / "data/surveys/bl_enriquez_2017_692.yaml"
+    sv_text = sv_path.read_text("utf-8").replace(RECOVERY_ARTIFACT_SHA256, new_sha)
+    sv_path.write_text(sv_text, "utf-8")
+    f_bad_sep = audit_bl692_pointing_headers(load_factor_graph(data_copy))
+    assert (f_bad_sep.status, f_bad_sep.severity) == ("fail", "critical")
+    assert "sep_from_true_arcsec mismatch" in f_bad_sep.summary
+
+
+def test_new_v041_checks_are_wired_into_run_adversary(graph):
+    rec = run_adversary(graph, seed=9, pair=PAIR, n_mc=100)
+    by_check = {f["check"]: f for f in rec["results"]["findings"]}
+    assert "bl692_pointing_headers" in by_check
+    assert "cosmic_table3_integrity" in by_check
+    assert by_check["bl692_pointing_headers"]["status"] == "finding"
+    assert by_check["cosmic_table3_integrity"]["status"] == "finding"

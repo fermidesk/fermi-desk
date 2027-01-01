@@ -3728,7 +3728,7 @@ def test_cli_validate_queue_list_show_and_claim(tmp_path):
     done = runner.invoke(cli_app, ["validate", "--root", str(ROOT)])
     flat = " ".join(done.output.split())
     assert done.exit_code == 0, done.output
-    assert "gaia_dr4_overlay_promotion" in flat and "56/56" in flat
+    assert "gaia_dr4_overlay_promotion" in flat and "57/57" in flat
 
     shown = runner.invoke(cli_app, ["queue", "show", JOB, "--root", str(ROOT)])
     flat = " ".join(shown.output.split())

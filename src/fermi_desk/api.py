@@ -386,6 +386,8 @@ class HealthOut(_Out):
     # while unpinned under ideal_radiometer; reproduced_archive once blinded stratified
     # injection-recovery is promoted).
     fixed_power_recovery_tier: str = "illustrative_calibration"
+    # v0.4.1: concise summary of the promoted blinded BL-692 HI-line recovery artifact.
+    fixed_power_recovery_summary: dict | None = None
     receipt_schema_version: int
     read_only: bool
     # v0.2.3 public-host contract: the seeds this server answers (None = any valid seed)
@@ -457,6 +459,11 @@ class RunsOut(_Out):
 
 # ----------------------------------------------------------------- app factory
 ADVERSARY_CITATIONS = {
+    "bl692_pointing_headers": [
+        "Enriquez et al. 2017, ApJ 849, 104 (arXiv:1709.03491; GBT L-band filterbank headers)",
+        "Isaacson et al. 2017, PASP 129, 054501 (Table 1 -10 deg sign-flip erratum)",
+        "data/calibrations/bl692_fixed_power_recovery.json (v0.4.0 reproduced_archive pointing_header_audit)",
+    ],
     "duplicate_pointings": [
         "Enriquez et al. 2017, ApJ 849, 104 (BL 692 pointings)",
         "Wlodarczyk-Sroka, Garrett & Siemion 2020, MNRAS 498, 5720 (GBT L-band FWHM 8.4')",
@@ -474,6 +481,7 @@ ADVERSARY_CLAIM_FILES = {
     "hip1692_distance_revision": "data/adversary_claims/hip_1692.yaml",
     "hephaistos_blend_anchors": "data/adversary_claims/hephaistos_candidates_d_e.yaml",
     "catalog_dec_sign_audit": "data/adversary_claims/isaacson_2017_dec_sign_flip.yaml",
+    "cosmic_table3_integrity": "data/adversary_claims/cosmic_table3.yaml",
 }
 
 
@@ -635,12 +643,23 @@ def create_app(
             )
         )
         out["fixed_power_recovery_tier"] = "illustrative_calibration"
+        out["fixed_power_recovery_summary"] = None
         try:
             fp_rec = load_fixed_power_recovery(radio_survey, root)
         except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
             fp_rec = None  # validation (health.validation_failures) reports the reason
         if fp_rec is not None:
-            out["fixed_power_recovery_tier"] = fp_rec.record.data_tier
+            rec_fp = fp_rec.record
+            out["fixed_power_recovery_tier"] = rec_fp.data_tier
+            out["fixed_power_recovery_summary"] = {
+                "n_recovered": sum(s.n_recovered for s in rec_fp.strata),
+                "n_injected": sum(s.n_injected for s in rec_fp.strata),
+                "n_decoy_false_positives": rec_fp.zero_injection_decoys.n_false_positives,
+                "n_decoys": rec_fp.zero_injection_decoys.n_decoys,
+                "n_observed": sum(1 for t in rec_fp.target_stratum if t != "unobserved"),
+                "n_targets": len(rec_fp.target_stratum),
+                "artifact_sha256": fp_rec.file_sha256,
+            }
         try:  # verified on load: pin, < 5 MB, schema, mirror verification, recomputation
             gaia = gaia_dr4_cached(sha)
         except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
