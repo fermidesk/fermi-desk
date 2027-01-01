@@ -3854,9 +3854,9 @@ def test_api_queue_and_board_serve_the_methods_lane_mission(tmp_path):
     assert mission["artifact_evidence"]["decision"]["outcome"] == "qualified_null"
     assert mission["artifact_evidence"]["mirror_verification"]["status"] == "dual_mirror_verified"
     assert board["counts"]["missions"] == 4 and board["counts"]["jobs"] == 10
-    assert board["counts"]["missions_completed_by_artifact"] == 1
+    assert board["counts"]["missions_completed_by_artifact"] == 2
     assert board["counts"]["missions_completed"] == (
-        board["counts"]["missions_closed_by_ledger"] + 1
+        board["counts"]["missions_closed_by_ledger"] + 2
     )
     assert board["ledger"] == [] or all(r["job_id"] != JOB for r in board["ledger"])
 

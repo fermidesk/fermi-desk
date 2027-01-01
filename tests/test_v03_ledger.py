@@ -507,10 +507,10 @@ def submitted(desk) -> assembly.Submission:
         created_at_utc="2026-11-28T12:00:00Z",
     )
     before = _rebuild(desk)
-    # v0.3.0e: the desk copies the real data tree, whose Gaia DR4 audit is completed by its
-    # pinned overlay; no mission has been closed by the ledger yet.
+    # v0.4.0: the desk copies the real data tree, where both the Gaia DR4 audit and the BL-692
+    # fixed-power recovery audit are completed by pinned artifacts; no mission is ledger-closed yet.
     assert before.board["counts"]["missions_closed_by_ledger"] == 0
-    assert before.board["counts"]["missions_completed"] == 1
+    assert before.board["counts"]["missions_completed"] == 2
     commit_files(desk, dict(bundle.files), "intake: import the contributor record")
     return bundle
 
@@ -570,13 +570,13 @@ def test_rebuild_writes_a_matching_board_and_queue_from_one_snapshot(desk, submi
     assert board["counts"] == {
         # The fast Mission 1, the real Mission 2 spec, the synthetic Tier-1, the Gaia DR4
         # audit (v0.3.0e-prep), and the BL-692 recovery audit (v0.4.0b-prep: 5 missions, 10 jobs).
-        # v0.3.0e: Mission 3 is completed by its pinned overlay, Mission 1 by the ledger.
+        # v0.4.0: Gaia DR4 & BL-692 recovery are completed by pinned artifacts, Mission 1 by ledger.
         "missions": 5,
-        "missions_completed": 2,
+        "missions_completed": 3,
         "missions_closed_by_ledger": 1,
-        "missions_completed_by_artifact": 1,
+        "missions_completed_by_artifact": 2,
         "jobs": 10,
-        "jobs_completed": 4,  # the three artifact-completed Tier-1 jobs and Mission 1
+        "jobs_completed": 5,  # the four artifact-completed Tier-1 jobs and Mission 1
         "ledger_records": 1,
         "ledger_records_active": 1,
     }
@@ -691,8 +691,8 @@ def test_rebuild_reflects_a_verifier_correction_by_reopening_the_job(desk, submi
     assert rows["ver-fix-1"]["referenced_by"] == []
     assert rows["ver-fix-1"]["credit_roles"] == ["Validation"]
     assert rows["ver-fix-1"]["output_sha256"] is None  # an audit note is not a result payload
-    # v0.3.0e: + the Gaia DR4 audit, completed by its pinned overlay (2 -> 3).
-    assert board["counts"]["ledger_records_active"] == 1 and board["counts"]["jobs_completed"] == 3
+    # v0.4.0: + BL-692 fixed-power recovery, completed by its pinned artifact (3 -> 4).
+    assert board["counts"]["ledger_records_active"] == 1 and board["counts"]["jobs_completed"] == 4
     assert board["counts"]["missions_closed_by_ledger"] == 0
 
 

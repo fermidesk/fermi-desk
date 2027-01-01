@@ -140,8 +140,8 @@ def test_no_zenodo_json_no_claude_md_one_concept_doi_and_one_pinned_trust_root()
     # v0.3.3: the minted Zenodo Concept DOI is pinned, exactly once.
     assert citation.lower().count("doi") == 1 and f'doi: "{CITATION_CONCEPT_DOI}"' in citation
     assert CITATION_CONCEPT_DOI == "10.5281/zenodo.25074921"
-    assert 'version: "0.3.3"' in citation
-    assert 'version = "0.3.3"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "0.4.0"' in citation
+    assert 'version = "0.4.0"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
 
 # ================================================================== pure arithmetic
@@ -907,7 +907,7 @@ def test_validate_fails_on_a_missing_citation_a_wrong_doi_or_a_zenodo_json(data_
     extra = text + 'identifiers:\n  - type: doi\n    value: "10.5281/zenodo.0000000"\n'
     (data_copy / "CITATION.cff").write_text(extra, "utf-8")
     assert not citation(data_copy).ok and "further DOI" in citation(data_copy).detail
-    (data_copy / "CITATION.cff").write_text(text.replace('"0.3.3"', '"0.3.4"'), "utf-8")
+    (data_copy / "CITATION.cff").write_text(text.replace('"0.4.0"', '"0.4.1"'), "utf-8")
     assert not citation(data_copy).ok and "package version" in citation(data_copy).detail
     (data_copy / "CITATION.cff").write_text(text.replace("fermidesk/fermi-desk", "x/y"), "utf-8")
     assert not citation(data_copy).ok

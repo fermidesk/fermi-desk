@@ -224,9 +224,10 @@ def test_fixed_power_bounds_against_eirp_min_baseline_50pc_and_788pc(graph, bl_t
 
 
 def test_fixed_power_merged_background_separates_marks_and_preserves_counts(graph):
-    """Merged 119,947-star background yields exact Blueprint counts with zero straddling cells."""
+    """Merged 119,947-star background yields exact ideal Blueprint counts and stays illustrative."""
     want_bg = {"beacon_1e13_w": 199, "beacon_1e15_w": 7782, "beacon_1e17_w": 115000}
     for mid, expected_bg_det in want_bg.items():
+        mark = graph.radio_marks[mid]
         cfg = RunConfig(
             geometry="thin_disk_2d",
             radio_mode="fixed_power_eirp",
@@ -236,27 +237,46 @@ def test_fixed_power_merged_background_separates_marks_and_preserves_counts(grap
             n_mc=200,
             channels=("radio",),
         )
+        # Promoted stratified_injection_recovery (off_axis_recovery_verified=False) still keeps
+        # merged background in illustrative_calibration per v0.4.0b-R2.
         ctx = build_context(graph, cfg)
         out = evaluate_hypothesis(graph.hypotheses["frequent_slow_expanders"], ctx)
         rd = out["radio"]
         assert rd["n_targets"] == 692
         assert rd["background"]["n_stars"] == 119947
         assert rd["n_targets_merged"] == 692 + 119947
-        assert rd["background"]["n_detectable_stars"] == expected_bg_det
-        assert rd["background"]["n_straddling_cells"] == 0
-        # Illustrative until v0.4.0b blinded recovery lands.
+        assert rd["recovery_model"]["kind"] == "stratified_injection_recovery"
         assert "illustrative_calibration" in out["components"]["radio"]["data_tiers"]
-        assert (
-            "unvalidated_fixed_power_recovery" in out["components"]["radio"]["illustrative_inputs"]
-        )
         assert (
             "fixed_power_merged_background_unvalidated"
             in out["components"]["radio"]["illustrative_inputs"]
         )
 
+        # Analytical ideal_radiometer baseline preserves exact Blueprint counts (zero straddling).
+        ctx_ideal = replace(
+            ctx, recovery_model=radio.ideal_radiometer_recovery(mark.signal_class_sha256)
+        )
+        out_ideal = evaluate_hypothesis(graph.hypotheses["frequent_slow_expanders"], ctx_ideal)
+        rd_ideal = out_ideal["radio"]
+        assert rd_ideal["n_targets"] == 692
+        assert rd_ideal["background"]["n_stars"] == 119947
+        assert rd_ideal["n_targets_merged"] == 692 + 119947
+        assert rd_ideal["background"]["n_detectable_stars"] == expected_bg_det
+        assert rd_ideal["background"]["n_straddling_cells"] == 0
+        assert "illustrative_calibration" in out_ideal["components"]["radio"]["data_tiers"]
+        assert (
+            "unvalidated_fixed_power_recovery"
+            in out_ideal["components"]["radio"]["illustrative_inputs"]
+        )
+        assert (
+            "fixed_power_merged_background_unvalidated"
+            in out_ideal["components"]["radio"]["illustrative_inputs"]
+        )
+
 
 def test_straddling_shell_cell_produces_exact_interval(graph):
     """A mark not on a 0.05-dex bin edge must yield lo=0, hi=1 on the straddling cell."""
+    mark = graph.radio_marks["beacon_1e15_w"]
     cfg = RunConfig(
         geometry="thin_disk_2d",
         radio_mode="fixed_power_eirp",
@@ -266,7 +286,10 @@ def test_straddling_shell_cell_produces_exact_interval(graph):
         n_mc=20,
         channels=("radio",),
     )
-    ctx = build_context(graph, cfg)
+    ctx = replace(
+        build_context(graph, cfg),
+        recovery_model=radio.ideal_radiometer_recovery(mark.signal_class_sha256),
+    )
     assert ctx.background is not None and ctx.recovery_model is not None
     # 2e13 W sits at log10 = 13.30103, strictly inside [13.30, 13.35).
     eff, n_straddling = ctx.recovery_model.shell_efficiency(2.0e13 * u.W, ctx.background)
@@ -447,7 +470,7 @@ def test_zero_emission_invariance_under_fixed_power(graph, geometry, mark_id, me
 
 
 def test_zero_detectable_emission_below_all_eirp_min_gives_unit_lr(graph):
-    """A beacon mark fainter than every target's EIRP_min gives LR == 1.0."""
+    """A beacon mark fainter than every target's EIRP_min gives LR == 1.0 under step recovery."""
     faint = graph.radio_marks["beacon_1e13_w"].model_copy(
         update={"id": "beacon_faint", "beacon_eirp_w": 1.0e8}
     )
@@ -460,12 +483,31 @@ def test_zero_detectable_emission_below_all_eirp_min_gives_unit_lr(graph):
         n_mc=50,
         channels=("radio",),
     )
-    ctx = build_context(g2, cfg)
+    ctx = replace(
+        build_context(g2, cfg),
+        recovery_model=radio.ideal_radiometer_recovery(faint.signal_class_sha256),
+    )
     out = evaluate_hypothesis(g2.hypotheses["frequent_slow_expanders"], ctx)
     assert out["radio"]["n_detectable_primaries"] == 0
     assert out["components"]["radio"]["log10_lr_vs_null"] == 0.0
     assert out["radio"]["null_interval"]["distribution_free"]["union_lower"] == 1.0
     assert out["radio"]["null_interval"]["distribution_free"]["frechet_upper"] == 1.0
+
+    # Zero-emission invariance also holds under promoted stratified recovery when all targets are
+    # unobserved (p_detect == 0 -> LR == 1.0).
+    ctx_strat = build_context(g2, cfg)
+    assert ctx_strat.recovery_model is not None
+    unobs_model = replace(
+        ctx_strat.recovery_model,
+        target_stratum=tuple("unobserved" for _ in ctx_strat.recovery_model.target_stratum),
+    )
+    out_unobs = evaluate_hypothesis(
+        g2.hypotheses["frequent_slow_expanders"], replace(ctx_strat, recovery_model=unobs_model)
+    )
+    assert out_unobs["radio"]["n_detectable_primaries"] == 0
+    assert out_unobs["components"]["radio"]["log10_lr_vs_null"] == 0.0
+    assert out_unobs["radio"]["null_interval"]["distribution_free"]["union_lower"] == 1.0
+    assert out_unobs["radio"]["null_interval"]["distribution_free"]["frechet_upper"] == 1.0
 
 
 def test_infrared_zero_over_zero_raises_typed_error_never_nan():
@@ -484,7 +526,7 @@ def test_infrared_zero_over_zero_raises_typed_error_never_nan():
 
 
 def test_dr4_overlay_widens_lower_bound_without_modifying_locked_distances(graph):
-    """Decision 3: at 1e13 W the legacy star moved to 337 pc in DR4 widens l_j to 0."""
+    """Decision 3: DR4 distance shifts widen l_j without modifying locked point distances."""
     cfg = RunConfig(
         geometry="thin_disk_2d",
         radio_mode="fixed_power_eirp",
@@ -500,8 +542,8 @@ def test_dr4_overlay_widens_lower_bound_without_modifying_locked_distances(graph
     out_with = evaluate_hypothesis(hyp, ctx_with_dr4)
     out_without = evaluate_hypothesis(hyp, ctx_no_dr4)
 
-    # Exactly one star (18.0 -> 337.0 pc in DR4) crosses the 68.8 pc horizon at 1e13 W.
-    assert out_with["radio"]["null_interval"]["n_dr4_interval_widened"] == 1
+    # Under promoted 5-bin stratified recovery, 8 stars cross a bin edge at 1e13 W under DR4.
+    assert out_with["radio"]["null_interval"]["n_dr4_interval_widened"] == 8
     assert out_without["radio"]["null_interval"]["n_dr4_interval_widened"] == 0
     # Locked point value and upper sum_u are unchanged; model_conditional upper is >= point.
     assert out_with["radio"]["p_zero_exact_mc"] == out_without["radio"]["p_zero_exact_mc"]
@@ -514,9 +556,19 @@ def test_dr4_overlay_widens_lower_bound_without_modifying_locked_distances(graph
         >= out_with["radio"]["p_zero_exact_mc"]
     )
 
+    # Under ideal_radiometer, exactly one star (18.0 -> 337.0 pc in DR4) crosses 68.8 pc at 1e13 W.
+    mark = graph.radio_marks["beacon_1e13_w"]
+    out_ideal_with = evaluate_hypothesis(
+        hyp,
+        replace(
+            ctx_with_dr4, recovery_model=radio.ideal_radiometer_recovery(mark.signal_class_sha256)
+        ),
+    )
+    assert out_ideal_with["radio"]["null_interval"]["n_dr4_interval_widened"] == 1
+
 
 def test_fixed_power_tier_gating_replay_marginalization_and_cli(graph, tmp_path):
-    """Fixed-power ideal_radiometer stays out of verified headline, replays identically, and runs via CLI."""
+    """Promoted fixed-power enters verified headline; ideal_radiometer stays out; replay & CLI work."""
     cfg = RunConfig(
         geometry="thin_disk_2d",
         radio_mode="fixed_power_eirp",
@@ -532,11 +584,11 @@ def test_fixed_power_tier_gating_replay_marginalization_and_cli(graph, tmp_path)
     assert results_digest(rec_a) == results_digest(rec_b)
     assert len(rec_a["evidence_claims"]) == 3  # radio, infrared, solar_system
 
-    # Tier gating: ideal_radiometer keeps radio out of verified_channels_only headline.
+    # Tier gating: promoted reproduced_archive recovery admits primaries-only radio to verified headline.
     hl = rec_a["results"]["headline"]
     assert hl["headline"]["policy"] == HEADLINE_VERIFIED
-    assert "radio" in hl["headline"]["excluded_illustrative_channels"]
-    assert hl["headline"]["terms"] == ["earth_unreached"]
+    assert "radio" not in hl["headline"]["excluded_illustrative_channels"]
+    assert hl["headline"]["terms"] == ["earth_unreached", "radio"]
     assert "radio_null_bf_interval" in hl
     assert set(NULL_MODELS) == {
         "earth_unreached",
@@ -545,6 +597,19 @@ def test_fixed_power_tier_gating_replay_marginalization_and_cli(graph, tmp_path)
         "radio+solar_system",
         "infrared",
     }
+
+    # Explicit ideal_radiometer override stays out of verified_channels_only headline.
+    mark = graph.radio_marks["beacon_1e15_w"]
+    ctx_id = replace(
+        build_context(graph, cfg),
+        recovery_model=radio.ideal_radiometer_recovery(mark.signal_class_sha256),
+    )
+    out_fs_id = evaluate_hypothesis(graph.hypotheses["frequent_slow_expanders"], ctx_id)
+    assert "illustrative_calibration" in out_fs_id["components"]["radio"]["data_tiers"]
+    assert (
+        "unvalidated_fixed_power_recovery"
+        in out_fs_id["components"]["radio"]["illustrative_inputs"]
+    )
 
     # Lookback marginalization carries radio_mark, recovery_model, and null_interval.
     cfg_m = RunConfig(
@@ -563,7 +628,8 @@ def test_fixed_power_tier_gating_replay_marginalization_and_cli(graph, tmp_path)
         graph.hypotheses["frequent_slow_expanders"], ctx_m, grid
     )
     assert marg["radio"]["radio_mark"]["id"] == "beacon_1e15_w"
-    assert marg["radio"]["recovery_model"]["kind"] == "ideal_radiometer"
+    assert marg["radio"]["recovery_model"]["kind"] == "stratified_injection_recovery"
+    assert marg["radio"]["recovery_model"]["data_tier"] == "reproduced_archive"
     assert "null_interval" in marg["radio"]
 
     # CLI `--radio-mark all` emits 3 separate receipts (one per mark, never combined).

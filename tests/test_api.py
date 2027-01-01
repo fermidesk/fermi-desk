@@ -87,7 +87,7 @@ def test_health_reports_provenance(client):
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
     assert h["receipt_schema_version"] == 6 and h["git_sha"]
-    assert h["version"] == "0.3.3"  # v0.2.0-R6: one version string everywhere
+    assert h["version"] == "0.4.0"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
     # v0.2.3a: the promoted large-N campaign at the frozen Gate #1 floor, read from the file.
@@ -846,7 +846,7 @@ def test_version_is_synchronised_across_pyproject_package_and_api(client, env):
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     declared = pyproject["project"]["version"]
-    assert declared == "0.3.3"
+    assert declared == "0.4.0"
     assert fermi_desk.__version__ == declared
     assert installed_version("fermi-desk") == declared, "stale install: run `uv sync`"
     assert client.app.version == declared
@@ -1873,12 +1873,12 @@ def test_read_only_server_serves_no_interactive_api_docs(client, ro_env):
     assert client.get("/docs").status_code == 200 and client.get("/redoc").status_code == 200
 
 
-# ========================================== v0.4.0b-prep fixed_power_eirp API tests
+# ========================================== v0.4.0 fixed_power_eirp API tests
 def test_health_and_registry_expose_fixed_power_marks_and_recovery_tier(client):
     h = _ok(client, "/api/health")
-    assert h["fixed_power_recovery_tier"] == "illustrative_calibration"
+    assert h["fixed_power_recovery_tier"] == "reproduced_archive"
     assert h["receipt_schema_version"] == 6
-    assert h["version"] == "0.3.3"
+    assert h["version"] == "0.4.0"
 
     reg = _ok(client, "/api/registry")
     marks = {m["id"]: m for m in reg["radio_marks"]}
@@ -1924,8 +1924,9 @@ def test_compare_fixed_power_eirp_single_mark_validation_and_cache_isolation(cli
         == 422
     )
 
-    # Independent single-mark runs: separate cache keys, distinct results_sha256, exact counts.
-    expected_det = {"beacon_1e13_w": 691, "beacon_1e15_w": 691, "beacon_1e17_w": 692}
+    # Independent single-mark runs: separate cache keys, distinct results_sha256, exact counts
+    # over the 649 observed primaries under the promoted reproduced_archive recovery artifact.
+    expected_det = {"beacon_1e13_w": 648, "beacon_1e15_w": 649, "beacon_1e17_w": 649}
     seen_shas = set()
     for mid, want_det in expected_det.items():
         body = {"radio_mode": "fixed_power_eirp", "radio_mark_id": mid, "channels": ["radio"]}
@@ -1937,10 +1938,11 @@ def test_compare_fixed_power_eirp_single_mark_validation_and_cache_isolation(cli
         seen_shas.add(rec["results_sha256"])
         fs_radio = rec["results"]["hypotheses"]["frequent_slow_expanders"]["radio"]
         assert fs_radio["n_detectable_primaries"] == want_det
-        assert fs_radio["recovery_model"]["kind"] == "ideal_radiometer"
-        assert fs_radio["recovery_model"]["data_tier"] == "illustrative_calibration"
+        assert fs_radio["recovery_model"]["kind"] == "stratified_injection_recovery"
+        assert fs_radio["recovery_model"]["data_tier"] == "reproduced_archive"
         assert "distribution_free" in fs_radio["null_interval"]
         assert "radio_null_bf_interval" in rec["results"]["headline"]
+        assert "radio" in rec["results"]["headline"]["headline"]["terms"]
         # Second identical request hits cache without polluting other marks.
         r2 = _post(client, body)
         assert r2["cached"] is True
