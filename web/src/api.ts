@@ -93,6 +93,13 @@ export interface Health {
     n_targets: number;
     artifact_sha256: string;
   } | null;
+  /** v0.5.0b: promoted Parkes UWL pathfinder sensitivity ledger & COSMIC Phase-0 gate status. */
+  parkes_uwl_survey_id?: string | null;
+  parkes_uwl_catalog_sha256?: string | null;
+  parkes_uwl_ledger_sha256?: string | null;
+  parkes_uwl_data_tier?: string | null;
+  parkes_uwl_n_targets?: number | null;
+  cosmic_ingest_gate_status?: string | null;
   receipt_schema_version: number;
   read_only: boolean;
   /** v0.2.3 public-host contract: seeds this server answers (null = any valid seed). */
@@ -152,6 +159,8 @@ export interface Registry {
     n_targets: number;
     /** v0.2.1: set on a declared pointing extension (e.g. the Gaia DR3 background field). */
     parent_pointing_survey_id?: string | null;
+    /** v0.5.0: opt-in surveys (e.g. Parkes UWL) stay out of default single-survey runs. */
+    opt_in_only?: boolean;
   }[];
   /** v0.4.0b-prep: hypothesis-owned narrowband beacon marks for fixed_power_eirp. */
   radio_marks?: RadioSignalMarkMeta[];
@@ -169,6 +178,8 @@ export interface CompareRequest {
   radio_mode: RadioMode;
   /** v0.4.0b-prep (ruling v0.4.0b-R4): single mark id, required iff radio_mode === "fixed_power_eirp". */
   radio_mark_id?: string | null;
+  /** v0.5.0b (ruling v0.5.0-R2): opt-in multi-survey radio selection; omitted on default BL-692 runs. */
+  radio_survey_ids?: string[] | null;
   condition_on_earth_unreached: boolean;
   channels: Channel[];
   include_illustrative: boolean;
@@ -556,11 +567,52 @@ export interface HeadlineBlock {
   };
 }
 
+/** v0.5.0: cross-survey star union and one-latent-beacon merge provenance (ruling v0.5.0-R2). */
+export interface MultiSurveyMergeProvenance {
+  survey_ids: string[];
+  pointing_group_ids: string[];
+  n_raw_observations_by_survey: Record<string, number>;
+  n_raw_observations_total: number;
+  n_unique_physical_stars: number;
+  n_cross_survey_overlaps: number;
+  n_multi_epoch_collapses: number;
+  n_shared_session_collapses: number;
+  n_dedup_gaia_id: number;
+  n_dedup_angular_fallback: number;
+  n_quarantined_extragalactic: number;
+  angular_fallback_arcsec: number;
+}
+
+export interface MultiSurveyRadioSummary {
+  survey_ids: string[];
+  pointing_group_ids: string[];
+  one_latent_beacon_rule: string;
+  merge_provenance: MultiSurveyMergeProvenance;
+  per_survey_tiers: Record<string, string[]>;
+  effective_radio_tier: string;
+  unverified_recovery_survey_ids: string[];
+  sensitivity_ledger_sha256s: Record<string, string>;
+  recovery_models_by_survey: Record<
+    string,
+    {
+      kind: string;
+      data_tier: string;
+      source_sha256: string | null;
+      signal_class_sha256: string | null;
+      verified_eligible: boolean;
+      off_axis_recovery_verified: boolean;
+      merged_verified_eligible: boolean;
+    }
+  >;
+}
+
 export interface CompareResponse {
   cached: boolean;
   headline_policy: string;
   headline_log10_bf: number | null;
   headline_exclusion_notes: ExclusionNote[];
+  /** v0.5.0b: present when multi-survey or non-default radio selection is active. */
+  multi_survey_radio?: MultiSurveyRadioSummary | null;
   receipt: {
     git_sha: string;
     rng_seed: number;
@@ -586,6 +638,8 @@ export interface CompareResponse {
       headline: HeadlineBlock;
       /** 15-point illustrative IR calibration bracket (present when the IR channel is active). */
       ir_calibration_sweep?: IrCalibrationSweep | null;
+      /** v0.5.0: multi-survey radio provenance (emitted only when non-default/multi-survey active). */
+      multi_survey_radio?: MultiSurveyRadioSummary | null;
     };
   };
 }
@@ -610,6 +664,101 @@ export interface BeamPair {
   dist_a_pc: number;
   dist_b_pc: number;
   counted_once_each: boolean;
+}
+
+export interface RegisteredRadioSurvey {
+  survey_id: string;
+  name: string;
+  data_tier: string;
+  opt_in_only: boolean;
+  pointing_group_id: string;
+  frequency_ghz: [number, number] | null;
+  catalog_path: string | null;
+  catalog_sha256: string | null;
+  n_targets: number;
+  sensitivity_ledger_path: string | null;
+  sensitivity_ledger_sha256: string | null;
+  fixed_power_recovery_tier: string;
+  fixed_power_verified_eligible: boolean;
+  citations: string[];
+  ledger_summary?: {
+    file_sha256: string;
+    content_sha256: string;
+    data_tier: string;
+    code_git_sha: string | null;
+    n_beams: number;
+    n_target_beam_links: number;
+    n_unique_physical_stars: number;
+    n_multi_epoch_collapses: number;
+    n_shared_session_collapses: number;
+    n_quarantined_extragalactic: number;
+  };
+  table1_counts?: {
+    n_table1_exoplanets: number;
+    n_table1_sessions: number;
+    n_table1_host_stars: number;
+    n_excluded_corrupt_targets: number;
+    n_analyzed_planet_epoch_rows: number;
+    n_analyzed_sessions: number;
+    n_analyzed_host_stars: number;
+  };
+  excluded_corrupt_targets?: {
+    host_target_name: string;
+    planet_label: string;
+    reason: string;
+  }[];
+  bl692_overlap?: {
+    n_gaia_dr3_id_overlaps: number;
+    n_angular_overlaps_within_5arcsec: number;
+    nearest_bl692_star: {
+      parkes_target_name: string;
+      bl692_target_name: string;
+      separation_arcsec: number;
+    } | null;
+  };
+  physics_integrity?: {
+    passed: boolean;
+    n_unique_physical_stars: number;
+    n_multi_epoch_collapses: number;
+    n_shared_session_collapses: number;
+    n_quarantined_extragalactic: number;
+    n_pol_ratio_checks: {
+      star_key: string;
+      target_name: string;
+      beam_npol1: string;
+      beam_npol2: string;
+      computed_ratio_npol1_over_npol2: number;
+      printed_ratio_npol1_over_npol2: number | null;
+      expected_sqrt2: number;
+      passed: boolean;
+    }[];
+  };
+}
+
+export interface ParkesUwlPathfinder extends RegisteredRadioSurvey {
+  fixed_power_tier_note: string;
+}
+
+export interface CosmicPhase0Gate {
+  claim_id: string;
+  pointing_group_id: string;
+  ingest_gate_status: string;
+  data_tier: string;
+  claim_sha256: string;
+  survey_reference: string;
+  citations: string[];
+  flux_eirp_anchor: {
+    gaia_dr3_source_id: string;
+    printed_eirp_ratio_50_over_25: number;
+    flux_implied_ratio_50_over_25: number;
+    ratio_mismatch_tolerance: number;
+  };
+  extragalactic_anomaly: {
+    target_name: string;
+    printed_distance_pc: number;
+    max_galactic_disk_distance_pc: number;
+  };
+  invariants: Record<string, boolean>;
 }
 
 export interface RadioDrill {
@@ -637,6 +786,10 @@ export interface RadioDrill {
   beam_sharing_interpretation: string;
   /** v0.2.1b: promoted Gaia DR3 background-field extension. */
   background_field: BackgroundFieldBlock;
+  /** v0.5.0b: registered radio surveys, Parkes UWL pathfinder, and COSMIC Phase-0 gate. */
+  registered_radio_surveys?: RegisteredRadioSurvey[];
+  parkes_uwl_pathfinder?: ParkesUwlPathfinder | null;
+  cosmic_phase0_gate?: CosmicPhase0Gate | null;
 }
 
 /** One suspected unmatched primary (ruling v0.2.1-R3: listed, never removed). */

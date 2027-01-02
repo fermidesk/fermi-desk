@@ -5,8 +5,10 @@ import {
   type BackgroundFieldBlock,
   type BeamPair,
   type CompareResponse,
+  type CosmicPhase0Gate,
   type GaiaDr4Block,
   type GaiaDr4Summary,
+  type ParkesUwlPathfinder,
   type PointingCentreAudit,
   type RadioDrill,
   type Registry,
@@ -38,6 +40,7 @@ import {
 } from "../lib/background";
 import { decadeTicks, fmtMultiplier, fmtNum, isCleanGitSha } from "../lib/format";
 import { diagnosticRows, keyStats, magnitudeLine, parity, shiftRows, shiftTitle, verdict, type TableRow } from "../lib/gaiaDr4";
+import { cosmicGateRows, parkesPathfinderRows } from "../lib/multiSurvey";
 
 const SOURCE_TIER: Record<string, string> = {
   gaia_dr3_parallax: "reproduced_archive",
@@ -163,6 +166,10 @@ export function RadioDrilldown() {
               <Scatter targets={data.targets} fmin={data.f_min_w_m2} />
             </Panel>
             <FixedPowerRadioBenchmark />
+            <ParkesPathfinderPanel
+              parkes={data.parkes_uwl_pathfinder ?? null}
+              cosmic={data.cosmic_phase0_gate ?? null}
+            />
             <TargetTable targets={data.targets} spot={a.target_name} />
           </>
         ) : null}
@@ -175,6 +182,91 @@ export function RadioDrilldown() {
         ) : null}
       </TabPanel>
     </div>
+  );
+}
+
+/** Compact v0.5.0 Multi-Survey Pathfinder panel: Parkes UWL (Barrett et al. 2025) + COSMIC Phase-0 gate. */
+function ParkesPathfinderPanel({
+  parkes,
+  cosmic,
+}: {
+  parkes: ParkesUwlPathfinder | null;
+  cosmic: CosmicPhase0Gate | null;
+}) {
+  if (!parkes && !cosmic) return null;
+  return (
+    <Panel
+      title="Multi-Survey Pathfinder: Parkes UWL (Barrett et al. 2025)"
+      aside={
+        parkes ? (
+          <>
+            <TierBadge tier={parkes.data_tier} />{" "}
+            <span className="muted small">
+              ledger <Hash sha={parkes.sensitivity_ledger_sha256} /> · catalog <Hash sha={parkes.catalog_sha256} />
+            </span>
+          </>
+        ) : null
+      }
+    >
+      {parkes ? (
+        <>
+          <p className="small muted">
+            Opt-in southern exoplanet-eclipse catalog (<code>{parkes.survey_id}</code>, pointing group{" "}
+            <code>{parkes.pointing_group_id}</code>,{" "}
+            {parkes.frequency_ghz ? `${parkes.frequency_ghz[0].toFixed(3)}–${parkes.frequency_ghz[1].toFixed(3)} GHz` : "UWL band"}).{" "}
+            <code>bl_enriquez_2017_692</code> remains the default single-survey baseline.
+          </p>
+          <ScrollTable className="tbl tbl-compact">
+            <thead>
+              <tr>
+                <th>pathfinder check</th>
+                <th>measured value</th>
+                <th>provenance detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              {parkesPathfinderRows(parkes).map((row) => (
+                <tr key={row.label}>
+                  <td>{row.label}</td>
+                  <td className="num">{row.value}</td>
+                  <td className="small muted">{row.note ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </ScrollTable>
+          <p className="small">
+            <TierBadge tier="illustrative_calibration" label="fixed_power_eirp" />{" "}
+            {parkes.fixed_power_tier_note}
+          </p>
+        </>
+      ) : null}
+      {cosmic ? (
+        <div className="subpanel" data-section="cosmic-phase0-gate">
+          <p className="eyebrow">
+            COSMIC Phase-0 Unlock Contract · <span className="pill pill-finding">{cosmic.ingest_gate_status}</span> ·{" "}
+            claim <Hash sha={cosmic.claim_sha256} />
+          </p>
+          <ScrollTable className="tbl tbl-compact">
+            <thead>
+              <tr>
+                <th>commensal gate</th>
+                <th>status / anchor</th>
+                <th>requirement</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cosmicGateRows(cosmic).map((row) => (
+                <tr key={row.label}>
+                  <td>{row.label}</td>
+                  <td className="num">{row.value}</td>
+                  <td className="small muted">{row.note ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </ScrollTable>
+        </div>
+      ) : null}
+    </Panel>
   );
 }
 

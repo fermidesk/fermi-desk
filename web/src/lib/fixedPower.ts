@@ -146,12 +146,16 @@ export function comparePayloadForMark(
   geo: Partial<CompareRequest>,
   markId: string,
 ): CompareRequest {
-  return {
+  const payload: CompareRequest = {
     ...config,
     ...geo,
     radio_mode: "fixed_power_eirp",
     radio_mark_id: markId,
   };
+  if (!payload.radio_survey_ids || payload.radio_survey_ids.length === 0) {
+    delete payload.radio_survey_ids;
+  }
+  return payload;
 }
 
 /** Build the standard `/api/compare` payload for non-fixed-power modes (omits radio_mark_id). */
@@ -161,6 +165,9 @@ export function comparePayloadStandard(
 ): Omit<CompareRequest, "radio_mark_id"> {
   const { radio_mark_id: _omitted, ...rest } = { ...config, ...geo };
   void _omitted;
+  if (!rest.radio_survey_ids || rest.radio_survey_ids.length === 0) {
+    delete rest.radio_survey_ids;
+  }
   return rest;
 }
 
@@ -183,8 +190,12 @@ export function extractMarkCardData(markId: string, resp: CompareResponse): Fixe
   const ni = numRadio?.null_interval;
   const bf = hl.radio_null_bf_interval;
   const radioNote = (hl.headline.headline_exclusion_notes ?? []).find((n) => n.channel === "radio");
+  const ms = resp.multi_survey_radio ?? res.multi_survey_radio ?? null;
+  const weakestLinkIllustrative = ms?.effective_radio_tier === "illustrative_calibration";
 
-  const recoveryTier = rec?.data_tier ?? "illustrative_calibration";
+  const recoveryTier = weakestLinkIllustrative
+    ? "illustrative_calibration"
+    : (rec?.data_tier ?? "illustrative_calibration");
   const radioHeldOut = radioNote ? radioNote.held_out_of_reported_headline : !hl.headline.terms.includes("radio");
 
   return {
@@ -195,10 +206,10 @@ export function extractMarkCardData(markId: string, resp: CompareResponse): Fixe
     intrinsicDriftHzS: mark?.intrinsic_drift_hz_s ?? null,
     signalClassSha256: mark?.signal_class_sha256 ?? null,
     nDetectablePrimaries: numRadio?.n_detectable_primaries ?? null,
-    nTargets: numRadio?.n_targets ?? 692,
+    nTargets: ms?.merge_provenance.n_unique_physical_stars ?? numRadio?.n_targets ?? 692,
     recoveryKind: rec?.kind ?? "ideal_radiometer",
     recoveryTier,
-    verifiedEligible: Boolean(rec?.verified_eligible),
+    verifiedEligible: weakestLinkIllustrative ? false : Boolean(rec?.verified_eligible),
     offAxisRecoveryVerified: Boolean(rec?.off_axis_recovery_verified),
     mergedVerifiedEligible: Boolean(rec?.merged_verified_eligible),
     nDr4IntervalWidened: ni?.n_dr4_interval_widened ?? null,

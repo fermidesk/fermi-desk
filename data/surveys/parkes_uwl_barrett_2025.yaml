@@ -1,0 +1,34 @@
+id: parkes_uwl_barrett_2025
+name: Parkes Murriyang UWL Exoplanet-Eclipse Search (Barrett et al. 2025)
+channel: radio
+pointing_group_id: parkes_uwl_barrett_2025_eclipse
+data_tier: published_catalog
+n_targets: 22
+observed_detections: 0
+frequency_ghz:
+- 0.704
+- 4.032
+catalog_path: data/catalogs/parkes_uwl_barrett_2025_targets.csv
+catalog_sha256: 00bebcd3b1cda40e4b719eaf6dfc1452cd2a5c51f22e080879ad82c6522cf247
+catalog_provenance_path: data/catalogs/parkes_uwl_barrett_2025_targets.provenance.json
+sensitivity_ledger_path: data/catalogs/parkes_uwl_barrett_2025_ledger.json
+sensitivity_ledger_sha256: aa498c0d8a6a75fcf45e6923811222ae72fa6dd00f851a82ff020b28e01ede58
+domain_quarantine_max_pc: 30000.0
+opt_in_only: true
+radio_sensitivity:
+  data_tier: published_catalog
+  sefd_jy: 33.0
+  snr_threshold: 10.0
+  channel_bandwidth_hz: 2.0
+  integration_time_s: 300.0
+  n_pol: 2
+  beam_fwhm_arcmin: 14.4
+  drift_rate_range_hz_s:
+  - -4.0
+  - 4.0
+  citation: "Barrett et al. 2025, arXiv:2506.13459 (CC BY 4.0) \u2014 Parkes Murriyang\
+    \ UWL exoplanet-eclipse narrowband technosignature search (27 exoplanets / 25\
+    \ sessions; 22 analyzed host stars across 24 sessions excluding corrupt TIC 251852984)"
+citations:
+- Barrett et al. 2025, arXiv:2506.13459 (Parkes UWL exoplanet-eclipse search)
+- Hobbs et al. 2020, PASA 37, e012 (Parkes UWL receiver)

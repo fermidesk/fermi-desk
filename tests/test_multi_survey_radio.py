@@ -1255,3 +1255,121 @@ def test_parkes_uwl_fetcher_dry_run_and_promote_from_offline(tmp_path, capsys):
         )
         == 1
     )
+
+
+# =============================================== 8. Promoted Parkes UWL (v0.5.0b) integrity
+def test_promoted_parkes_uwl_barrett_2025_artifacts_and_physics_integrity():
+    """Verify the promoted Barrett et al. (2025) Parkes UWL artifacts strictly offline."""
+    from fermi_desk.registry import load_factor_graph, run_validation, sha256_file
+
+    graph = load_factor_graph(ROOT)
+    assert "parkes_uwl_barrett_2025" in graph.surveys
+    pk = graph.surveys["parkes_uwl_barrett_2025"]
+    bl = graph.surveys["bl_enriquez_2017_692"]
+
+    assert pk.opt_in_only is True
+    assert pk.data_tier == "published_catalog"
+    assert pk.fixed_power_recovery_path is None
+    assert pk.pointing_group_id == "parkes_uwl_barrett_2025_eclipse"
+    assert pk.pointing_group_id != bl.pointing_group_id
+
+    cat_sha = "00bebcd3b1cda40e4b719eaf6dfc1452cd2a5c51f22e080879ad82c6522cf247"
+    led_sha = "aa498c0d8a6a75fcf45e6923811222ae72fa6dd00f851a82ff020b28e01ede58"
+    assert pk.catalog_sha256 == cat_sha
+    assert pk.sensitivity_ledger_sha256 == led_sha
+    assert sha256_file(ROOT / pk.catalog_path) == cat_sha
+    assert sha256_file(ROOT / pk.sensitivity_ledger_path) == led_sha
+
+    targets = load_targets(pk, ROOT)
+    assert len(targets) == 22
+    assert targets.n_quarantined_extragalactic == 0
+    assert targets.gaia_dr3_source_id is not None
+    assert all(
+        isinstance(gid, str) and gid.isdigit() for gid in targets.gaia_dr3_source_id.tolist()
+    )
+    dists_pc = targets.distance.to_value(u.pc)
+    assert (dists_pc > 0.0).all() and (dists_pc <= 30_000.0).all()
+
+    loaded_led = load_sensitivity_ledger(pk, ROOT)
+    assert loaded_led is not None
+    assert loaded_led.file_sha256 == led_sha
+    assert loaded_led.n_bytes < SENSITIVITY_LEDGER_MAX_BYTES
+    assert len(loaded_led.record.rows) == 24
+    assert len(loaded_led.record.target_beam_links) == 28
+
+    prov_path = ROOT / "data/catalogs/parkes_uwl_barrett_2025_targets.provenance.json"
+    prov = json.loads(prov_path.read_text("utf-8"))
+    assert prov["table1_counts"]["n_table1_exoplanets"] == 27
+    assert prov["table1_counts"]["n_table1_sessions"] == 25
+    assert prov["table1_counts"]["n_analyzed_host_stars"] == 22
+    assert prov["table1_counts"]["n_analyzed_sessions"] == 24
+    assert prov["bl692_overlap"]["n_gaia_dr3_id_overlaps"] == 0
+    assert prov["bl692_overlap"]["n_angular_overlaps_within_5arcsec"] == 0
+    pi = prov["physics_integrity"]
+    assert pi["passed"] is True
+    assert pi["n_shared_session_collapses"] == 4
+    assert pi["n_multi_epoch_collapses"] == 2
+    npol_checks = pi["n_pol_ratio_checks"]
+    assert len(npol_checks) == 1 and npol_checks[0]["passed"] is True
+    assert npol_checks[0]["computed_ratio_npol1_over_npol2"] == pytest.approx(
+        math.sqrt(2.0), rel=1e-12
+    )
+    assert npol_checks[0]["printed_ratio_npol1_over_npol2"] == pytest.approx(
+        1.34e12 / 9.46e11, rel=1e-3
+    )
+
+    # Deduplicating BL-692 + Parkes UWL yields 692 + 22 = 714 unique physical stars.
+    bl_targets = load_targets(bl, ROOT)
+    bl_ledger = radio.beam_ledger_from_survey(bl, bl_targets)
+    union = radio.deduplicate_multi_survey_targets([bl_ledger, loaded_led.beam_ledger])
+    merge_prov = union.provenance
+    assert len(union.stars) == 714
+    assert merge_prov.n_unique_physical_stars == 714
+    assert merge_prov.n_cross_survey_overlaps == 0
+    assert merge_prov.n_multi_epoch_collapses == 2
+    assert merge_prov.n_shared_session_collapses == 4
+    assert merge_prov.n_quarantined_extragalactic == 0
+
+    # Validation checks for Parkes UWL all pass.
+    rows = {r.name: r for r in run_validation(ROOT)}
+    assert len(rows) == 62
+    for check_name in (
+        "survey:parkes_uwl_barrett_2025",
+        "checksum:data/catalogs/parkes_uwl_barrett_2025_targets.csv",
+        "catalog_schema:parkes_uwl_barrett_2025",
+        "provenance:parkes_uwl_barrett_2025",
+        "sensitivity_ledger:data/catalogs/parkes_uwl_barrett_2025_ledger.json",
+    ):
+        assert rows[check_name].ok, rows[check_name].detail
+
+
+def test_promoted_parkes_uwl_tamper_fails_validation(data_copy):
+    """Tampering with the pinned Parkes UWL ledger or catalog fails fermi-desk validate closed."""
+    from fermi_desk.registry import run_validation
+
+    led_path = data_copy / "data/catalogs/parkes_uwl_barrett_2025_ledger.json"
+    orig_led = led_path.read_text("utf-8")
+    # 1. Tamper a byte in the sensitivity ledger -> SHA-256 check fails closed.
+    led_path.write_text(orig_led.replace("33.0", "33.1", 1), "utf-8")
+    rows = {
+        r.name: r
+        for r in run_validation(
+            data_copy,
+            only={"sensitivity_ledger:data/catalogs/parkes_uwl_barrett_2025_ledger.json"},
+        )
+    }
+    assert not rows["sensitivity_ledger:data/catalogs/parkes_uwl_barrett_2025_ledger.json"].ok
+    led_path.write_text(orig_led, "utf-8")
+
+    # 2. Tamper the catalog CSV -> checksum check fails closed.
+    cat_path = data_copy / "data/catalogs/parkes_uwl_barrett_2025_targets.csv"
+    orig_cat = cat_path.read_text("utf-8")
+    cat_path.write_text(orig_cat + "\n", "utf-8")
+    cat_rows = {
+        r.name: r
+        for r in run_validation(
+            data_copy,
+            only={"checksum:data/catalogs/parkes_uwl_barrett_2025_targets.csv"},
+        )
+    }
+    assert not cat_rows["checksum:data/catalogs/parkes_uwl_barrett_2025_targets.csv"].ok

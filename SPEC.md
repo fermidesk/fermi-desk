@@ -1413,14 +1413,14 @@ in Part B.
   frozen Stage B tolerance is 4 mag). `/api/compare`, `/api/infrared/drilldown` and
   `/api/radio/drilldown` payloads are unchanged.
 
-### 4.7 `v0.5.0` Multi-Survey Radio, Per-Beam Sensitivity Ledger & Commensal Unlock Contract (`v0.5.0a`; proposed for planning ratification)
+### 4.7 `v0.5.0` Multi-Survey Radio, Per-Beam Sensitivity Ledger & Commensal Unlock Contract (`v0.5.0a` – `v0.5.0b`; ratified at the `v0.5.0` release)
 Implements the shared multi-survey radio core specified in
 `docs/V0_5_MULTI_SURVEY_RADIO_BLUEPRINT.md` and `docs/PLANNING_LEDGER.md` §6 while preserving
 `bl_enriquez_2017_692` as the default primary radio survey and keeping every canonical `v0.4.2`
 `results_sha256` digest byte-identical. Rulings `v0.5.0-R1` through `v0.5.0-R4` below are
-**proposed for planning ratification** until `v0.5.0` release closeout.
+**ratified** at the `v0.5.0` release (2027-01-01).
 
-- **`v0.5.0-R1` (Per-Beam Sensitivity Ledger — proposed for planning ratification).**
+- **`v0.5.0-R1` (Per-Beam Sensitivity Ledger — ratified in `v0.5.0`).**
   Multi-beam, multi-epoch, and multi-polarization radio surveys pin a strict, SHA-256-sealed
   `SensitivityLedgerFile` (`< 5 MB`, `content_sha256`, `extra="forbid"`, `astropy.units`
   validation via `parse_unit`) containing `BeamSensitivityRow` records (`beam_id`,
@@ -1432,8 +1432,9 @@ Implements the shared multi-survey radio core specified in
   `distance_pc`, and `domain_status`). Single-beam surveys (`bl_enriquez_2017_692`) wrap
   losslessly via `models/radio.py:beam_ledger_from_survey` without altering the default
   single-survey code path.
-- **`v0.5.0-R2` (Cross-Survey Star Union & One-Latent-Beacon Rule — proposed for planning ratification).**
-  Multi-survey radio runs (`RunConfig.radio_survey_ids` / CLI `--radio-surveys`) deduplicate
+- **`v0.5.0-R2` (Cross-Survey Star Union & One-Latent-Beacon Rule — ratified in `v0.5.0`).**
+  Multi-survey radio runs (`RunConfig.radio_survey_ids` / CLI `--radio-surveys` / API
+  `POST /api/compare` `radio_survey_ids`) deduplicate
   physical stars across distinct `pointing_group_id`s by canonical decimal-string
   `gaia_dr3_source_id` / `gaia_dr4_source_id` (falling back to `< 3 arcsec` angular
   separation only when a Gaia ID is absent, never collapsing distinct physical stars or
@@ -1444,7 +1445,7 @@ Implements the shared multi-survey radio core specified in
   interval composition `[lo, point, hi]` under `fixed_power_eirp` (`null_interval_bounds`).
   Distinct observations of the same star never multiply independent `(1 - p_radio * eps)`
   factors. Zero-Emission Invariance (`p_radio == 0 => LR == 1.0`) holds identically.
-- **`v0.5.0-R3` (Extragalactic Distance Quarantine — proposed for planning ratification).**
+- **`v0.5.0-R3` (Extragalactic Distance Quarantine — ratified in `v0.5.0`).**
   Every radio target and beam-ledger link carries explicit Galactic-domain validation
   (`domain_quarantine` / `domain_status`: `"galactic_stellar" | "extragalactic_quarantined"`).
   Sources with non-positive distances (`d <= 0 pc`), distances exceeding the survey's Galactic
@@ -1452,7 +1453,7 @@ Implements the shared multi-survey radio core specified in
   extragalactic `source_class` values (`QSO`, `quasar`, `extragalactic_quasar`, `AGN`,
   `galaxy`, etc.) fail closed when declared Galactic and are quarantined before reaching
   expansion or radio likelihood kernels.
-- **`v0.5.0-R4` (COSMIC Phase-0 Unlock Contract & Multi-Survey Tiering — proposed for planning ratification).**
+- **`v0.5.0-R4` (COSMIC Phase-0 Unlock Contract & Multi-Survey Tiering — ratified in `v0.5.0`).**
   `hold_physical_eirp_ingest` in `data/adversary_claims/cosmic_table3.yaml` fails closed until
   the upstream hold is lifted and a candidate commensal survey passes all three mechanical
   checks in `registry.check_commensal_ingest_unlock`: (1) beam/star deduplication with
@@ -1463,10 +1464,31 @@ Implements the shared multi-survey radio core specified in
   signal-class-matched `reproduced_archive` recovery artifact (including Parkes UWL), the
   combined radio term enters strictly as `illustrative_calibration` and is held out of
   `verified_channels_only` headlines with a structured `headline_exclusion_note` (`v0.2.3-R7`).
-- **Receipt Schema `v7`:** `RECEIPT_SCHEMA_VERSION = 7`. `results_sha256` continues to hash
-  `receipt["results"]` only, and multi-survey keys (`results.multi_survey_radio`) are emitted
-  exclusively when multi-survey or non-default radio selection is requested, preserving all
-  11 canonical `v0.4.2` digests byte-for-byte.
+- **Promoted Pathfinder (`parkes_uwl_barrett_2025`, `v0.5.0b`, `published_catalog`):**
+  Barrett et al. (2025, `arXiv:2506.13459`, CC BY 4.0) Parkes UWL eclipse search (`704–4032 MHz`,
+  `SEFD = 33.0 Jy`, `B = 2.0 Hz`, `S/N_min = 10`, `tau_obs = 300 s`, drift `[-4.0, 4.0] Hz/s`),
+  ingested from clean commit `e0bf58ea6879a4073da6f647e81986a2635cf74f` (`scripts/fetch_parkes_uwl_barrett_2025.py`)
+  and pinned as opt-in (`opt_in_only: true`) at `data/surveys/parkes_uwl_barrett_2025.yaml`,
+  `data/catalogs/parkes_uwl_barrett_2025_targets.csv` (SHA-256 `00bebcd3b1cda40e4b719eaf6dfc1452cd2a5c51f22e080879ad82c6522cf247`),
+  and `data/catalogs/parkes_uwl_barrett_2025_ledger.json` (SHA-256 `aa498c0d8a6a75fcf45e6923811222ae72fa6dd00f851a82ff020b28e01ede58`):
+  `27` Table 1 eclipsing exoplanets across `25` observing sessions and `23` host stars, with
+  `TIC 251852984` (`TIC 323.01`, footnote `b`, corrupt data files) excluded fail-closed as in
+  Barrett et al. §4.1.2, yielding **`22` analyzed physical host stars across `24` beams (`28`
+  planet-epoch links)**, `4` shared-session multi-planet collapses (`HD 108236 b/c/d/e` + `TOI
+  836.01/.02`), `2` multi-epoch collapses (`TIC 370133522` single/dual-pol $\sqrt{2}$ check
+  `1.34e12 / 9.46e11 = 1.4165` vs. `1.4142`; `TIC 80166433`), `22/22` ESA Gaia DR3 string IDs,
+  `0` extragalactic rows, and `0` star overlap with `bl_enriquez_2017_692` (`714` unique
+  physical stars combined). Enters `flat_probability` as `published_catalog` (verified) and
+  `fixed_power_eirp` strictly as `illustrative_calibration` (held out of `verified_channels_only`).
+- **Receipt Schema `v7` & Surfaces:** `RECEIPT_SCHEMA_VERSION = 7`. `results_sha256` continues
+  to hash `receipt["results"]` only, and multi-survey keys (`results.multi_survey_radio`) are
+  emitted exclusively when multi-survey or non-default radio selection is requested, preserving
+  all canonical `v0.4.2` digests byte-for-byte. `POST /api/compare` normalizes `radio_survey_ids`
+  into the single-flight cache key (mapping `["bl_enriquez_2017_692"]` identically to `None`),
+  `GET /api/radio/drilldown` surfaces registered radio surveys, the Parkes UWL pathfinder summary,
+  and the COSMIC Phase-0 gate status, and `GET /api/health` exposes the pinned Parkes UWL ledger
+  digest and COSMIC gate status.
+
 
 ---
 

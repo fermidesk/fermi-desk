@@ -1,21 +1,21 @@
 # v0.5.0 Blueprint: Multi-Survey Radio Core, Per-Beam Sensitivity Ledger, Parkes UWL Pathfinder & COSMIC Phase-0 Unlock Contract
 
-- **Status:** Architectural design record and `v0.5.0a` offline specification. Rulings `v0.5.0-R1` through `v0.5.0-R4` below are recorded in `SPEC.md` §4.7 as **proposed for planning ratification** until `v0.5.0` release closeout.
-- **Baseline:** Clean `v0.4.2` (`2d26584`), Receipt Schema `v6` → `v7`, package version held at `0.4.2` during `v0.5.0a` (`0.4.2` → `0.5.0` bump, live Barrett et al. 2025 Parkes UWL fetch, and API/UI wiring ship in `v0.5.0b`).
+- **Status:** **Implemented and ratified in `v0.5.0`** (2027-01-01). Rulings `v0.5.0-R1` through `v0.5.0-R4` below are ratified in `SPEC.md` §4.7.
+- **Baseline:** Built over clean `v0.4.2` (`2d26584`) via `v0.5.0a` (`ade7119`, Receipt Schema `v6` → `v7`, offline core) and `v0.5.0b` (live Barrett et al. 2025 Parkes UWL ingest from clean commit `e0bf58ea6879a4073da6f647e81986a2635cf74f`, API/UI wiring, and `0.4.2` → `0.5.0` release sync).
 - **Source Lineage:** Grounded in `docs/PLANNING_LEDGER.md` §6 (the 4 locked `v0.5.0` scoping decisions), `docs/V0_4_FIXED_POWER_BLUEPRINT.md` §5.2 (shared per-beam sensitivity ledger abstraction), and `data/adversary_claims/cosmic_table3.yaml` (the 3 commensal multi-beam invariants gating VLA COSMIC physical EIRP ingestion).
 
 ---
 
 ## 1. Locked `v0.5.0` Scoping Decisions
 
-1. **Option B Scope:** Ship the shared per-beam sensitivity ledger, cross-survey star union, extragalactic distance quarantine, and COSMIC Phase-0 unlock contract (`v0.5.0a` offline core), followed by the live Barrett et al. (2025, `arXiv:2506.13459`) Parkes UWL eclipse catalog ingest (`27` targets / `25` sessions) and API/UI wiring (`v0.5.0b`). `data/adversary_claims/cosmic_table3.yaml` (`hold_physical_eirp_ingest`) remains active until upstream Table 3 anomalies are reconciled.
-2. **Default Survey Preserved & Zero Canonical Drift:** `bl_enriquez_2017_692` remains the default primary radio survey. All existing default `fermi-desk compare` and `fermi-desk ir-drilldown` runs stay on the single-survey code path and reproduce all 11 canonical `results_sha256` digests byte-for-byte against `v0.4.2` (`2d26584`). Multi-survey radio keys enter `results` only when multi-survey or non-default radio survey selection is explicitly requested.
+1. **Option B Scope:** Ship the shared per-beam sensitivity ledger, cross-survey star union, extragalactic distance quarantine, and COSMIC Phase-0 unlock contract (`v0.5.0a` offline core), followed by the live Barrett et al. (2025, `arXiv:2506.13459`) Parkes UWL eclipse catalog ingest (`27` Table 1 planets / `25` sessions → `22` analyzed physical host stars across `24` beams after excluding corrupt `TIC 251852984` per §4.1.2) and API/UI wiring (`v0.5.0b`). `data/adversary_claims/cosmic_table3.yaml` (`hold_physical_eirp_ingest`) remains active until upstream Table 3 anomalies are reconciled.
+2. **Default Survey Preserved & Zero Canonical Drift:** `bl_enriquez_2017_692` remains the default primary radio survey. All existing default `fermi-desk compare` and `fermi-desk ir-drilldown` runs stay on the single-survey code path and reproduce all canonical `results_sha256` digests byte-for-byte against `v0.4.2` (`2d26584` / `ade7119`). Multi-survey radio keys enter `results` only when multi-survey or non-default radio survey selection is explicitly requested.
 3. **Receipt Schema `v7`:** Advance `RECEIPT_SCHEMA_VERSION` from `6` to `7` to carry multi-survey selection and per-beam sensitivity-ledger metadata beside `results` without disturbing `v1`–`v6` receipts or canonical `results_sha256` digests (`results_sha256` hashes `receipt["results"]` only).
 4. **Parkes UWL Tier & Mode Policy:** Under `fixed_power_eirp`, any survey lacking a blinded, signal-class-matched `reproduced_archive` injection-recovery artifact (including Parkes UWL) runs strictly as `illustrative_calibration` and is held out of `verified_channels_only` headlines per `v0.2.3-R7` / `v0.4.0b-R1`.
 
 ---
 
-## 2. Proposed Rulings (`v0.5.0-R1` through `v0.5.0-R4`)
+## 2. Ratified Rulings (`v0.5.0-R1` through `v0.5.0-R4`)
 
 ### `v0.5.0-R1` — Per-Beam Sensitivity Ledger
 Replace the single-scalar radiometer assumption for multi-beam, multi-epoch, and multi-polarization radio surveys with a strict, SHA-256-pinned JSON artifact (`SensitivityLedgerFile`, strictly `< 5 MB`, sealed with `content_sha256`, `extra="forbid"`):
@@ -61,9 +61,9 @@ Every radio target catalog row and sensitivity-ledger link is subject to Galacti
 
 ---
 
-## 3. Release Split (`v0.5.0a` vs. `v0.5.0b`)
+## 3. Release Split (`v0.5.0a` & `v0.5.0b` — Both Implemented)
 
 | Phase | Scope | Network | Version |
 |---|---|---|---|
-| **`v0.5.0a` (this branch: `v0.5.0a-core`)** | Blueprint + `SPEC.md` §4.7; `BeamSensitivityRow` / `SensitivityLedgerFile` / `Survey` extensions / `RECEIPT_SCHEMA_VERSION = 7`; `load_sensitivity_ledger` & `check_commensal_ingest_unlock`; `models/radio.py` `BeamLedger`, `combine_star_efficiencies`, `deduplicate_multi_survey_targets`; `engine.py` `radio_survey_ids` & CLI `--radio-surveys`; offline `scripts/fetch_parkes_uwl_barrett_2025.py`; full offline test suite & canonical zero-drift audit | **100% Offline** | `0.4.2` |
-| **`v0.5.0b` (live fetch + API/UI + release)** | Execute `scripts/fetch_parkes_uwl_barrett_2025.py --fetch` from clean `v0.5.0a` `code_git_sha` and `--promote-from`; pin Parkes UWL catalog, ledger, and opt-in survey YAML; wire `api.py` and `web/` (under `DESIGN.md`); ratify `SPEC.md` §4.7 and sync version `0.4.2` → `0.5.0` | Live ARI/ESA TAP & arXiv fetch | `0.5.0` |
+| **`v0.5.0a` (`ade7119`, `v0.5.0a-core`)** | Blueprint + `SPEC.md` §4.7; `BeamSensitivityRow` / `SensitivityLedgerFile` / `Survey` extensions / `RECEIPT_SCHEMA_VERSION = 7`; `load_sensitivity_ledger` & `check_commensal_ingest_unlock`; `models/radio.py` `BeamLedger`, `combine_star_efficiencies`, `deduplicate_multi_survey_targets`; `engine.py` `radio_survey_ids` & CLI `--radio-surveys`; offline `scripts/fetch_parkes_uwl_barrett_2025.py`; full offline test suite & canonical zero-drift audit | **100% Offline** | `0.4.2` |
+| **`v0.5.0b` (`v0.5.0-release`)** | Clean-SHA live fetch (`e0bf58e`) and promotion of Barrett et al. (2025, `arXiv:2506.13459`) Parkes UWL catalog (`00bebcd3…`), sensitivity ledger (`aa498c0d…`), and opt-in survey YAML (`parkes_uwl_barrett_2025.yaml`); `api.py` and `web/` wiring (`DESIGN.md`); `SPEC.md` §4.7 ratification; coordinated `0.4.2` → `0.5.0` release sync | Live arXiv & ESA Gaia DR3 TAP fetch | `0.5.0` |

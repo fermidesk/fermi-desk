@@ -39,8 +39,10 @@ export function Overview({ health, go }: { health: Health | null; go: (v: View) 
   const queue = useApi(() => get<Queue>("/api/queue"), []);
   const reg = useApi(() => get<Registry>("/api/registry"), []);
 
-  // The primary radio survey, not a declared pointing extension of it (v0.2.1b).
-  const radioSurvey = reg.data?.surveys.find((s) => s.channel === "radio" && !s.parent_pointing_survey_id);
+  // The default primary radio survey (pointing extensions and opt-in surveys excluded).
+  const radioSurvey = reg.data?.surveys.find(
+    (s) => s.channel === "radio" && !s.parent_pointing_survey_id && !s.opt_in_only,
+  );
   // Live provenance straight from /api/health (read from the verified calibration file).
   const nControls = health?.n_controls ?? null;
   const facts = adversaryFacts(adv.data);

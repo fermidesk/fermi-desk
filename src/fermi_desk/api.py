@@ -67,6 +67,7 @@ from pydantic import (
 
 from fermi_desk import __version__
 from fermi_desk.errors import (
+    DoubleCountingError,
     FermiDeskError,
     QueueStateError,
     QueueUnavailableError,
@@ -89,12 +90,15 @@ from fermi_desk.queue import runners
 from fermi_desk.queue.store import JOB_DEFINITIONS, JobDefinition, JobStore
 from fermi_desk.registry import (
     FactorGraph,
+    load_cosmic_table3_claim,
     load_factor_graph,
     load_fits_gate2,
     load_fixed_power_recovery,
     load_large_n,
+    load_sensitivity_ledger,
     load_sigma_sys_calibration,
     load_unwise_gate,
+    resolve_pointing_groups,
     run_validation,
 )
 from fermi_desk.schemas import (
@@ -296,6 +300,10 @@ class CompareRequest(BaseModel):
     # v0.2.1. "keep_first" is refused with an explicit MergePolicyError (HTTP 422), never
     # aliased; the default leaves declared pointing extensions out of the run.
     pointing_merge_policy: PointingMergePolicy = REJECT_DUPLICATE_POINTING_GROUP
+    # v0.5.0b (ruling v0.5.0-R2): opt-in multi-survey radio selection. None keeps the exact
+    # legacy single-survey bl_enriquez_2017_692 path; single-item ["bl_enriquez_2017_692"]
+    # canonicalizes identically in the cache key.
+    radio_survey_ids: list[str] | None = None
 
     @field_validator("pointing_merge_policy", mode="before")
     @classmethod
@@ -308,6 +316,16 @@ class CompareRequest(BaseModel):
         if len(set(v)) != len(v):
             raise ValueError("channels must be unique")
         return sorted(v, key=CHANNELS.index)
+
+    @field_validator("radio_survey_ids")
+    @classmethod
+    def _clean_radio_surveys(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        cleaned = [s.strip() for s in v if isinstance(s, str) and s.strip()]
+        if not cleaned or len(cleaned) != len(v):
+            raise ValueError("radio_survey_ids must be a non-empty list of non-blank survey IDs")
+        return sorted(dict.fromkeys(cleaned))
 
     @model_validator(mode="after")
     def _check_radio_mark(self) -> CompareRequest:
@@ -388,6 +406,13 @@ class HealthOut(_Out):
     fixed_power_recovery_tier: str = "illustrative_calibration"
     # v0.4.1: concise summary of the promoted blinded BL-692 HI-line recovery artifact.
     fixed_power_recovery_summary: dict | None = None
+    # v0.5.0b: promoted Parkes UWL pathfinder sensitivity ledger & COSMIC Phase-0 gate status.
+    parkes_uwl_survey_id: str | None = None
+    parkes_uwl_catalog_sha256: str | None = None
+    parkes_uwl_ledger_sha256: str | None = None
+    parkes_uwl_data_tier: str | None = None
+    parkes_uwl_n_targets: int | None = None
+    cosmic_ingest_gate_status: str | None = None
     receipt_schema_version: int
     read_only: bool
     # v0.2.3 public-host contract: the seeds this server answers (None = any valid seed)
@@ -410,6 +435,7 @@ class CompareOut(_Out):
     headline_policy: str
     headline_log10_bf: float | None
     headline_exclusion_notes: list[dict]
+    multi_survey_radio: dict | None = None
     receipt: dict
 
 
@@ -538,7 +564,9 @@ def create_app(
     jobs = tuple(seed_jobs) if seed_jobs is not None else JOB_DEFINITIONS
     ir_survey = next(s for s in graph.surveys.values() if s.channel == "infrared")
     radio_survey = next(
-        s for s in graph.surveys.values() if s.channel == "radio" and not s.is_pointing_extension
+        s
+        for s in graph.surveys.values()
+        if s.channel == "radio" and not s.is_pointing_extension and not s.opt_in_only
     )
 
     app = FastAPI(
@@ -640,10 +668,43 @@ def create_app(
                 "gaia_dr4_overlay_data_tier",
                 "gaia_dr4_decision",
                 "gaia_dr4_mirror_status",
+                "parkes_uwl_survey_id",
+                "parkes_uwl_catalog_sha256",
+                "parkes_uwl_ledger_sha256",
+                "parkes_uwl_data_tier",
+                "parkes_uwl_n_targets",
+                "cosmic_ingest_gate_status",
             )
         )
         out["fixed_power_recovery_tier"] = "illustrative_calibration"
         out["fixed_power_recovery_summary"] = None
+        parkes_sv = next(
+            (
+                s
+                for s in graph.surveys.values()
+                if s.channel == "radio" and s.opt_in_only and s.sensitivity_ledger_path is not None
+            ),
+            None,
+        )
+        if parkes_sv is not None:
+            try:
+                loaded_led = load_sensitivity_ledger(parkes_sv, root)
+            except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
+                loaded_led = None
+            if loaded_led is not None:
+                out.update(
+                    parkes_uwl_survey_id=parkes_sv.id,
+                    parkes_uwl_catalog_sha256=parkes_sv.catalog_sha256,
+                    parkes_uwl_ledger_sha256=loaded_led.file_sha256,
+                    parkes_uwl_data_tier=parkes_sv.data_tier,
+                    parkes_uwl_n_targets=parkes_sv.n_targets,
+                )
+        try:
+            cosmic_claim = load_cosmic_table3_claim(root)
+        except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
+            cosmic_claim = None
+        if cosmic_claim is not None:
+            out["cosmic_ingest_gate_status"] = cosmic_claim.record.ingest_gate_status
         try:
             fp_rec = load_fixed_power_recovery(radio_survey, root)
         except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
@@ -752,7 +813,9 @@ def create_app(
 
         ``disk_profile`` is applied to ``finite_disk_3d`` only, so it is reset for every
         other geometry; ``radio_mark_id`` is included only when ``radio_mode ==
-        "fixed_power_eirp"`` (leaving earlier cache keys untouched); ``channels`` are
+        "fixed_power_eirp"`` (leaving earlier cache keys untouched); ``radio_survey_ids``
+        is sorted/deduplicated and omitted when ``None`` or equal to ``[radio_survey.id]``
+        so default single-survey requests share one cache entry; ``channels`` are
         already in canonical order (request validator).
         """
         doc = req.model_dump()
@@ -760,6 +823,11 @@ def create_app(
             doc["disk_profile"] = "uniform"
         if req.radio_mode != "fixed_power_eirp":
             doc.pop("radio_mark_id", None)
+        surveys_sel = doc.get("radio_survey_ids")
+        if surveys_sel is None or list(surveys_sel) == [radio_survey.id]:
+            doc.pop("radio_survey_ids", None)
+        else:
+            doc["radio_survey_ids"] = sorted(dict.fromkeys(surveys_sel))
         return json.dumps(doc, sort_keys=True, separators=(",", ":"))
 
     def compare_compute(key: str) -> dict:
@@ -768,6 +836,9 @@ def create_app(
             geometry=req.geometry_mode,
             radio_mode=req.radio_mode,
             radio_mark_id=req.radio_mark_id,
+            radio_survey_ids=(
+                tuple(req.radio_survey_ids) if req.radio_survey_ids is not None else None
+            ),
             seed=req.seed,
             channels=tuple(req.channels),
             condition_on_earth_unreached=req.condition_on_earth_unreached,
@@ -980,6 +1051,105 @@ def create_app(
         targets["eirp_min_w"] = eirp.to_value(u.W)
         hip = audit_hip1692_distance_revision(graph, PAIR, seed=42, n_mc=adversary_n_mc)
         dup = audit_duplicate_pointings(graph)
+        registered_radio_surveys: list[dict[str, Any]] = []
+        parkes_uwl_pathfinder: dict[str, Any] | None = None
+        radio_list = sorted(
+            (
+                s
+                for s in graph.surveys.values()
+                if s.channel == "radio" and not s.is_pointing_extension
+            ),
+            key=lambda s: (s.opt_in_only, s.id),
+        )
+        for sv in radio_list:
+            fp_rec = load_fixed_power_recovery(sv, root)
+            fp_tier = fp_rec.record.data_tier if fp_rec is not None else "illustrative_calibration"
+            entry: dict[str, Any] = {
+                "survey_id": sv.id,
+                "name": sv.name,
+                "data_tier": sv.data_tier,
+                "opt_in_only": bool(sv.opt_in_only),
+                "pointing_group_id": sv.pointing_group_id,
+                "frequency_ghz": list(sv.frequency_ghz) if sv.frequency_ghz else None,
+                "catalog_path": sv.catalog_path,
+                "catalog_sha256": sv.catalog_sha256,
+                "n_targets": sv.n_targets,
+                "sensitivity_ledger_path": sv.sensitivity_ledger_path,
+                "sensitivity_ledger_sha256": sv.sensitivity_ledger_sha256,
+                "fixed_power_recovery_tier": fp_tier,
+                "fixed_power_verified_eligible": bool(
+                    fp_rec is not None and fp_rec.record.data_tier == "reproduced_archive"
+                ),
+                "citations": list(sv.citations),
+            }
+            if sv.sensitivity_ledger_path is not None:
+                loaded_led = load_sensitivity_ledger(sv, root)
+                if loaded_led is not None:
+                    union = radio.deduplicate_multi_survey_targets(
+                        [loaded_led.beam_ledger],
+                        domain_quarantine_max_pc=sv.domain_quarantine_max_pc,
+                    )
+                    prov_u = union.provenance
+                    entry["ledger_summary"] = {
+                        "file_sha256": loaded_led.file_sha256,
+                        "content_sha256": loaded_led.record.content_sha256,
+                        "data_tier": loaded_led.record.data_tier,
+                        "code_git_sha": loaded_led.record.code_git_sha,
+                        "n_beams": len(loaded_led.record.rows),
+                        "n_target_beam_links": len(loaded_led.record.target_beam_links),
+                        "n_unique_physical_stars": prov_u.n_unique_physical_stars,
+                        "n_multi_epoch_collapses": prov_u.n_multi_epoch_collapses,
+                        "n_shared_session_collapses": prov_u.n_shared_session_collapses,
+                        "n_quarantined_extragalactic": prov_u.n_quarantined_extragalactic,
+                    }
+            if sv.catalog_provenance_path is not None:
+                prov_path = root / sv.catalog_provenance_path
+                if prov_path.is_file():
+                    prov_doc = json.loads(prov_path.read_text(encoding="utf-8"))
+                    if "table1_counts" in prov_doc:
+                        entry["table1_counts"] = prov_doc["table1_counts"]
+                    if "excluded_corrupt_targets" in prov_doc:
+                        entry["excluded_corrupt_targets"] = prov_doc["excluded_corrupt_targets"]
+                    if "bl692_overlap" in prov_doc:
+                        entry["bl692_overlap"] = prov_doc["bl692_overlap"]
+                    if "physics_integrity" in prov_doc:
+                        entry["physics_integrity"] = prov_doc["physics_integrity"]
+            registered_radio_surveys.append(entry)
+            if (
+                sv.opt_in_only
+                and sv.sensitivity_ledger_path is not None
+                and parkes_uwl_pathfinder is None
+            ):
+                parkes_uwl_pathfinder = {
+                    **entry,
+                    "fixed_power_tier_note": (
+                        "Parkes UWL enters flat_probability as published_catalog, and enters "
+                        "fixed_power_eirp strictly as illustrative_calibration (held out of "
+                        "verified_channels_only headlines per v0.5.0-R4 / v0.2.3-R7 until a "
+                        "blinded Parkes cadence injection-recovery artifact is promoted)."
+                    ),
+                }
+
+        cosmic_phase0_gate: dict[str, Any] | None = None
+        try:
+            cosmic_claim = load_cosmic_table3_claim(root)
+        except (FermiDeskError, FileNotFoundError, KeyError, ValueError):
+            cosmic_claim = None
+        if cosmic_claim is not None:
+            cr = cosmic_claim.record
+            cosmic_phase0_gate = {
+                "claim_id": cr.id,
+                "pointing_group_id": cr.pointing_group_id,
+                "ingest_gate_status": cr.ingest_gate_status,
+                "data_tier": cr.data_tier,
+                "claim_sha256": cosmic_claim.sha256,
+                "survey_reference": cr.survey_reference,
+                "citations": list(cr.citations),
+                "flux_eirp_anchor": cr.flux_eirp_consistency_anchor.model_dump(),
+                "extragalactic_anomaly": cr.extragalactic_distance_anomaly.model_dump(),
+                "invariants": cr.commensal_ingest_invariants.model_dump(),
+            }
+
         return json_safe(
             {
                 "survey_id": radio_survey.id,
@@ -996,6 +1166,9 @@ def create_app(
                 "beam_sharing_pairs": dup.details["beam_sharing_pairs"],
                 "beam_sharing_interpretation": dup.details["interpretation"],
                 "background_field": background_cached(sha),
+                "registered_radio_surveys": registered_radio_surveys,
+                "parkes_uwl_pathfinder": parkes_uwl_pathfinder,
+                "cosmic_phase0_gate": cosmic_phase0_gate,
             }
         )
 
@@ -1178,10 +1351,36 @@ def create_app(
                 f"Unknown radio_mark_id {req.radio_mark_id!r}; known marks: "
                 f"{sorted(graph.radio_marks)}"
             )
+        if req.radio_survey_ids is not None:
+            known_radio = sorted(s.id for s in graph.surveys.values() if s.channel == "radio")
+            selected_surveys = []
+            for sid in req.radio_survey_ids:
+                sv = graph.surveys.get(sid)
+                if sv is None or sv.channel != "radio":
+                    raise SchemaValidationError(
+                        f"Unknown radio survey {sid!r}; known radio surveys: {known_radio}"
+                    )
+                selected_surveys.append(sv)
+            seen_pgs: dict[str, str] = {}
+            for sv in selected_surveys:
+                if sv.pointing_group_id in seen_pgs:
+                    raise DoubleCountingError(
+                        f"Duplicate pointing_group_id {sv.pointing_group_id!r} across "
+                        f"selected radio surveys {seen_pgs[sv.pointing_group_id]!r} and "
+                        f"{sv.id!r}"
+                    )
+                seen_pgs[sv.pointing_group_id] = sv.id
+            resolve_pointing_groups(selected_surveys, policy=req.pointing_merge_policy)
+
         mark_flag = f" --radio-mark {req.radio_mark_id}" if req.radio_mark_id else ""
+        surveys_flag = (
+            f" --radio-surveys {','.join(req.radio_survey_ids)}"
+            if req.radio_survey_ids is not None and list(req.radio_survey_ids) != [radio_survey.id]
+            else ""
+        )
         local = (
             f"uv run fermi-desk compare --geometry {req.geometry_mode} --radio-mode "
-            f"{req.radio_mode}{mark_flag} --seed {req.seed}"
+            f"{req.radio_mode}{mark_flag}{surveys_flag} --seed {req.seed}"
         )
         check_seed(req.seed, local)
         if (
@@ -1207,12 +1406,15 @@ def create_app(
         req_echo = req.model_dump()
         if req.radio_mode != "fixed_power_eirp":
             req_echo.pop("radio_mark_id", None)
+        if req.radio_survey_ids is None:
+            req_echo.pop("radio_survey_ids", None)
         return {
             "request": req_echo,
             "cached": cached,
             "headline_policy": rec["headline_policy"],
             "headline_log10_bf": rec["headline_log10_bf"],
             "headline_exclusion_notes": rec["headline_exclusion_notes"],
+            "multi_survey_radio": rec["results"].get("multi_survey_radio"),
             "receipt": rec,
         }
 

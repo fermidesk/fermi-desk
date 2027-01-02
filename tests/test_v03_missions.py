@@ -140,8 +140,8 @@ def test_no_zenodo_json_no_claude_md_one_concept_doi_and_one_pinned_trust_root()
     # v0.3.3: the minted Zenodo Concept DOI is pinned, exactly once.
     assert citation.lower().count("doi") == 1 and f'doi: "{CITATION_CONCEPT_DOI}"' in citation
     assert CITATION_CONCEPT_DOI == "10.5281/zenodo.25074921"
-    assert 'version: "0.4.2"' in citation
-    assert 'version = "0.4.2"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "0.5.0"' in citation
+    assert 'version = "0.5.0"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
 
 # ================================================================== pure arithmetic
@@ -839,7 +839,7 @@ def test_validate_covers_citation_missions_and_ledger():
     ):
         assert rows[name].ok, rows[name].detail
     assert "Zenodo Concept DOI 10.5281/zenodo.25074921" in rows["citation:CITATION.cff"].detail
-    assert len(rows) == 57  # v0.4.1: + adversary_claim:data/adversary_claims/cosmic_table3.yaml
+    assert len(rows) == 62  # v0.5.0: + parkes_uwl_barrett_2025 (5 checks)
     assert "82-cone canonical pool" in rows[f"mission:{CROWDING_JOB}"].detail
     assert (
         "assignment witnessed (round 34385204, 6 cones re-drawn, sha256 dd24bcef9d537db5...)"
@@ -905,7 +905,7 @@ def test_validate_fails_on_a_missing_citation_a_wrong_doi_or_a_zenodo_json(data_
     extra = text + 'identifiers:\n  - type: doi\n    value: "10.5281/zenodo.0000000"\n'
     (data_copy / "CITATION.cff").write_text(extra, "utf-8")
     assert not citation(data_copy).ok and "further DOI" in citation(data_copy).detail
-    (data_copy / "CITATION.cff").write_text(text.replace('"0.4.2"', '"0.4.3"'), "utf-8")
+    (data_copy / "CITATION.cff").write_text(text.replace('"0.5.0"', '"0.5.1"'), "utf-8")
     assert not citation(data_copy).ok and "package version" in citation(data_copy).detail
     (data_copy / "CITATION.cff").write_text(text.replace("fermidesk/fermi-desk", "x/y"), "utf-8")
     assert not citation(data_copy).ok

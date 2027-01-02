@@ -79,9 +79,11 @@ def _yaml(graph: FactorGraph, rel: str) -> dict:
 
 
 def _radio_survey(graph: FactorGraph):
-    """The primary radio survey (a pointing extension is never a stand-alone survey)."""
+    """The default primary radio survey (extensions and opt-in surveys excluded)."""
     return next(
-        s for s in graph.surveys.values() if s.channel == "radio" and not s.is_pointing_extension
+        s
+        for s in graph.surveys.values()
+        if s.channel == "radio" and not s.is_pointing_extension and not s.opt_in_only
     )
 
 

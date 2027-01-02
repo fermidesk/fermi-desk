@@ -1,0 +1,87 @@
+{
+  "arxiv_id": "2506.13459",
+  "bl692_overlap": {
+    "angular_overlaps_within_5arcsec": [],
+    "bl692_catalog_sha256": "c299d61df3cd5f7eb9f2a28111fbcb1ae0c375a1dc7f219b2e86fdb005716ee2",
+    "gaia_dr3_id_overlaps": [],
+    "n_angular_overlaps_within_5arcsec": 0,
+    "n_gaia_dr3_id_overlaps": 0,
+    "nearest_bl692_star": {
+      "bl692_target_name": "HIP 2",
+      "parkes_target_name": "TIC 33911302",
+      "separation_arcsec": 21345.34544010062
+    }
+  },
+  "code_git_sha": "e0bf58ea6879a4073da6f647e81986a2635cf74f",
+  "column_data_tiers": {
+    "published_catalog": [
+      "target_name",
+      "ra_deg",
+      "dec_deg",
+      "dist_pc",
+      "dist_source",
+      "pointing_group_id",
+      "data_tier",
+      "domain_status"
+    ],
+    "reproduced_archive": [
+      "gaia_dr3_source_id"
+    ]
+  },
+  "data_tier": "published_catalog",
+  "excluded_corrupt_targets": [
+    {
+      "dec_deg": -32.059416666666664,
+      "distance_pc": 315.14,
+      "epoch_utc": "2020-07-16T17:31:12.000Z",
+      "host_target_name": "TIC 251852984",
+      "obs_epoch_jd": 2459047.23,
+      "planet_label": "TIC 323.01",
+      "ra_deg": 8.202749999999998,
+      "reason": "Corrupt data files upon analysis; no EIRP_min metric reported (Barrett et al. 2025 Table 1 footnote b; excluded from N_stars=22)"
+    }
+  ],
+  "generated_at_utc": "2027-01-01T23:14:06.712168+00:00",
+  "output_csv": "data/catalogs/parkes_uwl_barrett_2025_targets.csv",
+  "output_sha256": "00bebcd3b1cda40e4b719eaf6dfc1452cd2a5c51f22e080879ad82c6522cf247",
+  "physics_integrity": {
+    "failures": [],
+    "n_galactic_observations": 28,
+    "n_multi_epoch_collapses": 2,
+    "n_pol_ratio_checks": [
+      {
+        "beam_npol1": "B_TIC_370133522_E1_pol1",
+        "beam_npol2": "B_TIC_370133522_E2_pol2",
+        "computed_ratio_npol1_over_npol2": 1.414213562373095,
+        "expected_sqrt2": 1.4142135623730951,
+        "passed": true,
+        "printed_ratio_npol1_over_npol2": 1.416490486257928,
+        "same_setup": true,
+        "star_key": "6468968316900356736",
+        "target_name": "TIC 370133522 / TOI 1078.01"
+      }
+    ],
+    "n_quarantined_extragalactic": 0,
+    "n_rows_input": 28,
+    "n_shared_session_collapses": 4,
+    "n_unique_physical_stars": 22,
+    "passed": true
+  },
+  "pointing_group_id": "parkes_uwl_barrett_2025_eclipse",
+  "row_count": 22,
+  "sensitivity_ledger_path": "data/catalogs/parkes_uwl_barrett_2025_ledger.json",
+  "sensitivity_ledger_sha256": "aa498c0d8a6a75fcf45e6923811222ae72fa6dd00f851a82ff020b28e01ede58",
+  "sources": {
+    "arxiv": "https://arxiv.org/src/2506.13459",
+    "gaia": "https://gea.esac.esa.int/tap-server/tap/sync"
+  },
+  "table1_counts": {
+    "n_analyzed_host_stars": 22,
+    "n_analyzed_planet_epoch_rows": 28,
+    "n_analyzed_sessions": 24,
+    "n_excluded_corrupt_targets": 1,
+    "n_table1_exoplanets": 27,
+    "n_table1_host_stars": 23,
+    "n_table1_sessions": 25
+  }
+}

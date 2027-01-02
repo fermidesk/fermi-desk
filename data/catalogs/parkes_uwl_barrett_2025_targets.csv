@@ -1,0 +1,23 @@
+target_name,ra_deg,dec_deg,dist_pc,dist_source,gaia_dr3_source_id,pointing_group_id,data_tier,domain_status
+TIC 118327533,10.344500,-37.343000,745.220000,barrett_2025_table1,5001039273555456768,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 130924120,187.994833,-35.554453,60.340000,barrett_2025_table1,6157753406084087168,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 134200185,106.559083,-47.587817,47.390000,barrett_2025_table1,5509620021956148736,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 183985250,358.668875,-37.628225,80.440000,barrett_2025_table1,2307504062045842688,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 220016044,32.321875,-48.484739,480.320000,barrett_2025_table1,4938174764958353536,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 230982885,24.605125,-55.772000,151.070000,barrett_2025_table1,4911563216311083392,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 260304296,94.615542,-57.013500,184.530000,barrett_2025_table1,5496095101221024256,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 260647166,186.574083,-51.363053,64.600000,barrett_2025_table1,6125644402384918784,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 280206394,144.119375,-50.463092,141.810000,barrett_2025_table1,5313031504751276032,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 299799658,38.120958,-78.023683,82.170000,barrett_2025_table1,4632865331094140928,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 31268146,88.071333,-70.920308,219.480000,barrett_2025_table1,4656944631448965888,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 317060587,337.510292,-75.646561,129.800000,barrett_2025_table1,6357524189130820992,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 33911302,355.845000,-23.998022,415.550000,barrett_2025_table1,2338973875834550656,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 351601843,309.971208,-65.449700,61.460000,barrett_2025_table1,6426188308031756288,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 370133522,306.928667,-56.462286,20.370000,barrett_2025_table1,6468968316900356736,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 371443216,147.580083,-66.113925,170.700000,barrett_2025_table1,5245968236116294016,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 380589029,268.890708,-61.747400,494.180000,barrett_2025_table1,5911182735242698496,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 38509907,62.379583,-62.850656,57.690000,barrett_2025_table1,4676337581315886336,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 402026209,353.562917,-42.061778,267.210000,barrett_2025_table1,6535499658122055552,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 440887364,225.079875,-24.454203,27.500000,barrett_2025_table1,6230733559097425152,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 70524163,33.154042,-35.390917,327.930000,barrett_2025_table1,4968289907406396160,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar
+TIC 80166433,298.287708,-46.369992,237.590000,barrett_2025_table1,6671903803650271232,parkes_uwl_barrett_2025_eclipse,published_catalog,galactic_stellar

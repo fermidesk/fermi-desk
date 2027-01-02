@@ -77,12 +77,13 @@ describe("Macro Desk: two-tier control deck", () => {
   const primary = html.slice(html.indexOf('aria-label="primary comparison controls"'), html.indexOf('data-disclosure="advanced-controls"'));
   const advanced = html.slice(html.indexOf('data-disclosure="advanced-controls"'), html.indexOf('data-stage="macro"'));
 
-  it("keeps geometry, radio model and the illustrative toggle always visible, each legible", () => {
+  it("keeps geometry, radio model, radio surveys and the illustrative toggle always visible, each legible", () => {
     expect(text(primary)).toContain("Shape of the Galaxy the fronts spread through");
     expect(text(primary)).toContain("How a reached star becomes a radio detection");
+    expect(text(primary)).toContain("Radio surveys included");
     expect(text(primary)).toContain("Include Illustrative Channels in Headline BF");
-    expect(primary.match(/aria-label="Explain: /g)).toHaveLength(3);
-    expect(primary.match(/class="ctl-caption[^"]*" aria-live="polite"/g)).toHaveLength(3);
+    expect(primary.match(/aria-label="Explain: /g)).toHaveLength(4);
+    expect(primary.match(/class="ctl-caption[^"]*" aria-live="polite"/g)).toHaveLength(4);
   });
 
   it("collapses the secondary controls by default, each still with label, caption and ?", () => {

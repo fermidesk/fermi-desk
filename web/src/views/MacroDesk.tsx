@@ -77,6 +77,17 @@ import {
   lookbackSummary,
   showDiskProfile,
 } from "../lib/geometry";
+import {
+  RADIO_SURVEYS_CONTROL,
+  RADIO_SURVEY_OPTIONS,
+  multiSurveyBadgeTier,
+  multiSurveyProvenanceRows,
+  radioSurveyIdsForSelection,
+  radioSurveySelectionFromIds,
+  radioSurveysCaption,
+  radioSurveysWarn,
+  type RadioSurveySelection,
+} from "../lib/multiSurvey";
 
 export type View = "overview" | "macro" | "radio" | "infrared" | "adversary" | "queue" | "contributions";
 
@@ -182,6 +193,27 @@ export function MacroDesk({
   const sweepStats = sweepSummary(sweep);
   const sweepTier = worstTier(vTerms.flatMap((t) => hl?.term_data_tiers[t] ?? []));
 
+  const radioSurveySel = radioSurveySelectionFromIds(config.radio_survey_ids);
+  const setRadioSurveySel = (sel: RadioSurveySelection) => {
+    const nextIds = radioSurveyIdsForSelection(sel);
+    setConfig((prev) => {
+      const curSel = radioSurveySelectionFromIds(prev.radio_survey_ids);
+      if (curSel === sel) return prev;
+      if (nextIds === undefined) {
+        const { radio_survey_ids: _drop, ...rest } = prev;
+        void _drop;
+        return rest;
+      }
+      return { ...prev, radio_survey_ids: nextIds };
+    });
+  };
+  const multiSurvey =
+    data?.multi_survey_radio ??
+    data?.receipt.results.multi_survey_radio ??
+    markResponses?.[0]?.response.multi_survey_radio ??
+    markResponses?.[0]?.response.receipt.results.multi_survey_radio ??
+    null;
+
   const overrides = advancedOverrides({
     geometry,
     diskProfile,
@@ -232,6 +264,45 @@ export function MacroDesk({
     </ScrollTable>
   ) : null;
 
+  const multiSurveyPanel = multiSurvey ? (
+    <Panel
+      title="Multi-Survey Radio Union Provenance"
+      aside={
+        <>
+          <TierBadge tier={multiSurveyBadgeTier(multiSurvey)} />{" "}
+          {Object.entries(multiSurvey.sensitivity_ledger_sha256s).map(([sid, sha]) => (
+            <span key={sid} className="muted small">
+              ledger ({sid}) <Hash sha={sha} />
+            </span>
+          ))}
+        </>
+      }
+    >
+      <p className="small muted">
+        One-latent-beacon rule (ruling <code>v0.5.0-R2</code>):{" "}
+        <code className="num">{multiSurvey.one_latent_beacon_rule}</code>
+      </p>
+      <ScrollTable className="tbl tbl-compact">
+        <thead>
+          <tr>
+            <th>field</th>
+            <th>value</th>
+            <th>provenance note</th>
+          </tr>
+        </thead>
+        <tbody>
+          {multiSurveyProvenanceRows(multiSurvey).map((row) => (
+            <tr key={row.label}>
+              <td>{row.label}</td>
+              <td className="num">{row.value}</td>
+              <td className="small muted">{row.note ?? "—"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </ScrollTable>
+    </Panel>
+  ) : null;
+
   return (
     <div className="view">
       <div className="flagship">
@@ -263,6 +334,20 @@ export function MacroDesk({
           warn={radioOn && (radioMode === "distance_scaled_eirp" || radioMode === "fixed_power_eirp")}
         >
           <SegOptions label={RADIO_MODE_CONTROL.label} value={radioMode} options={RADIO_MODES} labels={RADIO_MODE_CONTROL.options} onChange={change("radio_mode")} />
+        </Control>
+        <Control
+          label={RADIO_SURVEYS_CONTROL.label}
+          help={RADIO_SURVEYS_CONTROL.help}
+          caption={radioSurveysCaption(radioSurveySel, radioMode, radioOn)}
+          warn={radioSurveysWarn(radioSurveySel, radioMode, radioOn)}
+        >
+          <SegOptions
+            label={RADIO_SURVEYS_CONTROL.label}
+            value={radioSurveySel}
+            options={RADIO_SURVEY_OPTIONS}
+            labels={RADIO_SURVEYS_CONTROL.options}
+            onChange={setRadioSurveySel}
+          />
         </Control>
         <Control label={ILLUSTRATIVE_CONTROL.label} help={ILLUSTRATIVE_CONTROL.help} caption={illustrativeCaption(illustrative)} warn={illustrative}>
           <label className={`illus-toggle ${illustrative ? "on" : ""}`}>
@@ -375,6 +460,7 @@ export function MacroDesk({
               geometryLabel={GEOMETRY_CONTROL.options[geometry]}
               seed={seed}
             />
+            {multiSurveyPanel}
           </div>
         ) : null}
         {data ? (
@@ -444,6 +530,7 @@ export function MacroDesk({
                 </ul>
               ) : null}
             </div>
+            {multiSurveyPanel}
 
             {hl ? (
               <Panel

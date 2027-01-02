@@ -87,7 +87,7 @@ def test_health_reports_provenance(client):
     assert h["catalog_sha256"].startswith("c299d61d")
     assert h["wise_calibration_sha256"].startswith("2da2a234")
     assert h["receipt_schema_version"] == 7 and h["git_sha"]
-    assert h["version"] == "0.4.2"  # v0.2.0-R6: one version string everywhere
+    assert h["version"] == "0.5.0"  # v0.2.0-R6: one version string everywhere
     # v0.2.3: a read-write (loopback) server answers every seed and is not prewarmed.
     assert h["read_only"] is False and h["allowed_seeds"] is None and h["prewarmed"] is False
     # v0.2.3a: the promoted large-N campaign at the frozen Gate #1 floor, read from the file.
@@ -862,7 +862,7 @@ def test_version_is_synchronised_across_pyproject_package_and_api(client, env):
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     declared = pyproject["project"]["version"]
-    assert declared == "0.4.2"
+    assert declared == "0.5.0"
     assert fermi_desk.__version__ == declared
     assert installed_version("fermi-desk") == declared, "stale install: run `uv sync`"
     assert client.app.version == declared
@@ -1894,7 +1894,7 @@ def test_health_and_registry_expose_fixed_power_marks_and_recovery_tier(client):
     h = _ok(client, "/api/health")
     assert h["fixed_power_recovery_tier"] == "reproduced_archive"
     assert h["receipt_schema_version"] == 7
-    assert h["version"] == "0.4.2"
+    assert h["version"] == "0.5.0"
     fp_sum = h["fixed_power_recovery_summary"]
     assert fp_sum is not None
     assert (fp_sum["n_recovered"], fp_sum["n_injected"]) == (309, 900)
@@ -1980,3 +1980,138 @@ def test_queue_exposes_bl692_fixed_power_recovery_audit_with_dry_run_command(cli
     assert (
         job["commands"]["script"] == "uv run python scripts/run_bl692_recovery_audit.py --dry-run"
     )
+
+
+# ========================================== v0.5.0 multi-survey radio API tests
+def test_v050_health_and_radio_drilldown_expose_parkes_uwl_and_cosmic_gate(client):
+    h = _ok(client, "/api/health")
+    assert h["validation_checks_passed"] == h["validation_checks_total"] == 62
+    assert h["parkes_uwl_survey_id"] == "parkes_uwl_barrett_2025"
+    assert (
+        h["parkes_uwl_ledger_sha256"]
+        == "aa498c0d8a6a75fcf45e6923811222ae72fa6dd00f851a82ff020b28e01ede58"
+    )
+    assert (
+        h["parkes_uwl_catalog_sha256"]
+        == "00bebcd3b1cda40e4b719eaf6dfc1452cd2a5c51f22e080879ad82c6522cf247"
+    )
+    assert h["parkes_uwl_data_tier"] == "published_catalog"
+    assert h["parkes_uwl_n_targets"] == 22
+    assert h["cosmic_ingest_gate_status"] == "hold_physical_eirp_ingest"
+
+    rd = _ok(client, "/api/radio/drilldown")
+    reg_surveys = {s["survey_id"]: s for s in rd["registered_radio_surveys"]}
+    assert "bl_enriquez_2017_692" in reg_surveys
+    assert "parkes_uwl_barrett_2025" in reg_surveys
+    assert reg_surveys["bl_enriquez_2017_692"]["opt_in_only"] is False
+    assert reg_surveys["parkes_uwl_barrett_2025"]["opt_in_only"] is True
+    assert reg_surveys["parkes_uwl_barrett_2025"]["n_targets"] == 22
+    assert reg_surveys["parkes_uwl_barrett_2025"]["fixed_power_verified_eligible"] is False
+    assert (
+        reg_surveys["parkes_uwl_barrett_2025"]["fixed_power_recovery_tier"]
+        == "illustrative_calibration"
+    )
+
+    pk = rd["parkes_uwl_pathfinder"]
+    assert pk is not None
+    assert pk["data_tier"] == "published_catalog"
+    assert pk["opt_in_only"] is True
+    assert pk["fixed_power_recovery_tier"] == "illustrative_calibration"
+    assert pk["table1_counts"]["n_table1_exoplanets"] == 27
+    assert pk["table1_counts"]["n_table1_sessions"] == 25
+    assert pk["ledger_summary"]["n_unique_physical_stars"] == 22
+    assert pk["ledger_summary"]["n_beams"] == 24
+    assert pk["ledger_summary"]["n_shared_session_collapses"] == 4
+    assert pk["ledger_summary"]["n_multi_epoch_collapses"] == 2
+    assert pk["bl692_overlap"]["n_gaia_dr3_id_overlaps"] == 0
+    assert pk["physics_integrity"]["passed"] is True
+    assert pk["physics_integrity"]["n_pol_ratio_checks"][0]["passed"] is True
+    assert pk["sensitivity_ledger_sha256"] == h["parkes_uwl_ledger_sha256"]
+
+    cosmic = rd["cosmic_phase0_gate"]
+    assert cosmic is not None
+    assert cosmic["ingest_gate_status"] == "hold_physical_eirp_ingest"
+    assert cosmic["invariants"]["require_pointing_group_deduplication"] is True
+    assert cosmic["invariants"]["forbid_keep_first_merge"] is True
+    assert cosmic["invariants"]["require_string_gaia_source_ids"] is True
+    assert cosmic["invariants"]["require_per_beam_sensitivity_ledger"] is True
+
+    # GET /api/queue remains strictly structured (zero raw shell strings in cli_invocation).
+    q = _ok(client, "/api/queue")
+    for bucket in ("tier1_archival", "tier0_compute"):
+        for job in q[bucket]:
+            inv = job["cli_invocation"]
+            assert isinstance(inv, dict) and {"executable", "verb", "args"} <= set(inv)
+
+
+def test_v050_compare_multi_survey_radio_cache_key_weakest_link_and_validation(client):
+    # 1. Default (radio_survey_ids omitted) and explicit ["bl_enriquez_2017_692"] share one
+    #    normalized cache key and omit multi_survey_radio.
+    base = _post(client, {"channels": ["radio"]})
+    explicit_bl = _post(
+        client,
+        {"channels": ["radio"], "radio_survey_ids": ["bl_enriquez_2017_692"]},
+    )
+    assert explicit_bl["cached"] is True
+    assert explicit_bl["receipt"]["results_sha256"] == base["receipt"]["results_sha256"]
+    assert "multi_survey_radio" not in base["receipt"]["results"]
+
+    # 2. Multi-survey flat_probability: BL-692 + Parkes UWL -> verified, 714 unique stars,
+    #    and reversed order hits the exact same normalized cache key.
+    ms_ab = _post(
+        client,
+        {
+            "channels": ["radio"],
+            "radio_survey_ids": ["bl_enriquez_2017_692", "parkes_uwl_barrett_2025"],
+        },
+    )
+    assert ms_ab["cached"] is False
+    ms_info = ms_ab["receipt"]["results"]["multi_survey_radio"]
+    assert ms_info["effective_radio_tier"] == "verified"
+    assert ms_info["merge_provenance"]["n_unique_physical_stars"] == 714
+    assert ms_info["merge_provenance"]["n_cross_survey_overlaps"] == 0
+    assert ms_info["merge_provenance"]["n_multi_epoch_collapses"] == 2
+    assert ms_info["merge_provenance"]["n_shared_session_collapses"] == 4
+    assert "radio" in ms_ab["receipt"]["results"]["headline"]["headline"]["terms"]
+
+    ms_ba = _post(
+        client,
+        {
+            "channels": ["radio"],
+            "radio_survey_ids": ["parkes_uwl_barrett_2025", "bl_enriquez_2017_692"],
+        },
+    )
+    assert ms_ba["cached"] is True
+    assert ms_ba["receipt"]["results_sha256"] == ms_ab["receipt"]["results_sha256"]
+
+    # 3. Multi-survey fixed_power_eirp obeys weakest-link tiering (v0.5.0-R4 / v0.2.3-R7).
+    ms_fp = _post(
+        client,
+        {
+            "channels": ["radio"],
+            "radio_mode": "fixed_power_eirp",
+            "radio_mark_id": "beacon_1e15_w",
+            "radio_survey_ids": ["bl_enriquez_2017_692", "parkes_uwl_barrett_2025"],
+        },
+    )
+    fp_info = ms_fp["receipt"]["results"]["multi_survey_radio"]
+    assert fp_info["effective_radio_tier"] == "illustrative_calibration"
+    assert fp_info["unverified_recovery_survey_ids"] == ["parkes_uwl_barrett_2025"]
+    hl = ms_fp["receipt"]["results"]["headline"]["headline"]
+    assert "radio" not in hl["terms"]
+    assert "radio" in hl["excluded_illustrative_channels"]
+    assert any(n["channel"] == "radio" for n in hl["headline_exclusion_notes"])
+
+    # 4. Validation rejects unknown survey IDs, non-radio surveys, empty lists, and duplicate
+    #    pointing_group_id combinations with HTTP 422.
+    for bad_surveys in (
+        [],
+        ["nonexistent_radio_survey"],
+        ["wise_allwise_m_dwarfs"],
+        ["bl_enriquez_2017_692", "bl_gbt_lband_background_gaia_dr3"],
+    ):
+        resp = client.post(
+            "/api/compare",
+            json={"channels": ["radio"], "radio_survey_ids": bad_surveys},
+        )
+        assert resp.status_code == 422, (bad_surveys, resp.status_code, resp.text)

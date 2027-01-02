@@ -34,7 +34,7 @@ def test_citation_cff_is_the_single_citation_source_with_the_concept_doi():
     assert doc["title"] == (
         "fermi-desk: Empirical Constraint & Experimental Design Desk for the Fermi Paradox"
     )
-    assert doc["version"] == "0.4.2" == __version__  # v0.4.2 release bump
+    assert doc["version"] == "0.5.0" == __version__  # v0.5.0 release bump
     assert doc["license"] == "MIT"
     assert doc["repository-code"] == "https://github.com/fermidesk/fermi-desk"
     assert doc["authors"] == [{"name": "fermi-desk Maintainers"}]
@@ -43,8 +43,8 @@ def test_citation_cff_is_the_single_citation_source_with_the_concept_doi():
     assert doc["doi"] == "10.5281/zenodo.25074921" and "identifiers" not in doc
     assert re.findall(r"10\.\d{4,}/\S+", _read("CITATION.cff")) == ['10.5281/zenodo.25074921"']
     assert not (ROOT / ".zenodo.json").exists()
-    assert doc["date-released"] == "2027-01-01"  # v0.4.2 release date (a quoted CFF date)
-    assert 'version = "0.4.2"' in _read("pyproject.toml")
+    assert doc["date-released"] == "2027-01-01"  # v0.5.0 release date (a quoted CFF date)
+    assert 'version = "0.5.0"' in _read("pyproject.toml")
 
 
 # ========================================================================== AGENTS.md

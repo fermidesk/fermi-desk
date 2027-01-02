@@ -1192,6 +1192,47 @@ def promote(
         except ValueError:
             return p.as_posix()
 
+    ep_key = str(rec.get("endpoint") or "esa")
+    ep_url = TAP_ENDPOINTS.get(ep_key, TAP_ENDPOINTS["esa"])["url"]
+    out_provenance = out_catalog.with_suffix(".provenance.json")
+    provenance_doc: dict[str, Any] = {
+        "generated_at_utc": datetime.now(UTC).isoformat(),
+        "data_tier": tier,
+        "code_git_sha": git_sha,
+        "pointing_group_id": POINTING_GROUP_ID,
+        "output_csv": _rel(out_catalog),
+        "output_sha256": catalog_sha,
+        "sensitivity_ledger_path": _rel(out_ledger),
+        "sensitivity_ledger_sha256": ledger_sha,
+        "row_count": len(catalog_rows),
+        "column_data_tiers": {
+            "published_catalog": [
+                "target_name",
+                "ra_deg",
+                "dec_deg",
+                "dist_pc",
+                "dist_source",
+                "pointing_group_id",
+                "data_tier",
+                "domain_status",
+            ],
+            "reproduced_archive": ["gaia_dr3_source_id"],
+        },
+        "sources": {
+            "arxiv": ARXIV_SOURCE_URL,
+            "gaia": ep_url,
+        },
+        "arxiv_id": ARXIV_ID,
+        "table1_counts": rec.get("table1_counts"),
+        "excluded_corrupt_targets": rec.get("excluded_corrupt_targets") or [],
+        "bl692_overlap": rec.get("bl692_overlap"),
+        "physics_integrity": report.as_dict(),
+    }
+    out_provenance.write_text(
+        json.dumps(provenance_doc, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
     survey_doc: dict[str, Any] = {
         "id": SURVEY_ID,
         "name": "Parkes Murriyang UWL Exoplanet-Eclipse Search (Barrett et al. 2025)",
@@ -1203,6 +1244,7 @@ def promote(
         "frequency_ghz": [PARKES_UWL_FREQ_MIN_MHZ / 1000.0, PARKES_UWL_FREQ_MAX_MHZ / 1000.0],
         "catalog_path": _rel(out_catalog),
         "catalog_sha256": catalog_sha,
+        "catalog_provenance_path": _rel(out_provenance),
         "sensitivity_ledger_path": _rel(out_ledger),
         "sensitivity_ledger_sha256": ledger_sha,
         "domain_quarantine_max_pc": DEFAULT_DOMAIN_QUARANTINE_MAX_PC,
@@ -1232,6 +1274,7 @@ def promote(
     print(
         f"Promoted catalog -> {out_catalog.as_posix()} ({len(csv_bytes)} bytes, sha256={catalog_sha[:16]}...)"
     )
+    print(f"Promoted prov    -> {out_provenance.as_posix()}")
     print(
         f"Promoted ledger  -> {out_ledger.as_posix()} ({len(ledger_bytes)} bytes, sha256={ledger_sha[:16]}...)"
     )

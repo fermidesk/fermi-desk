@@ -650,17 +650,41 @@ def _render_compare_receipt(
                 ni = rd["null_interval"]
                 df_b = ni["distribution_free"]
                 mc_b = ni["model_conditional"]
+                if "recovery_model" in rd:
+                    rec_str = (
+                        f"{rd['recovery_model']['kind']} [{rd['recovery_model']['data_tier']}]"
+                    )
+                else:
+                    by_sv = rd.get("recovery_models_by_survey") or {}
+                    rec_str = ", ".join(
+                        f"{sid}={rm['kind']}[{rm['data_tier']}]" for sid, rm in by_sv.items()
+                    )
                 console.print(
                     escape(
                         f"Fixed-power mark {mk['id']} (beacon_eirp_w={mk['beacon_eirp_w']:.3e} W, "
                         f"detectable primaries={rd['n_detectable_primaries']}/{rd['n_targets']}, "
-                        f"recovery={rd['recovery_model']['kind']} [{rd['recovery_model']['data_tier']}]): "
+                        f"recovery={rec_str}): "
                         f"{hid} P0 distribution-free=[{df_b['union_lower']:.6f}, {df_b['frechet_upper']:.6f}] "
                         f"(vacuous={df_b['is_vacuous']}), model-conditional=[{mc_b['lower']:.6f}, {mc_b['upper']:.6f}], "
                         f"DR4 interval widened={ni['n_dr4_interval_widened']}"
                     )
                 )
                 break
+
+    if "multi_survey_radio" in res:
+        ms = res["multi_survey_radio"]
+        mp = ms["merge_provenance"]
+        console.print(
+            escape(
+                f"Multi-survey radio union ({', '.join(ms['survey_ids'])}): "
+                f"unique_stars={mp['n_unique_physical_stars']} "
+                f"(raw={mp['n_raw_observations_total']}, overlaps={mp['n_cross_survey_overlaps']}, "
+                f"multi_epoch_collapses={mp['n_multi_epoch_collapses']}, "
+                f"shared_session_collapses={mp['n_shared_session_collapses']}, "
+                f"quarantined={mp['n_quarantined_extragalactic']}) | "
+                f"effective_radio_tier={ms['effective_radio_tier']}"
+            )
+        )
 
     console.print("[bold]Tier-3 quarantine shelf[/] (no empirical exclusion scores assigned):")
     for q in res["tier3_quarantine"]:
